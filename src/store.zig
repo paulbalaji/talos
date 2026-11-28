@@ -47,10 +47,32 @@ pub const PassClaim = union(enum) {
     busy: i64,
 };
 
-pub const ResultFile = struct {
-    repo: []const u8,
-    number: u32,
-    changed_at: i64,
+const RecentResults = struct {
+    db: sqlite.Db,
+    rows: sqlite.Statement,
+
+    const Row = struct {
+        repo: []const u8,
+        number: u32,
+        changed_at: i64,
+        payload: []const u8,
+    };
+
+    /// The returned slices are valid until the next step or close.
+    pub fn next(self: RecentResults) !?Row {
+        if (!try self.rows.step()) return null;
+        return .{
+            .repo = self.rows.bytes(0),
+            .number = std.math.cast(u32, self.rows.int(1)) orelse return error.InvalidDatabase,
+            .changed_at = self.rows.int(2),
+            .payload = self.rows.bytes(3),
+        };
+    }
+
+    pub fn close(self: RecentResults) void {
+        self.rows.close();
+        self.db.close();
+    }
 };
 
 pub const Store = struct {
@@ -140,10 +162,6 @@ pub const Store = struct {
         try db.commit();
     }
 
-    pub fn repoPath(self: Store, repo: []const u8, suffix: []const u8) ![]const u8 {
-        return io.fmt(self.a, "repos/{s}/{s}", .{ repo, suffix });
-    }
-
     pub fn paused(self: Store, repo: []const u8) !bool {
         const db = try self.connect();
         defer db.close();
@@ -173,24 +191,18 @@ pub const Store = struct {
         return self.a.dupe(u8, row.bytes(0));
     }
 
-    pub fn listResults(self: Store, since: i64, limit: usize) ![]const ResultFile {
+    pub fn recentResults(self: Store, since: i64, limit: usize) !RecentResults {
         const db = try self.connect();
-        defer db.close();
+        errdefer db.close();
         const rows = try db.prepare(
-            "SELECT repo, number, changed_at FROM review_result WHERE changed_at>=? ORDER BY changed_at DESC, repo, number LIMIT ?",
+            "SELECT repo, number, changed_at, payload FROM review_result WHERE changed_at>=? ORDER BY changed_at DESC, repo, number LIMIT ?",
         );
-        defer rows.close();
+        errdefer rows.close();
         try rows.bind(.{ since, limit });
-        var results: std.ArrayList(ResultFile) = .empty;
-        while (try rows.step()) try results.append(self.a, .{
-            .repo = try self.a.dupe(u8, rows.bytes(0)),
-            .number = std.math.cast(u32, rows.int(1)) orelse return error.InvalidDatabase,
-            .changed_at = rows.int(2),
-        });
-        return results.toOwnedSlice(self.a);
+        return .{ .db = db, .rows = rows };
     }
 
-    fn loadResult(self: Store, repo: []const u8, number: u32) !?core.Result {
+    pub fn loadResult(self: Store, repo: []const u8, number: u32) !?core.Result {
         const db = try self.connect();
         defer db.close();
         return readResultRow(db, self.a, repo, number);
@@ -604,9 +616,14 @@ test "results preserve legacy reads and bound same-head history by review identi
     defer db.dir.close();
     try db.confirmResult(repo, 42, head, "", .COMMENT, 54);
     try t.expectEqualStrings(legacy, try db.readResult(repo, 42));
-    const imported = try db.listResults(0, 2);
-    try t.expectEqual(@as(usize, 1), imported.len);
-    try t.expectEqual(@as(u32, 42), imported[0].number);
+    {
+        const imported = try db.recentResults(0, 2);
+        defer imported.close();
+        const row = (try imported.next()).?;
+        try t.expectEqual(@as(u32, 42), row.number);
+        try t.expectEqualStrings(legacy, row.payload);
+        try t.expect((try imported.next()) == null);
+    }
 
     var record: core.Result = .{
         .commit_id = head,
