@@ -87,6 +87,12 @@ const Destination = union(enum) {
     script,
     providers,
     favicon,
+    space_mono_regular,
+    space_mono_bold,
+    lato_regular,
+    lato_bold,
+    doto,
+    font_licenses,
     api: @FieldType(Request, "route"),
 };
 
@@ -96,6 +102,12 @@ const destinations = std.StaticStringMap(Destination).initComptime(.{
     .{ "/app.js", .script },
     .{ "/providers.svg", .providers },
     .{ "/favicon.svg", .favicon },
+    .{ "/fonts/space-mono-regular.woff2", .space_mono_regular },
+    .{ "/fonts/space-mono-bold.woff2", .space_mono_bold },
+    .{ "/fonts/lato-regular.woff2", .lato_regular },
+    .{ "/fonts/lato-bold.woff2", .lato_bold },
+    .{ "/fonts/doto-talos.woff2", .doto },
+    .{ "/fonts/LICENSE.txt", .font_licenses },
     .{ "/api/state", Destination{ .api = .state } },
     .{ "/api/metrics", Destination{ .api = .metrics } },
     .{ "/api/review", Destination{ .api = .review } },
@@ -228,7 +240,7 @@ fn sendAll(fd: posix.socket_t, bytes: []const u8, timer: *std.time.Timer) !void 
 const json_type = "application/json; charset=utf-8";
 const security_headers =
     "Cache-Control: no-store\r\n" ++
-    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n" ++
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n" ++
     "Cross-Origin-Opener-Policy: same-origin\r\n" ++
     "Cross-Origin-Resource-Policy: same-origin\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
@@ -284,6 +296,13 @@ fn handle(fd: posix.socket_t, hosts: Hosts, stack_lookups: *LookupCount, context
         .script => return respond(fd, .ok, "text/javascript; charset=utf-8", @embedFile("dashboard_web/app.js"), head_only),
         .providers => return respond(fd, .ok, "image/svg+xml", @embedFile("dashboard_web/providers.svg"), head_only),
         .favicon => return respond(fd, .ok, "image/svg+xml", @embedFile("dashboard_web/favicon.svg"), head_only),
+        .space_mono_regular => return respond(fd, .ok, "font/woff2", @embedFile("dashboard_web/fonts/space-mono-regular.woff2"), head_only),
+        .space_mono_bold => return respond(fd, .ok, "font/woff2", @embedFile("dashboard_web/fonts/space-mono-bold.woff2"), head_only),
+        .lato_regular => return respond(fd, .ok, "font/woff2", @embedFile("dashboard_web/fonts/lato-regular.woff2"), head_only),
+        .lato_bold => return respond(fd, .ok, "font/woff2", @embedFile("dashboard_web/fonts/lato-bold.woff2"), head_only),
+        .doto => return respond(fd, .ok, "font/woff2", @embedFile("dashboard_web/fonts/doto-talos.woff2"), head_only),
+        .font_licenses => return respond(fd, .ok, "text/plain; charset=utf-8", @embedFile("dashboard_web/fonts/space-mono-OFL.txt") ++ "\n\n" ++
+            @embedFile("dashboard_web/fonts/lato-OFL.txt") ++ "\n\n" ++ @embedFile("dashboard_web/fonts/doto-OFL.txt"), head_only),
         .api => |route| {
             var body: [max_body]u8 = undefined;
             @memcpy(body[0..received.len], received);
@@ -399,6 +418,7 @@ test "dashboard loopback transport applies security headers and reads the declar
     const response = buffer[0..size];
     try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 202 Accepted\r\n"));
     try t.expect(std.mem.indexOf(u8, response, "Cache-Control: no-store\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, response, "font-src 'self'") != null);
     try t.expect(std.mem.indexOf(u8, response, "frame-ancestors 'none'") != null);
     try t.expect(std.mem.indexOf(u8, response, "Access-Control-Allow-Origin:") == null);
     try t.expect(std.mem.endsWith(u8, response, "\r\n\r\n{\"queued\":true}"));

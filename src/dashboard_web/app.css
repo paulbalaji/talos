@@ -1,3 +1,44 @@
+/* Latin webfonts from Google Fonts. The bundled licenses are at /fonts/LICENSE.txt. */
+@font-face {
+  font-family: "Space Mono";
+  src: url("/fonts/space-mono-regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Space Mono";
+  src: url("/fonts/space-mono-bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Lato";
+  src: url("/fonts/lato-regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Lato";
+  src: url("/fonts/lato-bold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Doto";
+  src: url("/fonts/doto-talos.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+}
+
 :root {
   color-scheme: dark;
   --bg: #06080a;
@@ -21,11 +62,12 @@
   --chart-secondary: #6d8698;
   --corner: .1rem;
   --control-height: 1.9rem;
-  --text-size: .8125rem;
-  --secondary-size: .75rem;
+  --text-size: .75rem;
+  --reading-size: .8125rem;
+  --secondary-size: .6875rem;
   --label-size: .6875rem;
-  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "Space Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --reading: "Lato", system-ui, sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -93,9 +135,9 @@ ul { padding: 0; margin: 0; }
   align-items: center;
   gap: .65rem;
   color: var(--text);
-  font-size: .9375rem;
-  font-weight: 500;
-  letter-spacing: -.04em;
+  font: 800 1.375rem/1 "Doto", var(--mono);
+  letter-spacing: .045em;
+  text-transform: uppercase;
   text-decoration: none;
 }
 .mark {
@@ -309,7 +351,7 @@ input::placeholder { color: var(--dim); }
 .field > input, .field > select { width: 100%; min-width: 0; }
 .review-focuses { margin: 0; min-width: 0; padding: 0; border: 0; color: var(--muted); font-size: var(--text-size); }
 .review-focuses legend { padding: 0; }
-.review-focuses p { margin: 0 0 .3rem; color: var(--dim); }
+.review-focuses p { margin: 0 0 .3rem; color: var(--dim); font-family: var(--reading); font-size: var(--reading-size); }
 .focus-toggles { display: flex; flex-wrap: wrap; gap: .25rem; }
 .focus-toggles label { position: relative; }
 .focus-toggles input { position: absolute; opacity: 0; }
@@ -381,7 +423,7 @@ th:last-child, td:last-child { padding-right: .74rem; }
   overflow: hidden;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  font-weight: 400;
+  font: 400 var(--reading-size)/1.4 var(--reading);
   overflow-wrap: anywhere;
 }
 .review-repo, .data-note { color: var(--dim); font-size: var(--secondary-size); }
@@ -583,7 +625,7 @@ progress::-moz-progress-bar { background: var(--accent); }
 .metric .metric-detail { color: var(--dim); font-size: var(--secondary-size); }
 .chart-panel { margin-bottom: 1rem; }
 .chart-canvas { display: block; width: 100%; height: 11rem; }
-.chart-guide { margin-top: .5rem; font-size: var(--secondary-size); color: var(--dim); }
+.chart-guide { margin-top: .5rem; font-family: var(--reading); font-size: var(--text-size); color: var(--dim); }
 .chart-panel details { margin-top: .55rem; }
 .chart-panel summary { color: var(--muted); font-size: var(--text-size); cursor: pointer; }
 .chart-panel details .table-wrap { margin-top: .55rem; }
@@ -607,7 +649,7 @@ dialog {
   border-radius: var(--corner);
   background: var(--surface);
   color: var(--text);
-  font-family: var(--sans);
+  overflow: hidden;
   box-shadow: 0 1.1rem 4rem #060806aa;
 }
 dialog[open] { display: flex; flex-direction: column; }
@@ -625,6 +667,8 @@ dialog::backdrop { background: #06080ac9; }
 .dialog-header p { overflow-wrap: anywhere; }
 .dialog-header h2 { margin-top: .15rem; font-size: 1.125rem; }
 .dialog-body {
+  position: relative;
+  min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   padding: .8rem .9rem 1rem;
@@ -646,7 +690,7 @@ dialog::backdrop { background: #06080ac9; }
   color: var(--muted);
   font-size: var(--text-size);
 }
-.detail-note { margin-top: .35rem; color: var(--warn); font-size: var(--secondary-size); }
+.detail-note { margin-top: .35rem; color: var(--warn); font-family: var(--reading); font-size: var(--text-size); }
 .review-verdict-card, .review-finding {
   --review-tone: var(--line);
   overflow: hidden;
@@ -695,8 +739,7 @@ dialog::backdrop { background: #06080ac9; }
   gap: .48rem;
   padding: .6rem .7rem .68rem;
   color: var(--muted);
-  font-size: var(--text-size);
-  line-height: 1.5;
+  font: var(--reading-size)/1.5 var(--reading);
   overflow-wrap: anywhere;
 }
 .review-prose ul { padding-left: 1rem; }
@@ -704,7 +747,7 @@ dialog::backdrop { background: #06080ac9; }
 .dialog-body code { font-family: var(--mono); font-size: var(--secondary-size); overflow-wrap: anywhere; }
 .review-coverage > summary { font-weight: 600; cursor: pointer; }
 .review-coverage > .detail-meta { margin-top: .4rem; }
-.coverage-list { margin: .55rem 0 0; padding-left: 1.2rem; color: var(--muted); font-size: var(--text-size); }
+.coverage-list { margin: .55rem 0 0; padding-left: 1.2rem; color: var(--muted); font-family: var(--reading); font-size: var(--reading-size); }
 .coverage-list li { margin-bottom: .35rem; overflow-wrap: anywhere; }
 
 @media (min-width: 61.01rem) and (min-height: 31rem) {

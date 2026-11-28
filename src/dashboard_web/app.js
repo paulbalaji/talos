@@ -762,7 +762,7 @@ function drawChart(canvas, series) {
   const totals = series.map((point) => tokenMode ? batchAmount(point.input_tokens, point.output_tokens) : point.attempts);
   const max = Math.max(1, ...totals.map((n) => Number.isFinite(n) ? n : 0));
   const ticks = [...new Set([0, Math.round(max / 2), max])];
-  context.font = "12px ui-monospace, Menlo, monospace";
+  context.font = `12px ${colors.fontFamily}`;
   const labelWidth = Math.max(...ticks.map((tick) => context.measureText(compactNumbers.format(tick)).width));
   const left = Math.ceil(labelWidth + 11);
   const top = axes.top;
@@ -978,6 +978,7 @@ function renderMetrics() {
     refreshChart();
     chartObserver = new ResizeObserver(refreshChart);
     chartObserver.observe(chart);
+    if (document.fonts.status === "loading") document.fonts.ready.then(refreshChart);
   });
 }
 
