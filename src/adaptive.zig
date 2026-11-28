@@ -101,8 +101,6 @@ pub fn completionRequests(a: io.A, results: []const core.ReviewerResult, screene
 }
 
 fn newCompletionRequests(a: io.A, results: []const core.ReviewerResult, delivered: []const core.EvidenceRequest, prior: []const core.EvidenceRequest) ![]const core.EvidenceRequest {
-    const limit = core.max_evidence_requests -| prior.len;
-    if (limit == 0) return &.{};
     var requests: std.ArrayList(core.EvidenceRequest) = .empty;
     // Give each lens a turn before using the rest of the shared request budget.
     for (0..core.max_evidence_requests) |index| {
@@ -112,10 +110,11 @@ fn newCompletionRequests(a: io.A, results: []const core.ReviewerResult, delivere
             if (core.hasEvidenceRequest(delivered, request) or core.hasEvidenceRequest(prior, request) or
                 core.hasEvidenceRequest(requests.items, request)) continue;
             try requests.append(a, request);
-            if (requests.items.len == limit) return requests.items;
         }
     }
-    return requests.items;
+    if (requests.items.len <= core.max_evidence_requests) return requests.items;
+    const ordered = try prioritizeEvidence(a, requests.items);
+    return ordered[0..core.max_evidence_requests];
 }
 
 fn appendEvidence(a: io.A, context: *[]const u8, evidence: []const u8) !bool {
@@ -387,8 +386,8 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
             }
         }
         // A second pass is useful only for specific new source identified
-        // after the first batch. Carry the earlier excerpts forward and cap
-        // the combined request count at the original per-section budget.
+        // after the first batch, or requests that did not fit its slots.
+        // Carry earlier excerpts forward within the same source byte budget.
         if (!plan.prepared.dry and progress.prior_completion_requests.len == 0 and delivered.len != 0) {
             const prior = progress.completion_requests.?;
             const next = try newCompletionRequests(a, progress.results, screened, prior);
@@ -500,12 +499,11 @@ fn runPasses(reviewer: anytype, requests: []const FullPass, responses: []anyerro
 fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress, applied: routing.Decision, context: []const u8, required: usize, screened: []const core.EvidenceRequest, provided: []const core.EvidenceRequest) !bool {
     const results = try a.dupe(core.ReviewerResult, progress.results);
     progress.results = results;
-    const round_is_final = plan.prepared.dry or progress.prior_completion_requests.len != 0 or
-        (progress.completion_requests orelse &.{}).len >= core.max_evidence_requests;
+    const round_is_final = plan.prepared.dry or progress.prior_completion_requests.len != 0;
     const remaining_instructions = if (round_is_final)
         "This is the last evidence pass. Return coverage_gaps for unresolved material questions and leave evidence_requests empty.\n\n"
     else
-        "Request a further excerpt only when it is specific, material, and absent from the supplied source.\n\n";
+        "Request another excerpt only for a specific material gap. If a file prefix missed the relevant code, request its exact declaration or call site.\n\n";
     const completion_context = try std.mem.concat(a, u8, &.{ completion_instructions, remaining_instructions, context });
     const budget = plan.start_limit -| reviewer.starts();
     var requests: [core.engine_count]FullPass = undefined;
@@ -565,13 +563,18 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
             };
             progress.completion_attempted |= bit;
             var review = core.parseReview(a, raw) catch continue;
+            var carried: std.ArrayList(core.EvidenceRequest) = .empty;
             for (result.review.evidence_requests) |request| {
                 if (core.hasEvidenceRequest(provided, request) or core.hasEvidenceRequest(screened, request)) continue;
                 review.complete = false;
-                // Keep the first pass's gap when the retry drops an unfulfilled request.
                 if (review.coverage_gaps.len == 0) review.coverage_gaps = result.review.coverage_gaps;
-                break;
+                if (round_is_final or review.evidence_requests.len + carried.items.len >= core.max_evidence_requests or
+                    core.hasEvidenceRequest(progress.completion_requests.?, request) or
+                    core.hasEvidenceRequest(review.evidence_requests, request)) continue;
+                try carried.append(a, request);
             }
+            if (carried.items.len != 0)
+                review.evidence_requests = try std.mem.concat(a, core.EvidenceRequest, &.{ review.evidence_requests, carried.items });
             result.review = if (review.complete and recipient.prior_visible) review else try core.preserveFindings(a, result.review, review);
         }
     }
@@ -1043,10 +1046,17 @@ test "a clean completion cannot clear a material source request left out of the 
     plan.completion_evidence = .{ .source = "caller evidence", .provided = requests[0..1] };
 
     var reviewer: MockReviewer = .{};
-    const finished = try run(a, &reviewer, plan);
-    try t.expectEqual(@as(u8, 1), finished.report.?.evidence_passes);
-    try t.expect(!finished.progress.results[0].review.complete);
-    try t.expectEqualStrings(first.coverage_gaps[0], finished.progress.results[0].review.coverage_gaps[0]);
+    const pending = try run(a, &reviewer, plan);
+    try t.expect(pending.report == null);
+    try t.expect(!pending.progress.results[0].review.complete);
+    try t.expectEqualStrings(first.coverage_gaps[0], pending.progress.results[0].review.coverage_gaps[0]);
+    try t.expectEqualSlices(core.EvidenceRequest, requests[1..], pending.progress.completion_requests.?);
+    plan.progress = pending.progress;
+    plan.completion_evidence = .{ .source = "caller and retry evidence", .provided = requests };
+    var final: MockReviewer = .{};
+    const finished = try run(a, &final, plan);
+    try t.expectEqual(@as(u8, 2), finished.report.?.evidence_passes);
+    try t.expect(finished.progress.results[0].review.complete);
 }
 
 test "a screening request omitted by the byte budget remains eligible for completion" {
@@ -1120,9 +1130,11 @@ test "completion can follow one new pinned dependency across a checkpoint" {
     plan.progress.completion_requests = &full_batch;
     plan.completion_evidence = .{ .source = "Pinned caller.zig source at all requested ranges", .provided = &full_batch };
     var exhausted: MockReviewer = .{ .completion_output = dependent_result };
-    const stopped = try run(a, &exhausted, plan);
-    try t.expect(stopped.report != null and !stopped.progress.results[0].review.complete);
-    try t.expect(std.mem.indexOf(u8, exhausted.prompts[0], "This is the last evidence pass") != null);
+    const recovered = try run(a, &exhausted, plan);
+    try t.expect(recovered.report == null);
+    try t.expectEqual(@as(usize, core.max_evidence_requests), recovered.progress.prior_completion_requests.len);
+    try t.expectEqualStrings("retry.zig", recovered.progress.completion_requests.?[0].path);
+    try t.expect(std.mem.indexOf(u8, exhausted.prompts[0], "Request another excerpt") != null);
 }
 
 test "a shorter completion prompt keeps the first pass's coverage limit" {
@@ -1384,6 +1396,34 @@ test "pinned excerpt requests cover distinct files before repeat excerpts" {
     try t.expectEqualDeep(requests[0], ordered[0]);
     try t.expectEqualDeep(requests[2], ordered[1]);
     try t.expectEqualDeep(requests[1], ordered[2]);
+}
+
+test "completion gives dependencies slots before competing requests for the same file" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const requests = [_]core.EvidenceRequest{
+        .{ .path = "reader.ts", .start_line = null, .end_line = null, .line_contains = "async read(" },
+        .{ .path = "reader.ts", .start_line = null, .end_line = null, .line_contains = "read(" },
+        .{ .path = "reader.ts", .start_line = null, .end_line = null },
+        .{ .path = "provider.ts", .start_line = null, .end_line = null },
+        .{ .path = "caller.ts", .start_line = null, .end_line = null },
+        .{ .path = "test.ts", .start_line = null, .end_line = null },
+        .{ .path = "setup.ts", .start_line = null, .end_line = null },
+        .{ .path = "rpc.ts", .start_line = null, .end_line = null },
+    };
+    const a = arena.allocator();
+    var reader = try core.parseReview(a, requesting_result);
+    var dependencies = reader;
+    reader.evidence_requests = requests[0..3];
+    dependencies.evidence_requests = requests[3..];
+    const results: []const core.ReviewerResult = &.{
+        .{ .engine = .codex, .review = reader },
+        .{ .engine = .claude, .review = dependencies },
+    };
+    const batch = try completionRequests(a, results, &.{});
+    const expected: []const core.EvidenceRequest = &.{ requests[0], requests[3], requests[4], requests[5], requests[6], requests[7] };
+    try t.expectEqualDeep(expected, batch);
 }
 
 test "requested evidence is checkpointed before the full review" {

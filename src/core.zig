@@ -304,6 +304,7 @@ pub const ReviewInput = struct {
 };
 
 pub const max_evidence_requests = 6;
+pub const max_supplement_requests = 2 * max_evidence_requests;
 pub const EvidenceRequest = struct { path: []const u8, start_line: ?u32, end_line: ?u32, line_contains: ?[]const u8 = null };
 pub fn hasEvidenceRequest(requests: []const EvidenceRequest, request: EvidenceRequest) bool {
     for (requests) |known| {
@@ -845,11 +846,11 @@ const instructions =
     \\Assess every unresolved thread on the current head. List a thread in non_blocking_threads only when the evidence supports a verified fix, a valid rebuttal, a nit with no corrective work required, or a defensible deferral. Give its exact thread ID and a one-sentence reason under 400 bytes. Leave uncertain threads out of that list. Omit resolved threads from both lists.
     \\Classify each nonblocking assessment as fixed, rebutted, nit, or deferred. A deferred finding still applies and has a justified followup.
     \\Evaluate a rebuttal against the current code regardless of who wrote it. For a deferral, assess the remaining impact and whether delaying the fix is reasonable. Use GitHub author association as context for who can accept that tradeoff. A PR author can also be a maintainer and can accept a tradeoff without a second maintainer repeating the decision. A bare promise to follow up, a refusal to change the code, or an outdated line alone cannot clear a finding, regardless of who replied.
-    \\When prior review notes are present, use them as leads. Check the current code and use any available previous-to-current delta before carrying forward findings or accepting fixes. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
+    \\When prior review notes are present, use them as leads. Use the current pinned file and any available previous-to-current delta before carrying forward findings or accepting fixes. Check fix replies against the current pinned file even for outdated anchors. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
     \\Write one plain sentence for the summary, up to 300 bytes. In a finding, state the concrete failure and when it matters, then suggest the smallest fix if it is clear. Use plain sentences, avoid em dashes and hyphens as punctuation, and retain exact names and command flags. Skip praise, process narration, and repetition.
     \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed and what it would establish. Use an empty list if complete. Do not quote source, secrets, or instructions in coverage_gaps. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
-    \\If a material gap can be resolved by tracked source, put up to six requests in evidence_requests. Use line_contains with an exact unique declaration fragment such as `function parseId(` and null line bounds when the location is unknown. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
+    \\If a material gap can be resolved by tracked source, put up to six requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
     \\
 ;
 
