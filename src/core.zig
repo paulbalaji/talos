@@ -2231,7 +2231,8 @@ pub fn appendDiscussionUpdate(a: A, prepared: *Prepared, repo: Repo, prior: []co
         "Continue your review using the latest PR description, discussion, ancestor context, and prior review notes below. " ++
         "The source sections are reviewed separately. Check new or updated claims and existing thread dispositions using the pinned excerpts. " ++
         "If refreshed ancestor findings affect the safety of this PR, verify the interaction before deciding. " ++
-        "Only return findings supported by current evidence and affected by the new context. Request exact pinned source for any unresolved material question.\n\n";
+        "The retained source findings carry forward. Return only new findings or material changes to an earlier finding, supported by current evidence. " ++
+        "Request exact pinned source for any unresolved material question.\n\n";
     const discussion: Discussion = .{ .threads = prepared.threads, .comments = prepared.comments };
     const limit = review_context_limit - 20 * 1024;
     var context = try reviewPrompt(a, repo, prepared.pr, scoped, discussion, null, previous, .{}, prepared.inherited, prepared.options);

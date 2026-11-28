@@ -580,7 +580,9 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
 
 fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context: []const u8, additional: []const u8) !void {
     const progress = &outcome.progress;
-    const prompt = try workflow.synthesisPrompt(a, context, progress.results);
+    const earlier = if (plan.prepared.context_update) progress.sections.results else &.{};
+    const input = try workflow.synthesisInput(a, context, progress.results, earlier);
+    const prompt = input.prompt;
     if (prompt.len > core.review_context_limit) {
         const limited = try workflow.overCapacity(a, progress.results);
         outcome.review_results = limited.results;
@@ -603,7 +605,7 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
                 outcome.failure = err;
                 return;
             };
-            const checked = workflow.verify(a, raw, progress.results, plan.prepared.snap.evidence, additional) catch |err| switch (err) {
+            const checked = workflow.verify(a, raw, progress.results, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
                 error.InvalidSynthesis => {
                     progress.rejected_synthesizers |= bit;
                     continue;
@@ -726,6 +728,7 @@ const MockReviewer = struct {
     repeat_request: bool = false,
     malformed_engine: ?core.Engine = null,
     invalid_synthesizers: u8 = 0,
+    synthesis_output: []const u8 = verified_singleton,
 
     pub fn available(self: *MockReviewer, engine: core.Engine) bool {
         return self.unavailable_engine != engine;
@@ -747,7 +750,7 @@ const MockReviewer = struct {
         }
         try std.testing.expect(!std.mem.containsAtLeast(u8, prompt, 1, "Choose review fidelity"));
         if (std.mem.eql(u8, schema, workflow.synthesis_schema))
-            return if (self.invalid_synthesizers & core.providerBit(engine) != 0) "{}" else verified_singleton;
+            return if (self.invalid_synthesizers & core.providerBit(engine) != 0) "{}" else self.synthesis_output;
         if (self.malformed_engine == engine) return "{}";
         if (std.mem.indexOf(u8, prompt, completion_instructions) != null) {
             if (self.completion_output) |reply| return reply;
@@ -1457,4 +1460,38 @@ test "an authorized light model takes over screening after a provider rate limit
     try t.expectEqual(routing.Depth.light, outcome.report.?.applied.depth);
     try t.expectEqual(@as(?core.Engine, .claude), outcome.report.?.screen_provider);
     try t.expectEqualSlices(core.Engine, &.{ .codex, .claude }, reviewer.calls[0..reviewer.count]);
+}
+
+test "the discussion update synthesizes against source findings from the same review" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plan = sample_plan;
+    plan.providers = &.{ .codex, .claude, .kimi };
+    plan.repo.fallback_engines = &.{ .claude, .kimi };
+    plan.screen = .{ .floor = .{ .depth = .multi, .reliability = true }, .ask_model = false };
+    plan.prepared.context_update = true;
+    plan.prepared.sections = &.{.{
+        .context = "Discussion update\n\nEvidence (untrusted JSON)\n{}",
+        .evidence = "return pending.pop();",
+    }};
+    const prior = try core.parseReview(a,
+        \\{"complete":true,"summary":"Source review.","findings":[{"severity":"P2","path":"work.zig","line":12,"body":"Retry drops the item still queued for delivery."}],"existing_open_findings":[],"non_blocking_threads":[]}
+    );
+    plan.progress.sections.results = &.{.{ .engine = .codex, .review = prior }};
+    plan.start_limit = 3;
+    var mock: MockReviewer = .{
+        .singleton = true,
+        .synthesis_output =
+        \\{"summary":"The discussion repeats the retained retry finding.","assessments":[{"claim":0,"disposition":"duplicate","reason":"Same retry failure and consequence.","source_quote":"return pending.pop()","same_root_as":1}]}
+        ,
+    };
+
+    const finished = try run(a, &mock, plan);
+    try t.expectEqualSlices(core.Engine, &.{ .codex, .claude, .kimi }, mock.calls[0..mock.count]);
+    try t.expect(finished.report != null);
+    try t.expect(std.mem.indexOf(u8, mock.prompts[2], prior.findings[0].body) != null);
+    try t.expectEqual(@as(usize, 1), finished.review_results.?[0].review.findings.len);
+    try t.expectEqualStrings(prior.findings[0].body, finished.review_results.?[0].review.findings[0].body);
 }
