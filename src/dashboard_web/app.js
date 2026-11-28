@@ -8,6 +8,7 @@ const dates = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric
 const shortDays = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 const repoPattern = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i;
 const views = new Set(["queue", "history", "followups", "usage"]);
+const queueMotion = matchMedia("(prefers-reduced-motion: no-preference)");
 const labelNames = {
   all_models: "All models",
   approve: "Approval",
@@ -49,6 +50,7 @@ const labelNames = {
 let view = "queue";
 let snapshot = null;
 let stateUnavailable = false;
+let queueRenderVersion = 0;
 let stateRequest = null;
 let metricsRequest = null;
 let metricsSnapshot = null;
@@ -547,7 +549,50 @@ function filterRows(rows, query) {
   });
 }
 
-function renderQueue() {
+function replaceQueue(table, jobs, animate) {
+  const container = byId("queue-results");
+  const nextRows = [...table.querySelectorAll("tbody > tr")];
+  for (const [index, job] of jobs.entries()) {
+    nextRows[index].dataset.queueJob = `${keyOf(job.repo, job.number)}:${job.head}`;
+  }
+
+  const version = ++queueRenderVersion;
+  if (!animate || !queueMotion.matches || document.hidden ||
+      view !== "queue" || byId("review-dialog").open || typeof container.animate !== "function") {
+    replace(container, table);
+    return;
+  }
+
+  const previousRows = [...container.querySelectorAll("[data-queue-job]")];
+  const previousKeys = new Set(previousRows.map((row) => row.dataset.queueJob));
+  const nextKeys = new Set(nextRows.map((row) => row.dataset.queueJob));
+  const render = () => {
+    if (queueRenderVersion !== version) return;
+    replace(container, table);
+    if (!queueMotion.matches || document.hidden || view !== "queue" || byId("review-dialog").open) return;
+    for (const row of nextRows) {
+      if (previousKeys.has(row.dataset.queueJob)) continue;
+      row.animate([
+        { opacity: .25, transform: "translateY(4px)" },
+        { opacity: 1, transform: "translateY(0)" },
+      ], { duration: 180, easing: "ease-out" });
+    }
+  };
+
+  const exits = previousRows.filter((row) => !nextKeys.has(row.dataset.queueJob));
+  if (!exits.length) {
+    render();
+    return;
+  }
+  // Preserve the table layout while outgoing rows fade. A newer render
+  // invalidates this callback before it can put stale rows back.
+  Promise.allSettled(exits.map((row) => row.animate([
+    { opacity: 1 },
+    { opacity: 0 },
+  ], { duration: 110, easing: "ease-in", fill: "forwards" }).finished)).then(render);
+}
+
+function renderQueue({ animate = false } = {}) {
   const jobs = list(snapshot?.jobs);
   const memberships = new Map();
   for (const stack of list(snapshot?.stacks)) {
@@ -586,9 +631,10 @@ function renderQueue() {
   const empty = snapshot ? (rows.length ? "No matching reviews." : "The review queue is empty.") :
     stateUnavailable ? "Queue unavailable. Retrying…" : "Loading queue…";
   update("queue", statuses.length ? statuses : [empty], () => {
-    replace(byId("queue-results"), renderTable(["Pull request", "State", "Progress", "Reviewers"], statuses.map(([job, status, stack]) => [
+    const table = renderTable(["Pull request", "State", "Progress", "Reviewers"], statuses.map(([job, status, stack]) => [
       reviewKey(job, null, true, stack), phaseLabel(status), progressLabel(job), providersLabel(job),
-    ]), empty, statuses.map(([, , stack]) => stack ? `linked-row ${stack.accent}` : "")));
+    ]), empty, statuses.map(([, , stack]) => stack ? `linked-row ${stack.accent}` : ""));
+    replaceQueue(table, ordered, animate);
   });
 
   const activeKeys = new Set(active.map((job) => keyOf(job.repo, job.number)));
@@ -1486,6 +1532,7 @@ function refreshState() {
   const path = wantsHistory ? "/api/state?history=1" : "/api/state";
   flight.promise = request(path).then((data) => {
     if (stateRequest !== flight) return;
+    const animateQueue = snapshot !== null;
     snapshot = data;
     stateUnavailable = false;
     if (wantsHistory) {
@@ -1494,7 +1541,7 @@ function refreshState() {
     }
     setConnection(true);
     if (view === "queue") {
-      renderQueue();
+      renderQueue({ animate: animateQueue });
       renderRepos();
     }
     if (view === "history") renderHistory();
