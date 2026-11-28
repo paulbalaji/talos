@@ -480,16 +480,25 @@ function providersLabel(job) {
   return group;
 }
 
-function reviewKey(item, head = null, showDetails = true, stack = null) {
+function hasClickModifier(event) {
+  return event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+}
+
+function reviewKey(item, head = null, showDetails = true, stack = null, github = null) {
   const wrap = element("div", "review-key");
   const title = showDetails && item.title;
-  const label = element("button", "review-link");
-  label.type = "button";
+  const label = github || element("button");
+  if (!github) label.type = "button";
+  label.className = "review-link";
   label.setAttribute("aria-label", `Review details for ${item.repo} #${item.number}${title ? ` ${title}` : ""}`);
-  label.append(element("span", "review-number", `#${item.number}`));
+  label.replaceChildren(element("span", "review-number", `#${item.number}`));
   if (title) label.append(element("span", "review-title", title));
   label.dataset.reviewKey = phrase([keyOf(item.repo, item.number), head, item.at]);
-  label.addEventListener("click", () => openReview(item.repo, item.number, head, item.at ?? null, item.review_id ?? null, item.review_key ?? null));
+  label.addEventListener("click", (event) => {
+    if (github && hasClickModifier(event)) return;
+    event.preventDefault();
+    openReview(item.repo, item.number, head, item.at ?? null, item.review_id ?? null, item.review_key ?? null);
+  });
   wrap.append(label);
   if (showDetails) {
     const metadata = element("span", "review-repo", phrase([item.repo, item.draft && "Draft"]));
@@ -549,11 +558,23 @@ function filterRows(rows, query) {
   });
 }
 
+function activateQueueRow(event) {
+  if (event.defaultPrevented || event.target.closest("a, button, input, select, textarea, summary") ||
+      document.getSelection()?.isCollapsed === false) return;
+
+  const link = event.currentTarget.querySelector(".review-link");
+  if (!hasClickModifier(event)) link.focus({ preventScroll: true });
+  // Pass the modifier keys through to the browser's link handling.
+  link.dispatchEvent(new MouseEvent("click", event));
+}
+
 function replaceQueue(table, jobs, animate) {
   const container = byId("queue-results");
   const nextRows = [...table.querySelectorAll("tbody > tr")];
   for (const [index, job] of jobs.entries()) {
-    nextRows[index].dataset.queueJob = `${keyOf(job.repo, job.number)}:${job.head}`;
+    const row = nextRows[index];
+    row.dataset.queueJob = `${keyOf(job.repo, job.number)}:${job.head}`;
+    row.addEventListener("click", activateQueueRow);
   }
 
   const version = ++queueRenderVersion;
@@ -632,7 +653,8 @@ function renderQueue({ animate = false } = {}) {
     stateUnavailable ? "Queue unavailable. Retrying…" : "Loading queue…";
   update("queue", statuses.length ? statuses : [empty], () => {
     const table = renderTable(["Pull request", "State", "Progress", "Reviewers"], statuses.map(([job, status, stack]) => [
-      reviewKey(job, null, true, stack), phaseLabel(status), progressLabel(job), providersLabel(job),
+      reviewKey(job, null, true, stack, gitHubLink(job.repo, job.number)),
+      phaseLabel(status), progressLabel(job), providersLabel(job),
     ]), empty, statuses.map(([, , stack]) => stack ? `linked-row ${stack.accent}` : ""));
     replaceQueue(table, ordered, animate);
   });

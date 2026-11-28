@@ -398,6 +398,7 @@ th {
 th, td { padding: .33rem .55rem; vertical-align: top; }
 tbody tr { border-top: 1px solid var(--soft-line); }
 tbody tr:hover { background: var(--surface); }
+#queue-results tr[data-queue-job] { cursor: pointer; }
 th:first-child, td:first-child { padding-left: .74rem; }
 th:last-child, td:last-child { padding-right: .74rem; }
 .review-key { display: grid; gap: .06rem; min-width: 8rem; justify-items: start; }
@@ -414,6 +415,7 @@ th:last-child, td:last-child { padding-right: .74rem; }
   font-weight: 500;
   color: var(--text);
   text-align: left;
+  text-decoration: none;
   text-underline-offset: .22em;
 }
 .review-link:hover { color: var(--accent); text-decoration: underline; }
