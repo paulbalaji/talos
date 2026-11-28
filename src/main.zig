@@ -1492,9 +1492,10 @@ const Main = struct {
 
     fn admit(self: Main, state: *store.State, counts: *queue.TickCounts, batch: *ReviewBatch, lane: *queue.RepoJobs, has_slot: bool) !bool {
         const entry = &state.entries[lane.index];
-        if (try self.db.paused(entry.repo.name)) return false;
         const allow_fresh_routed = retainedCount(state) + batch.pending < queue.parallel_jobs;
         const decision = state.queue_budget.pick(entry, std.time.timestamp(), batch.starts_left, batch.receipts_left, lane.selected(), batch.limited.load(.monotonic), batch.usageSnapshot(), allow_fresh_routed);
+        if (decision.job == null and !decision.budget_deferred) return false;
+        if (try self.db.paused(entry.repo.name)) return false;
         if (decision.budget_deferred or ((!has_slot or batch.len == batch.workers.len) and decision.job != null)) batch.deferRepo(lane.index);
         const job = decision.job orelse return false;
         if (!has_slot or batch.len == batch.workers.len) return false;
@@ -2963,7 +2964,15 @@ test "a budget-deferred ensemble gets first turn after reload" {
     };
     const env = std.process.EnvMap.init(a);
     const app: Main = .{ .a = a, .db = db, .env = &env, .home = path, .scratch = path, .scratch_dir = db.dir };
-    try db.save(&.{ .entries = &entries, .queue_budget = .{ .limit = 3 } });
+    var state: store.State = .{ .entries = &entries, .queue_budget = .{ .limit = 3 } };
+    var exhausted: ReviewBatch = .{ .starts_left = 0, .receipts_left = 0 };
+    var counts: queue.TickCounts = .{};
+    var lane: queue.RepoJobs = .{ .index = 1 };
+    try db.setPaused(repos[1].name, true);
+    try t.expect(!try app.admit(&state, &counts, &exhausted, &lane, true));
+    try t.expectEqual(@as(?usize, null), exhausted.deferred_repo);
+    try db.setPaused(repos[1].name, false);
+    try db.save(&state);
     try t.expectError(error.ReviewBudgetTooSmall, app.dispatch(&.{ "queue-budget", "2" }));
     try app.dispatch(&.{"tick"});
     const first = try db.load();
