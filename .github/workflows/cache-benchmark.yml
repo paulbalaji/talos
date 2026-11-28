@@ -18,8 +18,6 @@ jobs:
             zig_target: aarch64-macos
             zig_sha256: 3cc2bab367e185cdfb27501c4b30b1b0653c28d9f73df8dc91488e66ece5fa6b
     runs-on: ${{ matrix.os }}
-    env:
-      ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,6 +37,7 @@ jobs:
           printf '%s  zig.tar.xz\n' "$ZIG_SHA256" | shasum -a 256 -c
           tar -xf zig.tar.xz
           echo "$RUNNER_TEMP/$distribution" >> "$GITHUB_PATH"
+          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-global" >> "$GITHUB_ENV"
       - name: Check formatting
         run: zig fmt --check build.zig src
       - name: Run tests
@@ -75,8 +74,6 @@ jobs:
             zig_target: aarch64-macos
             zig_sha256: 3cc2bab367e185cdfb27501c4b30b1b0653c28d9f73df8dc91488e66ece5fa6b
     runs-on: ${{ matrix.os }}
-    env:
-      ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/zig-global
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,6 +93,7 @@ jobs:
           printf '%s  zig.tar.xz\n' "$ZIG_SHA256" | shasum -a 256 -c
           tar -xf zig.tar.xz
           echo "$RUNNER_TEMP/$distribution" >> "$GITHUB_PATH"
+          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-global" >> "$GITHUB_ENV"
       - name: Receive global cache
         if: matrix.scenario == 'global-edit'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
