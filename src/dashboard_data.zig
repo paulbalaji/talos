@@ -12,7 +12,7 @@ const day_seconds = std.time.s_per_day;
 const active_attempt_seconds = 35 * std.time.s_per_min;
 const detail_days = 90;
 const history_limit = 160;
-const legacy_file_limit = 256;
+const legacy_result_limit = 256;
 
 const Attempt = struct {
     id: []const u8,
@@ -36,7 +36,7 @@ const Attempt = struct {
     error_name: ?[]const u8,
 };
 
-fn running(start: telemetry.Event, now: i64) bool {
+fn running(start: *const telemetry.Event, now: i64) bool {
     if (now -| start.at > active_attempt_seconds) return false;
     const pid = start.pid orelse return false;
     if (pid == 0 or pid > std.math.maxInt(std.posix.pid_t)) return false;
@@ -45,10 +45,10 @@ fn running(start: telemetry.Event, now: i64) bool {
 }
 
 fn pairAttempts(a: A, events: []const telemetry.Event, now: i64) ![]Attempt {
-    const Pair = struct { start: ?telemetry.Event = null, finish: ?telemetry.Event = null };
+    const Pair = struct { start: ?*const telemetry.Event = null, finish: ?*const telemetry.Event = null };
     var pairs: std.StringArrayHashMapUnmanaged(Pair) = .empty;
     defer pairs.deinit(a);
-    for (events) |event| {
+    for (events) |*event| {
         const slot = try pairs.getOrPut(a, event.id);
         if (!slot.found_existing) slot.value_ptr.* = .{};
         switch (event.kind) {
@@ -449,32 +449,35 @@ fn historyKey(row: HistoryRow) HistoryKey {
 }
 
 fn legacyHistory(a: A, db: store.Store, since: i64, rows: *std.ArrayList(HistoryRow), index: *HistoryIndex) !bool {
-    const files = try db.listResults(since, legacy_file_limit + 1);
-    for (files[0..@min(files.len, legacy_file_limit)]) |file| {
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        var local = db;
-        local.a = arena.allocator();
-        const raw = local.readResult(file.repo, file.number) catch continue;
-        const result = io.parse(local.a, core.Result, raw) catch continue;
-        try addLegacy(a, rows, index, file, result.commit_id, result.event, result.explanation, since, file.changed_at);
-        for (result.history) |prior| try addLegacy(a, rows, index, file, prior.commit_id, prior.event, prior.explanation, since, 0);
+    const records = try db.recentResults(since, legacy_result_limit + 1);
+    defer records.close();
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    var count: usize = 0;
+    while (try records.next()) |record| {
+        if (count == legacy_result_limit) return true;
+        count += 1;
+        defer _ = scratch.reset(.retain_capacity);
+        const result = std.json.parseFromSliceLeaky(core.Result, scratch.allocator(), record.payload, .{ .ignore_unknown_fields = true }) catch continue;
+        const repo = try a.dupe(u8, record.repo);
+        try addLegacy(a, rows, index, repo, record.number, result.commit_id, result.event, result.explanation, since, record.changed_at);
+        for (result.history) |prior| try addLegacy(a, rows, index, repo, record.number, prior.commit_id, prior.event, prior.explanation, since, 0);
     }
-    return files.len > legacy_file_limit;
+    return false;
 }
 
-fn addLegacy(a: A, rows: *std.ArrayList(HistoryRow), index: *HistoryIndex, file: store.ResultFile, head: []const u8, event: core.Event, detail: ?core.Explanation, since: i64, fallback: i64) !void {
+fn addLegacy(a: A, rows: *std.ArrayList(HistoryRow), index: *HistoryIndex, repo: []const u8, number: u32, head: []const u8, event: core.Event, detail: ?core.Explanation, since: i64, fallback: i64) !void {
     const at = if (detail) |explanation| explanation.at else fallback;
     if (at < since) return;
     const key = if (detail) |explanation| explanation.followup_id else null;
     const disposition = if (detail) |explanation| explanation.publicationReason() else null;
-    if (index.get(.{ .repo = file.repo, .number = file.number, .head = head, .run = key orelse "", .at = at })) |position| {
+    if (index.get(.{ .repo = repo, .number = number, .head = head, .run = key orelse "", .at = at })) |position| {
         if (rows.items[position].disposition == null) rows.items[position].disposition = disposition;
         return;
     }
     const row: HistoryRow = .{
-        .repo = file.repo,
-        .number = file.number,
+        .repo = repo,
+        .number = number,
         .head = try a.dupe(u8, head),
         .at = at,
         .event = event,
@@ -875,11 +878,7 @@ pub fn reviewJson(a: A, db: store.Store, name: []const u8, number: u32, now: i64
     });
     const attempts = try pairAttempts(a, events, now);
     const result: ?core.Result = result: {
-        const raw = db.readResult(entry.repo.name, number) catch |err| switch (err) {
-            error.NoLocalReview => break :result null,
-            else => return err,
-        };
-        var saved = try io.parse(a, core.Result, raw);
+        var saved = (try db.loadResult(entry.repo.name, number)) orelse break :result null;
         if (saved.explanation) |*detail| detail.disposition = detail.publicationReason();
         const history = try a.dupe(core.PastResult, saved.history);
         for (history) |*prior| {
@@ -894,13 +893,19 @@ pub fn reviewJson(a: A, db: store.Store, name: []const u8, number: u32, now: i64
         .budget = state.queue_budget,
         .usage = try usage.load(a, db.dir, now),
     }, result);
+    const group_limit = 40;
     var groups: std.ArrayList(ReviewUsage) = .empty;
+    var groups_truncated = false;
     var totals: Totals = .{};
     for (attempts) |attempt| {
         totals.add(attempt);
         const group = for (groups.items) |*group| {
             if (group.mode == attempt.mode and io.eq(u8, group.head, attempt.head) and io.eq(u8, group.review_key orelse "", attempt.review_key orelse "")) break group;
         } else added: {
+            if (groups.items.len == group_limit) {
+                groups_truncated = true;
+                continue;
+            }
             const group = try groups.addOne(a);
             group.* = .{ .head = attempt.head, .review_key = attempt.review_key, .mode = attempt.mode, .at = attempt.at };
             break :added group;
@@ -913,8 +918,8 @@ pub fn reviewJson(a: A, db: store.Store, name: []const u8, number: u32, now: i64
         .tracked = job != null,
         .attempts = attempts[0..@min(attempts.len, 180)],
         .usage = totals,
-        .review_usage = groups.items[0..@min(groups.items.len, 40)],
-        .activity_truncated = events.len >= telemetry.max_query_events or attempts.len > 180 or groups.items.len > 40,
+        .review_usage = groups.items,
+        .activity_truncated = events.len >= telemetry.max_query_events or attempts.len > 180 or groups_truncated,
     });
 }
 
@@ -1129,4 +1134,80 @@ test "extended usage includes attempts and verdicts older than 90 days" {
     try t.expectEqual(Summary{ .attempts = 1, .review_count = 0, .input_tokens = 75 }, day_started);
     const day_finished = try io.parse(a, Summary, try metricsJson(a, db, 1, 110, now));
     try t.expectEqual(Summary{ .attempts = 0, .review_count = 0, .input_tokens = null }, day_finished);
+}
+
+test "review detail limits groups and counts older attempts for a visible group" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try io.temp(a);
+    defer std.fs.deleteTreeAbsolute(path) catch {};
+    var db = try store.Store.open(a, path);
+    defer db.dir.close();
+
+    const repo = "example/repo";
+    const now = 1_700_000_000;
+    var entries = [_]core.Entry{.{ .repo = .{ .name = repo, .login = "tester" } }};
+    try db.save(&.{ .entries = &entries });
+    for (0..42) |index| {
+        try telemetry.append(a, db.dir, .{
+            .id = try io.fmt(a, "attempt-{d}", .{index}),
+            .at = now - @as(i64, @intCast(index)),
+            .kind = .finished,
+            .scope = .{
+                .repo = repo,
+                .pr = 1,
+                .head = "a" ** 40,
+                .review_id = try io.fmt(a, "run-{d}", .{index % 41}),
+            },
+            .engine = .codex,
+            .model = "example-model",
+            .effort = .high,
+            .outcome = .success,
+        });
+    }
+
+    const Detail = struct { usage: Totals, review_usage: []const ReviewUsage, activity_truncated: bool };
+    const detail = try io.parse(a, Detail, try reviewJson(a, db, repo, 1, now));
+    try t.expectEqual(@as(usize, 42), detail.usage.attempts);
+    try t.expectEqual(@as(usize, 40), detail.review_usage.len);
+    try t.expectEqualStrings("run-0", detail.review_usage[0].review_key.?);
+    try t.expectEqual(@as(usize, 2), detail.review_usage[0].totals.attempts);
+    try t.expectEqualStrings("run-39", detail.review_usage[39].review_key.?);
+    try t.expect(detail.activity_truncated);
+}
+
+test "history retains imported verdicts without telemetry records" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try io.temp(a);
+    defer std.fs.deleteTreeAbsolute(root) catch {};
+    {
+        var dir = try std.fs.openDirAbsolute(root, .{});
+        defer dir.close();
+        try dir.makePath("repos/example/first/results");
+        try dir.makePath("repos/example/second/results");
+        try io.write(dir, "repos/example/first/results/42.json",
+            \\{"commit_id":"first-head","event":"COMMENT","body":"First review","comments":[]}
+        );
+        try io.write(dir, "repos/example/second/results/43.json",
+            \\{"commit_id":"second-head","event":"APPROVE","body":"Second review","comments":[]}
+        );
+    }
+    var db = try store.Store.open(a, root);
+    defer db.dir.close();
+    const now = std.time.timestamp();
+    const history = try getHistory(a, db, now - 60, now);
+    try t.expectEqual(@as(usize, 2), history.rows.len);
+    for (history.rows) |row| {
+        const first = row.number == 42;
+        try t.expect(first or row.number == 43);
+        try t.expectEqualStrings(if (first) "example/first" else "example/second", row.repo);
+        try t.expectEqualStrings(if (first) "first-head" else "second-head", row.head);
+        try t.expectEqual(if (first) core.Event.COMMENT else .APPROVE, row.event);
+    }
+    try t.expect(history.rows[0].number != history.rows[1].number);
 }
