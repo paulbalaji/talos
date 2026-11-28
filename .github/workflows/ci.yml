@@ -26,6 +26,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Zig
+        id: zig
         env:
           ZIG_TARGET: ${{ matrix.zig_target }}
           ZIG_SHA256: ${{ matrix.zig_sha256 }}
@@ -40,10 +41,22 @@ jobs:
           printf '%s  zig.tar.xz\n' "$ZIG_SHA256" | shasum -a 256 -c
           tar -xf zig.tar.xz
           echo "$RUNNER_TEMP/$distribution" >> "$GITHUB_PATH"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-global" >> "$GITHUB_ENV"
+            echo "image_version=${ImageVersion:-}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache macOS Zig build outputs
+        if: matrix.os == 'macos-15' && steps.zig.outputs.image_version != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .zig-cache
+            ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          key: zig-build-v1-${{ matrix.os }}-${{ steps.zig.outputs.image_version }}-${{ matrix.zig_sha256 }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**') }}
       - name: Check formatting
         run: zig fmt --check build.zig src
       - name: Run tests
-        run: zig build test
+        run: zig build test --summary all
       - name: Build
         run: |
           zig build -Doptimize=ReleaseSafe
