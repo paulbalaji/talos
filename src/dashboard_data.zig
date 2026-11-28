@@ -552,11 +552,14 @@ pub fn stateJson(a: A, db: store.Store, include_history: bool, now: i64) ![]cons
     const state = try db.load();
     const ledger = try usage.load(a, db.dir, now);
     const attempts = try pairAttempts(a, try telemetry.read(a, db.dir, .{ .since = now - active_attempt_seconds, .limit = 2048, .now = now }), now);
+    const paused_repos = if (state.entries.len == 0) &.{} else try db.pausedRepos();
     var repos: std.ArrayList(RepoRow) = .empty;
     var jobs: std.ArrayList(JobRow) = .empty;
     var stacks: std.ArrayList(StackRow) = .empty;
     for (state.entries) |entry| {
-        const paused = try db.paused(entry.repo.name);
+        const paused = for (paused_repos) |name| {
+            if (std.ascii.eqlIgnoreCase(name, entry.repo.name)) break true;
+        } else false;
         const availability: Availability = .{ .now = now, .paused = paused, .budget = state.queue_budget, .usage = ledger };
         var scan_error: ?[]const u8 = null;
         if (entry.scan_attempts > 0) {
@@ -870,8 +873,7 @@ pub fn reviewJson(a: A, db: store.Store, name: []const u8, number: u32, now: i64
     var state = try db.load();
     const entry = state.find(name) orelse return error.UnknownRepository;
     const events = try telemetry.read(a, db.dir, .{
-        .repo = entry.repo.name,
-        .pr = number,
+        .pull = .{ .repo = entry.repo.name, .number = number },
         .since = now - detail_days * day_seconds,
         .limit = telemetry.max_query_events,
         .now = now,
@@ -1210,4 +1212,36 @@ test "history retains imported verdicts without telemetry records" {
         try t.expectEqual(if (first) core.Event.COMMENT else .APPROVE, row.event);
     }
     try t.expect(history.rows[0].number != history.rows[1].number);
+}
+
+test "queue reflects case-insensitive repository pauses and resumes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try io.temp(a);
+    defer std.fs.deleteTreeAbsolute(root) catch {};
+    var db = try store.Store.open(a, root);
+    defer db.dir.close();
+
+    const repo = "example/repo";
+    const now = 1_700_000_000;
+    var jobs = [_]core.Job{.{ .number = 7, .head = "a" ** 40 }};
+    var entries = [_]core.Entry{
+        .{ .repo = .{ .name = repo, .login = "reviewer" }, .jobs = &jobs },
+        .{ .repo = .{ .name = "example/other", .login = "reviewer" } },
+    };
+    try db.save(&.{ .entries = &entries });
+    const State = struct { repos: []const RepoRow, jobs: []const JobRow };
+
+    try db.setPaused("Example/Repo", true);
+    const paused = try io.parse(a, State, try stateJson(a, db, false, now));
+    try t.expect(paused.repos[0].paused);
+    try t.expect(!paused.repos[1].paused);
+    try t.expectEqual(@as(?JobWait, .paused), paused.jobs[0].wait);
+
+    try db.setPaused(repo, false);
+    const resumed = try io.parse(a, State, try stateJson(a, db, false, now));
+    try t.expect(!resumed.repos[0].paused);
+    try t.expectEqual(@as(?JobWait, null), resumed.jobs[0].wait);
 }

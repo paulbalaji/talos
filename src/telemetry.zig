@@ -84,8 +84,7 @@ pub const Recorder = struct {
 
 pub const Query = struct {
     since: i64,
-    repo: ?[]const u8 = null,
-    pr: ?u32 = null,
+    pull: ?struct { repo: []const u8, number: u32 } = null,
     limit: usize = 2000,
     now: ?i64 = null,
 };
@@ -207,19 +206,13 @@ fn readRecords(a: io.A, root: std.fs.Dir, comptime table: []const u8, comptime R
     const select = "SELECT payload FROM " ++ table ++ " WHERE at>=? AND at<=?";
     const order = " ORDER BY at DESC, rowid DESC LIMIT ?";
     const until = query.now orelse std.time.timestamp();
-    var rows = if (query.repo != null and query.pr != null)
+    const rows = if (query.pull != null)
         try db.prepare(select ++ " AND repo=? AND number=?" ++ order)
-    else if (query.repo != null)
-        try db.prepare(select ++ " AND repo=?" ++ order)
-    else if (query.pr != null)
-        try db.prepare(select ++ " AND number=?" ++ order)
     else
         try db.prepare(select ++ order);
     defer rows.close();
-    if (query.repo) |repo| {
-        if (query.pr) |pr| try rows.bind(.{ query.since, until, repo, pr, limit }) else try rows.bind(.{ query.since, until, repo, limit });
-    } else if (query.pr) |pr| {
-        try rows.bind(.{ query.since, until, pr, limit });
+    if (query.pull) |pull| {
+        try rows.bind(.{ query.since, until, pull.repo, pull.number, limit });
     } else {
         try rows.bind(.{ query.since, until, limit });
     }
@@ -266,18 +259,22 @@ test "legacy complete records import once and later writes leave older days read
     finish.outcome = .success;
     try append(a, root, finish);
     try append(a, root, finish);
-    const events = try read(a, root, .{ .since = sample.at, .now = sample.at, .repo = "Example/Repo", .pr = 7 });
+    var other_repo = finish;
+    other_repo.id = "another repo's attempt";
+    other_repo.scope.repo = "example/other";
+    try append(a, root, other_repo);
+    const events = try read(a, root, .{ .since = sample.at, .now = sample.at, .pull = .{ .repo = "Example/Repo", .number = 7 } });
     try t.expectEqual(@as(usize, 2), events.len);
     try t.expectEqual(.finished, events[0].kind);
     try t.expectEqual(@as(?u64, 89), events[0].duration_ms);
-    try t.expectEqual(@as(usize, 0), (try read(a, root, .{ .since = sample.at, .now = sample.at, .pr = 99 })).len);
+    try t.expectEqual(@as(usize, 0), (try read(a, root, .{ .since = sample.at, .now = sample.at, .pull = .{ .repo = "Example/Repo", .number = 99 } })).len);
     try t.expectEqual(@as(usize, 1), (try read(a, root, .{ .since = sample.at, .now = sample.at, .limit = 1 })).len);
     finish.at += 91 * std.time.s_per_day;
     finish.id = "later attempt";
     try append(a, root, finish);
     const history = try read(a, root, .{ .since = earlier.at, .now = finish.at });
-    try t.expectEqual(@as(usize, 4), history.len);
-    try t.expectEqual(earlier.at, history[3].at);
+    try t.expectEqual(@as(usize, 5), history.len);
+    try t.expectEqual(earlier.at, history[4].at);
 }
 
 test "parallel telemetry writers keep every record readable" {
@@ -312,7 +309,7 @@ test "parallel telemetry writers keep every record readable" {
     const rows = try read(a, scratch.dir, .{ .since = sample.at, .now = sample.at });
     try t.expectEqual(@as(usize, workers.len * 24), rows.len);
     for (1..workers.len + 1) |pr| {
-        const filtered = try read(a, scratch.dir, .{ .since = sample.at, .now = sample.at, .pr = @intCast(pr) });
+        const filtered = try read(a, scratch.dir, .{ .since = sample.at, .now = sample.at, .pull = .{ .repo = sample.scope.repo, .number = @intCast(pr) } });
         try t.expectEqual(@as(usize, 24), filtered.len);
         const last_id = try std.fmt.allocPrint(a, "{d}-23", .{pr});
         try t.expectEqualStrings(last_id, filtered[0].id);
@@ -338,7 +335,7 @@ test "verdicts are durable separately from provider starts" {
         .complete = true,
     });
     try t.expectEqual(@as(usize, 0), (try read(a, scratch.dir, .{ .since = sample.at, .now = sample.at })).len);
-    const verdicts = try readVerdicts(a, scratch.dir, .{ .since = sample.at, .now = sample.at, .pr = 7 });
+    const verdicts = try readVerdicts(a, scratch.dir, .{ .since = sample.at, .now = sample.at, .pull = .{ .repo = sample.scope.repo, .number = sample.scope.pr } });
     try t.expectEqual(@as(usize, 1), verdicts.len);
     try t.expectEqual(@as(?u64, 81), verdicts[0].github_review_id);
 }
