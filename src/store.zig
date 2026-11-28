@@ -168,6 +168,16 @@ pub const Store = struct {
         return isPaused(db, repo);
     }
 
+    pub fn pausedRepos(self: Store) ![]const []const u8 {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare("SELECT name FROM paused_repository");
+        defer rows.close();
+        var names: std.ArrayList([]const u8) = .empty;
+        while (try rows.step()) try names.append(self.a, try self.a.dupe(u8, rows.bytes(0)));
+        return names.toOwnedSlice(self.a);
+    }
+
     fn isPaused(db: sqlite.Db, repo: []const u8) !bool {
         const row = try db.prepare("SELECT 1 FROM paused_repository WHERE name=?");
         defer row.close();

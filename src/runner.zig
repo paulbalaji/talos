@@ -375,7 +375,10 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         } else {
             try t.expectEqualStrings(if (io.eq(u8, case.name, "invalid")) "private-response-content" else valid_review, try reply);
         }
-        const events = try metrics.read(a, workspace.dir, .{ .since = std.time.timestamp() - std.time.s_per_day, .pr = 15 });
+        const events = try metrics.read(a, workspace.dir, .{
+            .since = std.time.timestamp() - std.time.s_per_day,
+            .pull = .{ .repo = recorder.scope.repo, .number = recorder.scope.pr },
+        });
         try t.expectEqual(count * 2, events.len);
         try t.expectEqualStrings(events[1].id, events[0].id);
         try t.expectEqual(metrics.Stage.completion, events[0].scope.stage);
