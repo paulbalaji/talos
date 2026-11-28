@@ -88,7 +88,7 @@ button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .66; }
 a { color: var(--accent); text-underline-offset: .2em; }
 p, h1, h2, h3 { margin: 0; }
-h1, h2, h3 { font-weight: 600; line-height: 1.25; }
+h1, h2, h3 { font-weight: 400; line-height: 1.25; }
 h1 { font-size: 1.375rem; letter-spacing: -.035em; }
 h2 { font-size: .9375rem; letter-spacing: -.02em; }
 h3 { font-size: .875rem; }
@@ -351,7 +351,7 @@ input::placeholder { color: var(--dim); }
 .field > input, .field > select { width: 100%; min-width: 0; }
 .review-focuses { margin: 0; min-width: 0; padding: 0; border: 0; color: var(--muted); font-size: var(--text-size); }
 .review-focuses legend { padding: 0; }
-.review-focuses p { margin: 0 0 .3rem; color: var(--dim); font-family: var(--reading); font-size: var(--reading-size); }
+.review-focuses p { margin: 0 0 .3rem; color: var(--dim); font-size: var(--secondary-size); }
 .focus-toggles { display: flex; flex-wrap: wrap; gap: .25rem; }
 .focus-toggles label { position: relative; }
 .focus-toggles input { position: absolute; opacity: 0; }
@@ -389,7 +389,7 @@ table {
 th {
   color: var(--muted);
   font-size: var(--label-size);
-  font-weight: 600;
+  font-weight: 400;
   letter-spacing: .06em;
   background: var(--surface);
   text-transform: uppercase;
@@ -417,13 +417,13 @@ th:last-child, td:last-child { padding-right: .74rem; }
   text-underline-offset: .22em;
 }
 .review-link:hover { color: var(--accent); text-decoration: underline; }
-.review-number { flex: none; }
+.review-number { flex: none; font-size: var(--secondary-size); }
 .review-title {
   display: -webkit-box;
   overflow: hidden;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  font: 400 var(--reading-size)/1.4 var(--reading);
+  font-weight: 400;
   overflow-wrap: anywhere;
 }
 .review-repo, .data-note { color: var(--dim); font-size: var(--secondary-size); }
@@ -625,7 +625,7 @@ progress::-moz-progress-bar { background: var(--accent); }
 .metric .metric-detail { color: var(--dim); font-size: var(--secondary-size); }
 .chart-panel { margin-bottom: 1rem; }
 .chart-canvas { display: block; width: 100%; height: 11rem; }
-.chart-guide { margin-top: .5rem; font-family: var(--reading); font-size: var(--text-size); color: var(--dim); }
+.chart-guide { margin-top: .5rem; font-size: var(--secondary-size); color: var(--dim); }
 .chart-panel details { margin-top: .55rem; }
 .chart-panel summary { color: var(--muted); font-size: var(--text-size); cursor: pointer; }
 .chart-panel details .table-wrap { margin-top: .55rem; }
@@ -690,7 +690,7 @@ dialog::backdrop { background: #06080ac9; }
   color: var(--muted);
   font-size: var(--text-size);
 }
-.detail-note { margin-top: .35rem; color: var(--warn); font-family: var(--reading); font-size: var(--text-size); }
+.detail-note { margin-top: .35rem; color: var(--warn); font-size: var(--secondary-size); }
 .review-verdict-card, .review-finding {
   --review-tone: var(--line);
   overflow: hidden;
