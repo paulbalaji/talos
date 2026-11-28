@@ -18,7 +18,7 @@ const batch_size = 32;
 const thread_context_limit = 12 * 1024;
 const thread_excerpt_limit = 2 * 1024;
 const max_thread_excerpts = 12;
-pub const max_requests = core.max_evidence_requests;
+pub const max_requests = core.max_supplement_requests;
 const supplement_limit = 32 * 1024;
 const scraper_context_limit = 10 * 1024;
 const delta_limit = 12 * 1024;
@@ -26,6 +26,7 @@ const excerpt_blob_limit = 128 * 1024;
 const excerpt_source_limit = 512 * 1024;
 const excerpt_line_limit = 120;
 const whole_evidence_limit = 8 * 1024;
+const max_anchor_matches = 6;
 const registry_diff_limit = 16 * 1024;
 const registry_pin_path = ".registryrc";
 const agent_image_diff_limit = 16 * 1024;
@@ -940,7 +941,7 @@ pub const Git = struct {
     }
 
     fn appendThreadExcerpts(self: Git, cache_path: []const u8, head: []const u8, files: []const github.File, threads: []const core.Thread, diff_complete: bool, evidence: *std.ArrayList(u8), remaining: *usize) !usize {
-        var seen: [max_thread_excerpts]struct { path: []const u8, line: u32 } = undefined;
+        var seen: [max_thread_excerpts]struct { path: []const u8, line: ?u32 } = undefined;
         var attempted: usize = 0;
         var missing: usize = 0;
         var thread_remaining: usize = @min(thread_context_limit, remaining.*);
@@ -957,7 +958,7 @@ pub const Git = struct {
                 seen[attempted] = .{ .path = thread.path, .line = line };
                 attempted += 1;
                 const budget: usize = @min(thread_remaining, thread_excerpt_limit);
-                var left = budget;
+                var left: usize = budget;
                 const request: core.EvidenceRequest = .{ .path = thread.path, .start_line = @max(1, line -| 8), .end_line = line +| 8 };
                 const complete = self.appendExcerpt(cache_path, head, request, line, evidence, &left) catch |err| switch (err) {
                     error.OutOfMemory => return err,
@@ -969,6 +970,24 @@ pub const Git = struct {
             }
             if ((!diff_complete or !anchor(files, thread.path, line)) and
                 !(!diff_complete and core.Discussion.automatedThread(thread))) missing += 1;
+        }
+        // Outdated and file-level comments have no current line to anchor.
+        // Keep their current file available when it fits the thread budget.
+        for (threads) |thread| {
+            if (attempted == seen.len or thread_remaining <= 160) break;
+            if (thread.isResolved or (!thread.isOutdated and thread.line != null) or core.Discussion.automatedThread(thread)) continue;
+            const duplicate = for (seen[0..attempted]) |target| {
+                if (target.line == null and eq(u8, target.path, thread.path)) break true;
+            } else false;
+            if (duplicate) continue;
+            seen[attempted] = .{ .path = thread.path, .line = null };
+            attempted += 1;
+            const budget = @min(thread_remaining, thread_excerpt_limit);
+            var left: usize = budget;
+            if (try self.appendSmallEvidence(cache_path, head, thread.path, evidence, &left)) {
+                thread_remaining -= budget - left;
+                remaining.* -= budget - left;
+            }
         }
         return missing;
     }
@@ -1106,7 +1125,7 @@ pub const Git = struct {
             } else |err| {
                 if (err == error.OutOfMemory) return err;
                 if (!tried_whole.isSet(index) and
-                    (err == error.ExcerptAnchorAmbiguous or err == error.ExcerptAnchorMissing or err == error.ExcerptPastEnd) and
+                    (err == error.ExcerptAnchorMissing or err == error.ExcerptPastEnd) and
                     try self.appendSmallEvidence(cache_path, head, request.path, &evidence, &remaining))
                 {
                     try appendSharedExcerpt(a, &excerpts, bounded, group, start_offset, evidence.items.len);
@@ -1137,7 +1156,7 @@ pub const Git = struct {
             error.OutOfMemory => return err,
             else => return false,
         };
-        const limit = @min(whole_evidence_limit, remaining.* - name.len - 160);
+        const limit = @min(max_blob_size, remaining.* - name.len - 160);
         const blob = self.pinnedText(cache_path, oid, limit) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
@@ -1151,16 +1170,44 @@ pub const Git = struct {
     }
 
     fn appendExcerpt(self: Git, cache_path: []const u8, head: []const u8, request: core.EvidenceRequest, anchor_line: ?u32, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
-        const a = self.cmd.a;
         if (!core.validPath(request.path) or sensitive(request.path)) return error.DisallowedExcerptPath;
         if (remaining.* <= request.path.len + 160) return error.ExcerptBudget;
         const blob = try self.pinnedText(cache_path, try self.pinnedOid(cache_path, head, request.path), excerpt_source_limit);
-        const lines = if (request.line_contains) |needle| try anchoredRange(blob, needle) else try excerptRange(request.start_line, request.end_line);
+        if (request.line_contains) |needle| {
+            const matches = try anchorMatches(blob, needle);
+            const after: u32 = if (matches.len == 1) 80 else 12;
+            const complete = !matches.limited;
+            var index: usize = 0;
+            const before = evidence.items.len;
+            while (index < matches.len) {
+                const first = @max(1, matches.lines[index] -| 6);
+                var last = matches.lines[index] +| after;
+                index += 1;
+                while (index < matches.len and matches.lines[index] -| 6 <= last +| 1 and
+                    (matches.lines[index] +| after) - first < excerpt_line_limit) : (index += 1)
+                {
+                    last = matches.lines[index] +| after;
+                }
+                const lines = try excerptRange(first, last);
+                const provided = self.appendExcerptRange(request.path, blob, lines, anchor_line, evidence, remaining) catch |err| {
+                    if (err == error.OutOfMemory or evidence.items.len == before) return err;
+                    return false;
+                };
+                if (!provided) return false;
+            }
+            return complete;
+        }
+        return self.appendExcerptRange(request.path, blob, try excerptRange(request.start_line, request.end_line), anchor_line, evidence, remaining);
+    }
+
+    fn appendExcerptRange(self: Git, name: []const u8, blob: []const u8, lines: ExcerptRange, anchor_line: ?u32, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
+        const a = self.cmd.a;
+        if (remaining.* <= name.len + 160) return error.ExcerptBudget;
         const excerpt = try excerptLines(blob, lines);
         if (anchor_line) |line| {
             if (excerpt.end < line) return error.ExcerptPastEnd;
         }
-        const bytes = remaining.* - request.path.len - 160;
+        const bytes = remaining.* - name.len - 160;
         const prefix = if (excerpt.text.len <= bytes) excerpt.text else trimmed: {
             const newline = std.mem.lastIndexOfScalar(u8, excerpt.text[0..bytes], '\n') orelse return error.ExcerptBudget;
             break :trimmed excerpt.text[0 .. newline + 1];
@@ -1169,10 +1216,10 @@ pub const Git = struct {
         if (anchor_line) |line| {
             if (end < line) return error.ExcerptBudget;
         }
-        const complete = !(excerpt.more and (lines.clipped or (request.end_line == null and request.line_contains == null))) and prefix.len == excerpt.text.len;
+        const complete = !(excerpt.more and lines.clipped) and prefix.len == excerpt.text.len;
         const start = evidence.items.len;
         try evidence.writer(a).print("\nPinned head file {s}, lines {d}-{d}{s}:\n{s}\n", .{
-            request.path, lines.start, end, if (complete) "" else " (excerpt clipped by budget)", prefix,
+            name, lines.start, end, if (complete) "" else " (excerpt clipped by budget)", prefix,
         });
         remaining.* -= evidence.items.len - start;
         return complete;
@@ -1434,27 +1481,35 @@ fn containsAnchor(text: []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn anchoredLine(blob: []const u8, needle: []const u8) !u32 {
+const AnchorMatches = struct {
+    lines: [max_anchor_matches]u32 = undefined,
+    len: usize = 0,
+    limited: bool = false,
+};
+
+fn findAnchorMatches(blob: []const u8, needle: []const u8) AnchorMatches {
+    var matches: AnchorMatches = .{};
     var lines = std.mem.splitScalar(u8, blob, '\n');
     var line: u32 = 1;
-    var anchor_index: ?u32 = null;
     while (lines.next()) |text| : (line += 1) {
         if (!containsAnchor(text, needle)) continue;
-        if (anchor_index != null) return error.ExcerptAnchorAmbiguous;
-        anchor_index = line;
+        if (matches.len == matches.lines.len) {
+            matches.limited = true;
+            break;
+        }
+        matches.lines[matches.len] = line;
+        matches.len += 1;
     }
-    return anchor_index orelse return error.ExcerptAnchorMissing;
+    return matches;
 }
 
-fn anchoredRange(blob: []const u8, needle: []const u8) !ExcerptRange {
-    const match = anchoredLine(blob, needle) catch |err| switch (err) {
-        error.ExcerptAnchorMissing => if (std.mem.startsWith(u8, needle, "fn ") and std.mem.endsWith(u8, needle, "("))
-            try anchoredLine(blob, needle[0 .. needle.len - 1])
-        else
-            return err,
-        else => return err,
-    };
-    return excerptRange(@max(1, match -| 6), match +| 80);
+fn anchorMatches(blob: []const u8, needle: []const u8) !AnchorMatches {
+    var matches = findAnchorMatches(blob, needle);
+    if (matches.len == 0 and
+        ((std.mem.startsWith(u8, needle, "fn ") and std.mem.endsWith(u8, needle, "(")) or std.mem.endsWith(u8, needle, ".")))
+        matches = findAnchorMatches(blob, needle[0 .. needle.len - 1]);
+    if (matches.len == 0) return error.ExcerptAnchorMissing;
+    return matches;
 }
 
 fn excerptLines(blob: []const u8, request: ExcerptRange) !struct { text: []const u8, end: u32, more: bool } {
@@ -1489,7 +1544,6 @@ fn excerptOmission(err: anyerror) []const u8 {
         error.ExcerptNotText => "file is not UTF-8 text",
         error.ExcerptPastEnd => "range starts after the end of the file",
         error.ExcerptAnchorMissing => "anchor missing at the pinned head",
-        error.ExcerptAnchorAmbiguous => "anchor matches multiple lines",
         else => "source could not be read",
     };
 }
@@ -1737,15 +1791,16 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
         const tree = io.trim(u8, try git.git(path, &.{"mktree"}, input), "\n");
         commit.* = io.trim(u8, try git.git(path, &.{ "commit-tree", tree, "-m", "fixture" }, ""), "\n");
     }
-    const result = try git.readSupplement(path, commits[1], commits[0], &.{
+    const requests = [_]core.EvidenceRequest{
         .{ .path = "caller.zig", .start_line = 2, .end_line = 2 },
         .{ .path = ".env.local", .start_line = null, .end_line = null },
         .{ .path = "linked.zig", .start_line = null, .end_line = null },
         .{ .path = "../caller.zig", .start_line = null, .end_line = null },
         .{ .path = "untracked.zig", .start_line = 1, .end_line = null },
         .{ .path = "caller.zig", .start_line = 20, .end_line = null },
-        .{ .path = "over-budget.zig", .start_line = 1, .end_line = null },
-    });
+    } ++ [_]core.EvidenceRequest{.{ .path = ".env.local", .start_line = null, .end_line = null }} ** (max_requests - 6) ++
+        [_]core.EvidenceRequest{.{ .path = "over-budget.zig", .start_line = 1, .end_line = null }};
+    const result = try git.readSupplement(path, commits[1], commits[0], &requests);
     try t.expect(result.limited);
     for ([_][]const u8{ "\n-old behavior\n+new behavior", "Complete pinned head file caller.zig (3 lines):", "invalid or sensitive path", "not a regular tracked file", "path absent at the pinned head", "request budget" }) |part| {
         try t.expect(std.mem.indexOf(u8, result.evidence, part) != null);
@@ -1823,6 +1878,13 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
     try t.expect(std.mem.indexOf(u8, evidence.items, "DO NOT PRESENT") == null);
     try t.expectError(error.ExcerptTooLarge, git.pinnedBlob(path, docs_blob));
     evidence.clearRetainingCapacity();
+    var outdated = current;
+    outdated.isOutdated = true;
+    outdated.path = "change.zig";
+    try t.expectEqual(@as(usize, 0), try git.appendThreadExcerpts(path, commits[1], &.{}, &.{ outdated, outdated }, true, &evidence, &remaining));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, evidence.items, "new behavior"));
+    try t.expect(std.mem.indexOf(u8, evidence.items, "old behavior") == null);
+    evidence.clearRetainingCapacity();
     remaining = context_limit;
     try t.expect(try git.appendExcerpt(path, new_head, .{
         .path = docs,
@@ -1846,10 +1908,13 @@ test "example verification requires identical complete single-line assignments" 
 test "pinned anchors distinguish identifier suffixes and Rust generics" {
     const t = std.testing;
     const code = "class CcsAuthError { }\nclass CcsAuth { }\n";
-    try t.expectEqual(@as(u32, 2), try anchoredLine(code, "class CcsAuth"));
+    const declaration = try anchorMatches(code, "class CcsAuth");
+    try t.expectEqualSlices(u32, &.{2}, declaration.lines[0..declaration.len]);
     const rust = "fn read_archive() {}\nfn read<T>() {}\nfn unrelated() { read(); }\n";
-    try t.expectEqual(@as(u32, 82), (try anchoredRange(rust, "fn read(")).end);
-    try t.expectError(error.ExcerptAnchorAmbiguous, anchoredRange(rust ++ "fn read<U>() {}\n", "fn read("));
+    const generic = try anchorMatches(rust ++ "fn read<U>() {}\n", "fn read(");
+    try t.expectEqualSlices(u32, &.{ 2, 4 }, generic.lines[0..generic.len]);
+    const member = try anchorMatches("this.reader = reader;\nthis.readerOptions = defaultOptions;\nf(this.reader, true);\n", "this.reader.");
+    try t.expectEqualSlices(u32, &.{ 1, 3 }, member.lines[0..member.len]);
 }
 
 test "source excerpts cap requested lines and preserve the last line without a newline" {
@@ -1869,10 +1934,12 @@ test "source excerpts cap requested lines and preserve the last line without a n
 test "an exact source anchor fetches a declaration beyond the first excerpt" {
     const t = std.testing;
     const source = "// prefix\n" ** 180 ++ "function parseId(value: unknown) {\n  return value;\n}\n" ++ "// suffix\n" ** 100;
-    const span = try anchoredRange(source, "function parseId(");
-    try t.expectEqual(@as(u32, 175), span.start);
-    const excerpt = try excerptLines(source, span);
+    const matches = try anchorMatches(source, "function parseId(");
+    try t.expectEqualSlices(u32, &.{181}, matches.lines[0..matches.len]);
+    const excerpt = try excerptLines(source, try excerptRange(matches.lines[0] - 6, matches.lines[0] + 80));
     try t.expect(std.mem.indexOf(u8, excerpt.text, "return value;") != null);
-    try t.expectError(error.ExcerptAnchorAmbiguous, anchoredRange(source, "// prefix"));
-    try t.expectError(error.ExcerptAnchorMissing, anchoredRange(source, "function absent("));
+    const repeated = try anchorMatches(source, "// prefix");
+    try t.expect(repeated.limited);
+    try t.expectEqual(@as(usize, max_anchor_matches), repeated.len);
+    try t.expectError(error.ExcerptAnchorMissing, anchorMatches(source, "function absent("));
 }
