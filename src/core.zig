@@ -2145,8 +2145,9 @@ pub fn run(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?Resul
 fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const ReviewSection {
     const large = snap.diff orelse return &.{};
     if (large.patch.len == large.end - large.start) return &.{};
-    const split = try review_sections.split(a, large.patch);
-    if (split.parts.len == 0) return &.{};
+    const limit = review_context_limit - 20 * 1024;
+    const standalone_limit = review_context_limit - 12 * 1024;
+    var splitter: review_sections.Splitter = .{ .patch = large.patch, .standalone_limit = standalone_limit };
 
     var scoped = snap.*;
     var reasons: std.ArrayList([]const u8) = .empty;
@@ -2156,49 +2157,53 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     scoped.coverage_reasons = reasons.items;
     scoped.limited = reasons.items.len != 0;
     scoped.optional_evidence_start = null;
-    if (split.omitted()) try scoped.markLimited(a, "Some merge-base diff hunks exceeded the section limits.");
     var sections: std.ArrayList(ReviewSection) = .empty;
-    var section_discussion = discussion;
-    var compacted = false;
+    var compact_discussion: ?Discussion = null;
     var has_thread_section = false;
     const separate_threads = "Assess only source in this section. Thread assessment is handled separately. Report independently verified source defects as findings on changed lines.\n\n";
     const historical: PriorDelta = .{ .coverage_reasons = prior_delta.coverage_reasons };
-    for (split.parts, 1..) |part, ordinal| {
+    const briefing = "Review this diff section. Assess all changed hunks supplied here, and report findings only on those hunks. " ++
+        "Assess an existing thread here if its evidence is present. Other sections are reviewed separately. " ++
+        "Request exact pinned source if a material dependency is missing. Judge completeness for this section.\n\n";
+    var candidate = std.heap.ArenaAllocator.init(a);
+    defer candidate.deinit();
+    const scratch = candidate.allocator();
+    while (true) {
+        _ = candidate.reset(.retain_capacity);
+        const part = (try splitter.next(scratch)) orelse break;
+        if (sections.items.len == review_sections.max_sections) {
+            try scoped.markLimited(a, "The merge-base diff exceeded the number of review sections.");
+            break;
+        }
+        const first = sections.items.len == 0;
         const patch = part.patch;
-        const briefing = try io.fmt(
-            a,
-            "Review diff section {d} of {d}. Assess all changed hunks supplied here, and report findings only on those hunks. " ++
-                "Assess an existing thread here if its evidence is present. Other sections are reviewed separately. " ++
-                "Request exact pinned source if a material dependency is missing. Judge completeness for this section.\n\n",
-            .{ ordinal, split.parts.len },
-        );
-        const diff = try std.mem.concat(a, u8, &.{ "Merge-base diff:\n", patch });
-        scoped.evidence = if (ordinal == 1)
-            try std.mem.concat(a, u8, &.{ snap.evidence[0..large.start], patch, snap.evidence[large.end..] })
+        const diff = try std.mem.concat(scratch, u8, &.{ "Merge-base diff:\n", patch });
+        scoped.evidence = if (first)
+            try std.mem.concat(scratch, u8, &.{ snap.evidence[0..large.start], patch, snap.evidence[large.end..] })
         else
             diff;
-        const limit = review_context_limit - 20 * 1024;
-        var rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
-        if (ordinal == 1 and briefing.len + rendered.len > limit) {
-            scoped.evidence = try std.mem.concat(a, u8, &.{ snap.thread_evidence, diff });
-            rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+        var section_discussion = discussion;
+        var rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+        if (first and briefing.len + rendered.len > limit) {
+            scoped.evidence = try std.mem.concat(scratch, u8, &.{ snap.thread_evidence, diff });
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
-        if (!compacted and briefing.len + rendered.len > limit) {
-            section_discussion = try discussion.compactThreads(a);
-            compacted = true;
-            rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+        if (briefing.len + rendered.len > limit) {
+            if (compact_discussion == null) compact_discussion = try discussion.compactThreads(a);
+            section_discussion = compact_discussion.?;
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
-        if (ordinal == 1 and snap.thread_evidence.len != 0 and briefing.len + rendered.len > limit) {
+        if (first and snap.thread_evidence.len != 0 and briefing.len + rendered.len > limit) {
             scoped.evidence = diff;
-            rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
         // A standalone hunk can use some of the supplemental budget. Its
         // actual prompt size still leaves room for a bounded evidence pass.
-        const hard_limit: usize = if (patch.len > review_sections.bytes_per_section) review_context_limit - 12 * 1024 else limit;
+        const hard_limit: usize = if (patch.len > review_sections.bytes_per_section) standalone_limit else limit;
         var section_notice: []const u8 = "";
         if (briefing.len + rendered.len > hard_limit and section_discussion.threads.len != 0) {
             const conversation_only: Discussion = .{ .comments = section_discussion.comments };
-            rendered = try reviewPrompt(a, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
             section_notice = separate_threads;
         }
         if (briefing.len + section_notice.len + rendered.len > hard_limit) {
@@ -2207,18 +2212,69 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
         }
         has_thread_section = has_thread_section or section_notice.len == 0;
         try sections.append(a, .{
-            .evidence = scoped.evidence,
+            .evidence = try a.dupe(u8, scoped.evidence),
             .context = try std.mem.concat(a, u8, &.{ briefing, section_notice, rendered }),
-            .patch = patch,
+            .patch = try a.dupe(u8, patch),
             .units = part.units,
             .source_only = section_notice.len != 0,
         });
     }
     if (sections.items.len == 0) return &.{};
+    if (splitter.omitted) try scoped.markLimited(a, "Some merge-base diff hunks exceeded the section limits.");
     if (!has_thread_section) try scoped.markLimited(a, "No source section could include the review thread context.");
     scoped.evidence = sections.items[0].evidence;
     snap.* = scoped;
     return sections.items;
+}
+
+test "a large hunk that fits the rendered prompt counts toward coverage" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
+    const first = "@@ -1 +1 @@\n-old\n+new\n";
+    const last = "@@ -10,0 +11,1900 @@\n" ++ ("+    covering another input case\n" ** 1900);
+    const evidence = "Merge-base diff:\n" ++ header ++ first;
+    var snap: Snapshot = .{
+        .merge_base = "b" ** 40,
+        .evidence = evidence,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = header ++ first ++ last, .start = evidence.len - header.len - first.len, .end = evidence.len },
+    };
+    const pr: Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    const sections = try prepareSections(arena.allocator(), repo, pr, &snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), sections.len);
+    try t.expectEqualStrings(header ++ last, sections[1].patch);
+    try t.expect(!snap.limited);
+}
+
+test "a section that fails rendering leaves the next section its slot and initial evidence" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
+    const rejected = "@@ -1 +1 @@\n+" ++ "\t" ** (60 * 1024) ++ "\n";
+    const fits = "@@ -3 +3 @@\n+" ++ "x" ** (30 * 1024) ++ "\n";
+    const prefix = "Initial thread source\n\nMerge-base diff:\n";
+    const evidence = prefix ++ header;
+    var snap: Snapshot = .{
+        .merge_base = "b" ** 40,
+        .evidence = evidence,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = header ++ rejected ++ fits ** (review_sections.max_sections + 1), .start = prefix.len, .end = evidence.len },
+    };
+    const pr: Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    const sections = try prepareSections(a, repo, pr, &snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqual(review_sections.max_sections, sections.len);
+    try t.expectEqualStrings(header ++ fits, sections[0].patch);
+    try t.expect(std.mem.startsWith(u8, sections[0].evidence, prefix));
+    try t.expect(snap.limited);
+    try t.expectEqual(@as(usize, 2), snap.coverage_reasons.len);
 }
 
 test "resolved and automated transcripts cannot crowd source sections out of a rereview" {
