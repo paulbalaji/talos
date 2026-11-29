@@ -1808,7 +1808,7 @@ const Main = struct {
                 }
                 return self.finishReviews(state, work, outcome.review_results orelse outcome.progress.results) catch |err| {
                     if (report.diff_sections != 0 and work.job.phase == .pending) {
-                        if (err == error.ThreadsChanged or err == error.TargetChanged or err == error.GitHubRateLimited) {
+                        if (err == error.ThreadsChanged or err == error.TargetChanged or retryableReviewRead(err)) {
                             try self.keepSectionReview(state, work, outcome.progress, report.diff_sections);
                             if (err == error.ThreadsChanged) return;
                         }
@@ -1848,7 +1848,7 @@ const Main = struct {
         }
         _ = core.finish(self.a, &work.adapter, work.adapter.repo, work.job, work.prepared, reviews) catch |err| {
             // An uncertain publication may only be reconciled by its receipt.
-            if (err == error.GitHubRateLimited and work.job.phase == .pending) try self.keepAnalysis(state, work, reviews);
+            if (retryableReviewRead(err) and work.job.phase == .pending) try self.keepAnalysis(state, work, reviews);
             return err;
         };
     }
@@ -1865,13 +1865,26 @@ const Main = struct {
     }
 
     fn keepAnalysis(self: Main, state: *store.State, work: *ReviewWorker, reviews: []const core.ReviewerResult) !void {
-        // Bound transient checkpoints to one full batch, even after repeated rate limits.
+        // Bound transient checkpoints to one full batch, even after repeated read failures.
         if (retainedCount(state) >= queue.parallel_jobs) return;
         work.job.analysis = try core.SavedAnalysis.save(self.a, work.adapter.repo, work.prepared, reviews);
     }
 
+    fn retryableReviewRead(err: anyerror) bool {
+        return switch (err) {
+            error.GitHubRateLimited,
+            error.GitHubIdentityFailed,
+            error.GitHubPullFailed,
+            error.GitHubReviewsFailed,
+            error.GitHubStackFailed,
+            error.GitHubThreadsFailed,
+            => true,
+            else => false,
+        };
+    }
+
     fn jobFailed(self: Main, state: *store.State, entry: *core.Entry, job: *core.Job, err: anyerror) !void {
-        if (err != error.GitHubRateLimited) job.analysis = null;
+        if (!retryableReviewRead(err)) job.analysis = null;
         if (err == error.StackChanged or err == error.GitHubStackChanged) entry.next_scan = 0;
         const now = std.time.timestamp();
         state.queue_budget.noteFailure(now, err);
@@ -3395,6 +3408,37 @@ test "queuing a finished head retries insufficient evidence and leaves deliberat
     prior.commit_id = "c" ** 40;
     try db.saveResultAndState(entries[0].repo.name, pull.number, prior, &state);
     try t.expectEqual(.complete, (try app.enqueuePinnedPull(&state, &entries[0], pull, null)).phase);
+}
+
+test "retryable GitHub reads preserve analysis and target changes invalidate it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try io.temp(a);
+    defer std.fs.deleteTreeAbsolute(path) catch {};
+    var db = try store.Store.open(a, path);
+    defer db.dir.close();
+    const env = std.process.EnvMap.init(a);
+    const app: Main = .{ .a = a, .db = db, .env = &env, .home = path, .scratch = path, .scratch_dir = db.dir };
+    var jobs = [_]core.Job{.{
+        .number = 7,
+        .head = "a" ** 40,
+        .analysis = .{ .fingerprint = @splat(1), .results = &.{} },
+    }};
+    var entries = [_]core.Entry{.{ .repo = .{ .name = "test/repo", .login = "reviewer" }, .jobs = &jobs }};
+    var state: store.State = .{ .entries = &entries };
+
+    try app.jobFailed(&state, &entries[0], &jobs[0], error.GitHubThreadsFailed);
+    const retained = try db.load();
+    try t.expect(retained.entries[0].jobs[0].analysis != null);
+    try t.expectEqual(@as(u8, 1), retained.entries[0].jobs[0].attempts);
+    try t.expectEqualStrings("GitHubThreadsFailed", retained.entries[0].errors[0].detail);
+
+    try app.jobFailed(&state, &entries[0], &jobs[0], error.TargetChanged);
+    const invalidated = try db.load();
+    try t.expect(invalidated.entries[0].jobs[0].analysis == null);
+    try t.expectEqual(@as(i64, 0), invalidated.entries[0].next_scan);
 }
 
 test "a worker admitted before an ignore cannot finish or post its review" {
