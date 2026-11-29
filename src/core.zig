@@ -1412,10 +1412,15 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var repeated: usize = 0;
     for (groups) |group| {
         var message: std.ArrayList(u8) = .empty;
-        for (group.notes.items, 0..) |note, index| {
-            if (index != 0) try message.appendSlice(a, "\n\n");
+        for (group.notes.items) |note| {
+            const before = message.items.len;
+            if (before != 0) try message.appendSlice(a, "\n\n");
             try message.writer(a).print("**{s}.** ", .{@tagName(note.severity)});
             try reviewProse(a, &message, note.body);
+            if (message.items.len > body_limit) {
+                message.shrinkRetainingCapacity(before);
+                omitted += 1;
+            }
         }
         if (try adapter.anchor(pr, snap, group.path, group.line)) {
             for (threads) |thread| {

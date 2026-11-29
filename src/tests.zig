@@ -1180,6 +1180,40 @@ test "multiple reviewers produce one verified review with one comment per anchor
     try t.expectEqual(@as(usize, 3), fake.reviews_run);
 }
 
+test "too many findings on one line preserve a bounded comment and report limited coverage" {
+    var allocator = std.heap.ArenaAllocator.init(t.allocator);
+    defer allocator.deinit();
+    const a = allocator.allocator();
+    var findings: [18]core.Finding = undefined;
+    for (&findings, 0..) |*item, index| {
+        item.* = .{
+            .severity = .P3,
+            .path = "src/watch.rs",
+            .line = 20,
+            .body = try io.fmt(a, "Confirmed distinct defect {d}. " ++ "x" ** 3850, .{index}),
+        };
+    }
+    var first: core.Review = .{
+        .complete = true,
+        .summary = "First review.",
+        .findings = findings[0..9],
+        .existing_open_findings = &.{},
+        .non_blocking_threads = &.{},
+    };
+    const first_json = try io.json(a, first);
+    first.findings = findings[9..];
+    var configured = repo;
+    configured.additional_engines = &.{.claude};
+    var fake: Fake = .{ .a = a, .result = first_json, .other_results = &.{try io.json(a, first)} };
+    var job: core.Job = .{ .number = 42, .head = head };
+    const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 1), result.comments.len);
+    try t.expect(result.comments[0].body.len <= 60 * 1024);
+    const coverage = result.explanation.?.coverage;
+    try t.expect(!coverage.complete);
+    try t.expectEqual(@as(usize, 3), coverage.omitted_findings);
+}
+
 test "every configured reviewer must succeed and report complete coverage for approval" {
     var allocator = std.heap.ArenaAllocator.init(t.allocator);
     defer allocator.deinit();
