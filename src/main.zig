@@ -1026,10 +1026,10 @@ const Main = struct {
             try self.out("Updated {s} as {s}\n", .{ name, repo.login });
         } else {
             const pulls = try client.openPulls();
-            const natives = try client.nativeGroups(pulls);
+            var entry: core.Entry = .{ .repo = repo };
+            const natives = try client.nativeGroups(entry, pulls);
             var repo_dir = (try self.objectCache(repo).repoDir(true)) orelse return error.RepositoryDirectoryMissing;
             repo_dir.close();
-            var entry: core.Entry = .{ .repo = repo };
             try entry.discover(self.a, pulls, true);
             try stack.syncNative(&entry, self.a, natives);
             try stack.autogroup(&entry, self.a, pulls);
@@ -1087,7 +1087,7 @@ const Main = struct {
             }
             break :tracked unmatched.items;
         };
-        const natives = try client.nativeGroups(pulls);
+        const natives = try client.nativeGroups(entry.*, pulls);
         const pins = try client.stackPulls(try stack.numbers(self.a, entry.stacks));
         try entry.discover(self.a, pulls, false);
         try stack.refresh(entry, self.a, pins);
@@ -1318,12 +1318,13 @@ const Main = struct {
         if (!state.queue_budget.canScan(now)) return;
         var candidate: ?*followup.Job = null;
         for (state.followups) |*job| {
-            if (!job.active() or job.paused or job.next > now or try self.db.paused(job.source.repo)) continue;
+            if (!job.active() or job.paused or job.next > now) continue;
             const entry = state.find(job.source.repo) orelse continue;
             if (entry.isIgnored(job.source.pr)) continue;
             if (job.pr) |number| {
                 if (entry.isIgnored(number)) continue;
             }
+            if (try self.db.paused(job.source.repo)) continue;
             if (candidate == null or job.next < candidate.?.next) candidate = job;
         }
         const job = candidate orelse return;
@@ -1501,7 +1502,7 @@ const Main = struct {
 
     fn admit(self: Main, state: *store.State, counts: *queue.TickCounts, batch: *ReviewBatch, lane: *queue.RepoJobs, has_slot: bool) !bool {
         const entry = &state.entries[lane.index];
-        const allow_fresh_routed = retainedCount(state) + batch.pending < queue.parallel_jobs;
+        const allow_fresh_routed = !entry.repo.usesRouting() or retainedCount(state) + batch.pending < queue.parallel_jobs;
         const decision = state.queue_budget.pick(entry, std.time.timestamp(), batch.starts_left, batch.receipts_left, lane.selected(), batch.limited.load(.monotonic), batch.usageSnapshot(), allow_fresh_routed);
         if (decision.job == null and !decision.budget_deferred) return false;
         if (try self.db.paused(entry.repo.name)) return false;
@@ -2971,7 +2972,10 @@ test "a budget-deferred ensemble gets first turn after reload" {
     const commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const prior =
         "{\"id\":1,\"commit_id\":\"" ++ commit ++ "\",\"state\":\"COMMENTED\",\"user\":{\"login\":\"test\"},\"body\":null}";
-    try writeExecutable(db.dir, "gh", "#!/bin/sh\ncase \"$4\" in\n" ++
+    try writeExecutable(db.dir, "gh", "#!/bin/sh\n" ++
+        "if [ \"$1 $2\" = 'pr view' ]; then\n" ++
+        "  printf '{\"number\":%s,\"headRefOid\":\"" ++ commit ++ "\",\"baseRefOid\":\"" ++ commit ++ "\",\"isDraft\":false}' \"$3\"\n" ++
+        "  exit 0\nfi\ncase \"$4\" in\n" ++
         "  user) printf '%s' '{\"login\":\"test\"}' ;;\n" ++
         "  *'/reviews?per_page=100') printf '%s' '[[" ++ prior ++ "]]' ;;\n" ++
         "  *'/reviews/1') printf '%s' '" ++ prior ++ "' ;;\n" ++
@@ -3013,12 +3017,12 @@ test "a budget-deferred ensemble gets first turn after reload" {
     try t.expectEqual(core.Phase.pending, first.entries[1].jobs[0].phase);
     try t.expectEqual(core.Phase.complete, first.entries[2].jobs[0].phase);
     try t.expectEqual(core.Phase.complete, first.entries[0].jobs[1].phase);
-    try t.expectEqual(@as(u32, 9), first.queue_budget.last_tick.github_commands);
+    try t.expectEqual(@as(u32, 12), first.queue_budget.last_tick.github_commands);
     try t.expectEqual(@as(u32, 0), first.queue_budget.last_tick.reviewer_starts);
     try app.dispatch(&.{"tick"});
     const second = try db.load();
     try t.expectEqual(core.Phase.complete, second.entries[1].jobs[0].phase);
-    try t.expectEqual(@as(u32, 3), second.queue_budget.last_tick.github_commands);
+    try t.expectEqual(@as(u32, 4), second.queue_budget.last_tick.github_commands);
 }
 
 test "numbered preview accepts each mode and one operator prompt" {

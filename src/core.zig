@@ -2408,6 +2408,16 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
     const dry = mode == .preview;
     const options = if (dry) mode.preview.options orelse job.options else job.options;
     const can_publish = !dry and (repo.comments or repo.approvals);
+    const target = if (job.phase == .uncertain) null else current: {
+        const pr = switch (mode) {
+            .scheduled => try adapter.pull(job.number),
+            .preview => |preview| preview.pull orelse try adapter.pull(job.number),
+        };
+        if (pr.number != job.number or !isReviewable(pr) or !eq(u8, pr.headRefOid, job.head)) return error.TargetChanged;
+        if (!repo.allowsPull(pr)) return error.ForkReviewDisabled;
+        if (!validOid(pr.headRefOid) or !validOid(pr.baseRefOid)) return error.InvalidCommit;
+        break :current pr;
+    };
     const earlier_reviews = if (job.phase == .uncertain or can_publish) earlier: {
         try adapter.checkIdentity();
         const existing = try adapter.reviews(job.number);
@@ -2420,15 +2430,10 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         if (job.phase == .uncertain) return error.PublicationUnconfirmed;
         break :earlier existing;
     } else null;
-    const pr = switch (mode) {
-        .scheduled => try adapter.pull(job.number),
-        .preview => |preview| preview.pull orelse try adapter.pull(job.number),
-    };
-    if (pr.number != job.number or !isReviewable(pr) or !eq(u8, pr.headRefOid, job.head)) return error.TargetChanged;
-    if (!repo.allowsPull(pr)) return error.ForkReviewDisabled;
-    if (!validOid(pr.headRefOid) or !validOid(pr.baseRefOid)) return error.InvalidCommit;
-    const inherited: stack.Context = if (supports_stacks) try adapter.stackContext(pr, dry) else .{};
+    // Uncertain jobs return from receipt reconciliation without another review.
+    const pr = target orelse unreachable;
     var discussion = try adapter.reviewDiscussion(pr.number);
+    const inherited: stack.Context = if (supports_stacks) try adapter.stackContext(pr, dry) else .{};
     // Fingerprint the original transcript so old receipts still match.
     var snap = try adapter.snapshot(pr, discussion.threads);
     for (inherited.pins) |pin| {
@@ -2593,11 +2598,11 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, prepared: Prepared,
     const original_discussion: Discussion = .{ .threads = threads, .comments = prepared.comments };
     const sectioned = prepared.sections.len != 0;
     const reused = prepared.reused_results != null;
-    try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
     const latest = try adapter.pull(job.number);
     if (!sameTarget(pr, latest)) return error.TargetChanged;
     if (!repo.allowsPull(latest)) return error.ForkReviewDisabled;
     if (!eq(u8, pr.title, latest.title) or !eq(u8, pr.body, latest.body)) return error.ThreadsChanged;
+    try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
     if (supports_stacks) try adapter.checkStack(inherited);
     var reviewed = job.*;
     reviewed.review_input = prepared.review_input;

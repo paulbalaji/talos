@@ -42,7 +42,12 @@ const Fake = struct {
     optional_source: []const u8 = "",
     previous_delta: []const u8 = "",
     historical_coverage_reasons: []const []const u8 = &.{},
+    pull_reads: usize = 0,
+    identity_reads: usize = 0,
+    prior_reads: usize = 0,
     thread_reads: usize = 0,
+    discussion_unavailable: bool = false,
+    stack_reads: usize = 0,
     result: []const u8 = finding,
     other_results: []const []const u8 = &.{},
     fail_engine: ?core.Engine = null,
@@ -62,19 +67,24 @@ const Fake = struct {
     posted_result: ?core.Payload = null,
     saved_result: ?core.Result = null,
 
-    pub fn checkIdentity(_: *Fake) !void {}
+    pub fn checkIdentity(self: *Fake) !void {
+        self.identity_reads += 1;
+    }
 
     pub fn pull(self: *Fake, _: u32) !core.Pull {
+        self.pull_reads += 1;
         return self.target;
     }
 
     pub fn reviews(self: *Fake, _: u32) ![]const core.Prior {
+        self.prior_reads += 1;
         if (self.offered) |latest| return std.mem.concat(self.a, core.Prior, &.{ self.previous_reviews, &.{latest} });
         return self.previous_reviews;
     }
 
     pub fn reviewDiscussion(self: *Fake, _: u32) !core.Discussion {
         self.thread_reads += 1;
+        if (self.discussion_unavailable) return error.GitHubThreadsFailed;
         return .{
             .threads = if (self.thread_reads >= 3) self.late_discussion orelse self.discussion else self.discussion,
             .comments = if (self.thread_reads >= 3) self.late_comments orelse self.comments else self.comments,
@@ -101,6 +111,7 @@ const Fake = struct {
     }
 
     pub fn stackContext(self: *Fake, _: core.Pull, _: bool) !stack.Context {
+        self.stack_reads += 1;
         return self.inherited;
     }
 
@@ -189,6 +200,33 @@ const Fake = struct {
         }
     }
 };
+
+test "prepare skips review history and source for rejected targets" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: Fake = .{ .a = a };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    fake.target.isCrossRepository = true;
+    try t.expectError(error.ForkReviewDisabled, core.prepare(a, &fake, repo, &job, .scheduled));
+    fake.target.isCrossRepository = false;
+    fake.target.headRefOid = changed;
+    try t.expectError(error.TargetChanged, core.prepare(a, &fake, repo, &job, .scheduled));
+    try t.expectEqual(@as(usize, 2), fake.pull_reads);
+    try t.expectEqual(@as(usize, 0), fake.identity_reads + fake.prior_reads + fake.thread_reads + fake.stack_reads);
+
+    job.phase = .uncertain;
+    try t.expectError(error.PublicationUnconfirmed, core.prepare(a, &fake, repo, &job, .scheduled));
+    try t.expectEqual(@as(usize, 2), fake.pull_reads);
+    try t.expectEqual(@as(usize, 1), fake.identity_reads);
+    try t.expectEqual(@as(usize, 1), fake.prior_reads);
+
+    job.phase = .pending;
+    fake.target = fixture_pull;
+    fake.discussion_unavailable = true;
+    try t.expectError(error.GitHubThreadsFailed, core.prepare(a, &fake, repo, &job, .scheduled));
+    try t.expectEqual(@as(usize, 0), fake.stack_reads);
+}
 
 test "same-head discussion changes get one new receipt and survive an ambiguous post" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);

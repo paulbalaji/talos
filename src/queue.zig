@@ -178,9 +178,11 @@ pub const Budget = struct {
 
     pub fn pick(self: Budget, entry: *core.Entry, now: i64, remaining: u32, receipts: u32, selected: []const u32, limited: u8, current: usage.Snapshot, allow_fresh_routed: bool) Pick {
         var result: Pick = .{};
+        if (self.github.until > now) return result;
         for (entry.jobs) |*job| {
+            if (job.next > now or std.mem.indexOfScalar(u32, selected, job.number) != null) continue;
             const at = self.eligibleAt(entry.*, job.*, now, limited, current) orelse continue;
-            if (at > now or std.mem.indexOfScalar(u32, selected, job.number) != null) continue;
+            if (at > now) continue;
             if (!allow_fresh_routed and entry.repo.usesRouting() and
                 job.phase == .pending and job.route_progress == null and job.analysis == null)
             {
