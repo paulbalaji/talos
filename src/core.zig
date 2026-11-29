@@ -56,6 +56,7 @@ pub const Repo = struct {
     claude_advisor: ClaudeAdvisor = .fable,
     comments: bool = false,
     approvals: bool = false,
+    allow_forks: bool = false,
     git: []const u8 = "git",
     gh: []const u8 = "gh",
     codex: []const u8 = "codex",
@@ -83,6 +84,10 @@ pub const Repo = struct {
         return self.routing_mode != .fixed or self.fallback_engines.len != 0 or self.reviewSize() > 1;
     }
 
+    pub fn allowsPull(self: Repo, pr: Pull) bool {
+        return self.allow_forks or !pr.fromFork(self.name);
+    }
+
     pub fn engines(self: Repo, a: A) ![]const Engine {
         return std.mem.concat(a, Engine, &.{ &.{self.engine}, self.additional_engines });
     }
@@ -103,6 +108,7 @@ pub const Pull = struct {
     headRefName: []const u8 = "",
     baseRefName: []const u8 = "",
     headRepository: ?stack.RepositoryRef = null,
+    isCrossRepository: bool = false,
     nativeStack: ?stack.NativeRef = null,
     isDraft: bool,
     state: []const u8 = "OPEN",
@@ -112,6 +118,12 @@ pub const Pull = struct {
     statusCheckRollup: ?[]const Check = null,
     mergeStateStatus: []const u8 = "",
     mergeCommit: ?struct { oid: []const u8 } = null,
+
+    pub fn fromFork(self: Pull, base_repo: []const u8) bool {
+        if (self.isCrossRepository) return true;
+        const head = self.headRepository orelse return false;
+        return !std.ascii.eqlIgnoreCase(head.nameWithOwner, base_repo);
+    }
 };
 
 const Check = struct {
@@ -592,6 +604,7 @@ const Discovery = struct {
     observed: bool = false,
     was_draft: bool = false,
     queued: bool = false,
+    from_fork: bool = false,
     ready_base: ?ReviewBase = null,
 };
 pub const SeenContext = struct {
@@ -616,9 +629,19 @@ pub const Entry = struct {
     stacks: []stack.Stack = &.{},
     discussion_cursor: usize = 0,
     ignored_pulls: []const u32 = &.{},
+    fork_pulls: []const u32 = &.{},
 
     pub fn isIgnored(self: Entry, number: u32) bool {
+        return self.isManuallyIgnored(number) or
+            (!self.repo.allow_forks and std.mem.indexOfScalar(u32, self.fork_pulls, number) != null);
+    }
+
+    pub fn isManuallyIgnored(self: Entry, number: u32) bool {
         return std.mem.indexOfScalar(u32, self.ignored_pulls, number) != null;
+    }
+
+    pub fn ignoresPull(self: Entry, pr: Pull) bool {
+        return self.isIgnored(pr.number) or !self.repo.allowsPull(pr);
     }
 
     pub fn setIgnored(self: *Entry, a: A, number: u32, ignored: bool) !void {
@@ -648,7 +671,7 @@ pub const Entry = struct {
     }
 
     pub fn queueReview(self: *Entry, a: A, pr: Pull, options: ?ReviewOptions, rerun_completed: bool) !void {
-        if (self.isIgnored(pr.number)) return error.IgnoredPullRequest;
+        if (self.ignoresPull(pr)) return error.IgnoredPullRequest;
         const all_models = if (options) |requested| requested.all_models else false;
         const selects_focus = if (options) |requested| (requested.explicit_mode or requested.all_models) and requested.request == null else false;
         for (self.jobs) |*job| {
@@ -722,14 +745,19 @@ pub const Entry = struct {
 
         var open: std.ArrayList(Seen) = .empty;
         errdefer open.deinit(a);
+        var forks: std.ArrayList(u32) = .empty;
+        errdefer forks.deinit(a);
         for (pulls) |pr| {
             if (!isReviewable(pr)) continue;
             if (!validOid(pr.headRefOid)) return error.InvalidCommit;
+            const from_fork = pr.fromFork(self.repo.name);
+            if (from_fork) try forks.append(a, pr.number);
             const seen: Seen = .{ .number = pr.number, .head = pr.headRefOid, .is_draft = pr.isDraft, .title = pr.title[0..safePrefix(pr.title, 300)] };
             try open.append(a, seen);
             const slot = try index.getOrPut(a, seen);
             if (!slot.found_existing) slot.value_ptr.* = .{};
             slot.value_ptr.ready_base = .fromPull(pr);
+            slot.value_ptr.from_fork = from_fork;
         }
         var retained: std.ArrayList(Job) = .empty;
         errdefer retained.deinit(a);
@@ -763,7 +791,8 @@ pub const Entry = struct {
         if (!baseline) {
             for (open.items) |seen| {
                 const flags = index.getPtr(seen).?;
-                if (self.isIgnored(seen.number) or flags.queued or (seen.is_draft and !self.drafts_baselined)) continue;
+                if (self.isManuallyIgnored(seen.number) or flags.queued or (seen.is_draft and !self.drafts_baselined)) continue;
+                if (flags.from_fork and !self.repo.allow_forks) continue;
                 if (flags.observed and (!flags.was_draft or seen.is_draft)) continue;
                 try retained.append(a, .{
                     .number = seen.number,
@@ -776,8 +805,11 @@ pub const Entry = struct {
         }
         const next_seen = try open.toOwnedSlice(a);
         errdefer a.free(next_seen);
+        const next_forks = try forks.toOwnedSlice(a);
+        errdefer a.free(next_forks);
         self.jobs = try retained.toOwnedSlice(a);
         self.seen = next_seen;
+        self.fork_pulls = next_forks;
         self.drafts_baselined = true;
     }
 
@@ -790,6 +822,37 @@ pub const Entry = struct {
         return candidate;
     }
 };
+
+test "discovery and manual queue exclude forks unless the repository opts in" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entry: Entry = .{ .repo = .{ .name = "example/repo", .login = "tester" } };
+    const internal: Pull = .{
+        .number = 1,
+        .headRefOid = "a" ** 40,
+        .headRepository = .{ .nameWithOwner = "Example/Repo" },
+        .isDraft = false,
+    };
+    const fork: Pull = .{
+        .number = 2,
+        .headRefOid = "b" ** 40,
+        .isCrossRepository = true,
+        .isDraft = false,
+    };
+    try entry.discover(a, &.{ internal, fork }, false);
+    try t.expectEqual(@as(usize, 1), entry.jobs.len);
+    try t.expectEqual(internal.number, entry.jobs[0].number);
+    try t.expect(entry.isIgnored(fork.number));
+    try t.expectError(error.IgnoredPullRequest, entry.queue(a, fork, null));
+    entry.repo.allow_forks = true;
+    try entry.queue(a, fork, null);
+    try t.expect(!entry.isIgnored(fork.number));
+    try entry.setIgnored(a, fork.number, true);
+    try t.expectError(error.IgnoredPullRequest, entry.queue(a, fork, null));
+    try t.expectEqual(@as(usize, 2), entry.jobs.len);
+}
 
 const Issue = struct { at: i64, number: ?u32, detail: []const u8 };
 const max_attempts = 6;
@@ -2362,11 +2425,17 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         .preview => |preview| preview.pull orelse try adapter.pull(job.number),
     };
     if (pr.number != job.number or !isReviewable(pr) or !eq(u8, pr.headRefOid, job.head)) return error.TargetChanged;
+    if (!repo.allowsPull(pr)) return error.ForkReviewDisabled;
     if (!validOid(pr.headRefOid) or !validOid(pr.baseRefOid)) return error.InvalidCommit;
     const inherited: stack.Context = if (supports_stacks) try adapter.stackContext(pr, dry) else .{};
     var discussion = try adapter.reviewDiscussion(pr.number);
     // Fingerprint the original transcript so old receipts still match.
     var snap = try adapter.snapshot(pr, discussion.threads);
+    for (inherited.pins) |pin| {
+        if (repo.allowsPull(pin.pull())) continue;
+        try snap.markLimited(a, "Fork review policy excluded stack ancestor context.");
+        break;
+    }
     const review_input = try ReviewInput.init(a, repo, pr, snap.merge_base, discussion);
     discussion.comments = try discussion.materialComments(a);
     if (discussion.comments.len > 6) try snap.markLimited(a, "PR conversation exceeded the excerpt budget");
@@ -2527,6 +2596,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, prepared: Prepared,
     try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
     const latest = try adapter.pull(job.number);
     if (!sameTarget(pr, latest)) return error.TargetChanged;
+    if (!repo.allowsPull(latest)) return error.ForkReviewDisabled;
     if (!eq(u8, pr.title, latest.title) or !eq(u8, pr.body, latest.body)) return error.ThreadsChanged;
     if (supports_stacks) try adapter.checkStack(inherited);
     var reviewed = job.*;
@@ -2607,6 +2677,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, prepared: Prepared,
         try adapter.checkIdentity();
         const final = try adapter.pull(pr.number);
         if (!sameTarget(pr, final)) return error.TargetChanged;
+        if (!repo.allowsPull(final)) return error.ForkReviewDisabled;
         if (!eq(u8, pr.title, final.title) or !eq(u8, pr.body, final.body)) return error.ThreadsChanged;
         if (supports_stacks) try adapter.checkStackBeforePost(inherited, final);
         try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);

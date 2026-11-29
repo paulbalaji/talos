@@ -29,6 +29,7 @@ pub fn parse(a: A, name: []const u8, previous: ?core.Repo, default_engines: []co
     if (previous) |old| {
         repo.reviewer_efforts = old.reviewer_efforts;
         repo.claude_advisor = old.claude_advisor;
+        repo.allow_forks = old.allow_forks;
     }
     var programs = Programs.fromRepo(previous);
     var engines = if (previous) |old| try old.engines(a) else default_engines;

@@ -55,6 +55,7 @@ talos scan                            # Refresh discovery for enabled repositori
 | Set a provider’s starts per UTC day | `talos usage codex 40` |
 | Show or set the review budget per tick | `talos queue-budget` or `talos queue-budget 3` |
 | Exclude or re-enable a PR | `talos ignore OWNER/REPO 123` or `talos unignore OWNER/REPO 123` |
+| Show or change fork PR policy | `talos forks OWNER/REPO [allow\|ignore]` |
 | Pause or resume reviews for a repo | `talos pause OWNER/REPO` or `talos resume OWNER/REPO` |
 | Run one scheduler pass | `talos tick` |
 | Remove the macOS scheduler | `talos remove` |
@@ -111,6 +112,8 @@ If a rereview finds an issue after an approval, its comment flags the earlier ap
 Rereviews update the local verdict. Talos posts new actionable findings, an approval for a commit that does not already have one from the configured GitHub account, or a warning when an earlier approval needs reassessing. See summaries and coverage details in `talos result`. A custom review with `--publish` can post its requested summary.
 
 `talos ignore OWNER/REPO 123` excludes a PR from discovery, manual reviews, stack reviews, and publication across new commits and restarts. To see ignored PRs, use `talos status OWNER/REPO` or switch the dashboard to All jobs. Existing results stay available. After `talos unignore OWNER/REPO 123`, you can queue a review immediately.
+
+Talos ignores fork PRs by default on existing and new registrations. Run `talos forks OWNER/REPO allow` to opt in for one repository, or `talos forks OWNER/REPO ignore` to restore the default. Individual PR ignores still apply. You can queue a previously baselined fork PR manually after opting in.
 
 `talos status OWNER/REPO` shows up to five completed jobs still tracked and links to verified GitHub reviews. `talos result OWNER/REPO 123` prints the last saved local candidate and up to seven previous verdict explanations, including after the PR closes. The explanation records the head and base, reviewer-specific gaps, requested evidence, approval blockers, and the GitHub review ID after readback. Older local candidates keep their original JSON fields. A review reconciled from GitHub can have a receipt without a local candidate.
 

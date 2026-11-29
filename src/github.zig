@@ -98,7 +98,7 @@ pub const Client = struct {
         \\  repository(owner: $owner, name: $name) {
         \\    pullRequests(first: 100, after: $endCursor, states: [OPEN]) {
         \\      pageInfo { hasNextPage endCursor }
-        \\      nodes { number title headRefOid baseRefOid headRefName baseRefName headRepository { nameWithOwner } isDraft nativeStack:stack { id number } }
+        \\      nodes { number title headRefOid baseRefOid headRefName baseRefName headRepository { nameWithOwner } isCrossRepository isDraft nativeStack:stack { id number } }
         \\    }
         \\  }
         \\}
@@ -135,8 +135,8 @@ pub const Client = struct {
         const a = self.cmd.a;
         const repository = try io.fmt(a, "github.com/{s}", .{self.repo});
         const input = self.invoke(&.{
-            self.gh,                                                                                                                   "pr", "view", try io.fmt(a, "{d}", .{number}), "-R", repository, "--json",
-            "number,headRefOid,baseRefOid,baseRefName,isDraft,state,title,body,author,statusCheckRollup,mergeStateStatus,mergeCommit",
+            self.gh,                                                                                                                                                    "pr", "view", try io.fmt(a, "{d}", .{number}), "-R", repository, "--json",
+            "number,headRefOid,baseRefOid,baseRefName,headRepository,isCrossRepository,isDraft,state,title,body,author,statusCheckRollup,mergeStateStatus,mergeCommit",
         }, "") catch |err| return transportFailure(err, error.GitHubPullFailed);
         const result = try io.parse(a, core.Pull, input);
         if (result.number != number) return error.GitHubTargetMismatch;
@@ -218,7 +218,7 @@ pub const Client = struct {
         const writer = query.writer(a);
         try writer.writeAll("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
         for (numbers) |number| {
-            try writer.print("p{d}:pullRequest(number:{d}){{number headRefOid baseRefOid headRefName baseRefName headRepository{{nameWithOwner}} state isDraft nativeStack:stack{{id number}}}}", .{ number, number });
+            try writer.print("p{d}:pullRequest(number:{d}){{number headRefOid baseRefOid headRefName baseRefName headRepository{{nameWithOwner}} isCrossRepository state isDraft nativeStack:stack{{id number}}}}", .{ number, number });
         }
         try writer.writeAll("}}");
         const args = [_][]const u8{ "-f", try io.fmt(a, "query={s}", .{query.items}) } ++ try self.repoFields();
@@ -243,7 +243,7 @@ pub const Client = struct {
         \\    id number size entries(first:25,after:$cursor){
         \\      totalCount pageInfo{hasNextPage endCursor}
         \\      nodes{position pullRequest{
-        \\        number headRefOid baseRefOid headRefName baseRefName state isDraft
+        \\        number headRefOid baseRefOid headRefName baseRefName isCrossRepository state isDraft
         \\        repository{nameWithOwner} headRepository{nameWithOwner}
         \\      }}
         \\    }
