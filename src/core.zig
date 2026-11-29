@@ -1091,12 +1091,9 @@ pub fn parseReview(a: A, data: []const u8) !Review {
     for (review.coverage_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
     try validateEvidenceRequests(review.evidence_requests);
     if (review.coverage_gaps.len != 0 or review.evidence_requests.len != 0) review.complete = false;
-    for (review.findings, 0..) |finding, index| {
+    for (review.findings) |finding| {
         if (!validPath(finding.path) or finding.line == 0 or !textValid(finding.body, 4000))
             return error.InvalidReview;
-        for (review.findings[0..index]) |previous| {
-            if (previous.line == finding.line and eq(u8, previous.path, finding.path)) return error.DuplicateAnchor;
-        }
     }
     for (review.existing_open_findings) |id| if (!textValid(id, 250)) return error.InvalidReview;
     for (assessments, 0..) |assessment, index| {
@@ -1160,8 +1157,10 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
     var omitted = false;
     for (results) |result| {
         findings: for (result.review.findings) |finding| {
+            const reason = finding.body[0..safePrefix(finding.body, 240)];
             for (notes.items) |note| {
-                if (note.path != null and note.line == finding.line and eq(u8, note.path.?, finding.path)) continue :findings;
+                if (note.path != null and note.line == finding.line and eq(u8, note.path.?, finding.path) and
+                    eq(u8, note.reason orelse "", reason)) continue :findings;
             }
             if (notes.items.len == limit) {
                 omitted = true;
@@ -1171,7 +1170,7 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
                 .path = try a.dupe(u8, finding.path),
                 .line = finding.line,
                 .disposition = .new,
-                .reason = try a.dupe(u8, finding.body[0..safePrefix(finding.body, 240)]),
+                .reason = try a.dupe(u8, reason),
             });
         }
     }
@@ -2074,7 +2073,7 @@ pub fn preserveFindings(a: A, first: Review, final: Review) !Review {
     try findings.appendSlice(a, final.findings);
     for (first.findings) |prior| {
         for (final.findings) |current| {
-            if (sameAnchor(prior, current)) break;
+            if (sameAnchor(prior, current) and eq(u8, prior.body, current.body)) break;
         } else try findings.append(a, prior);
     }
     result.findings = findings.items;
