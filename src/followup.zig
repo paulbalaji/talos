@@ -435,14 +435,14 @@ pub fn collectFeedback(a: A, job: Job, pull: core.Pull, reviews: []const core.Pr
     var messages: std.ArrayList([]const u8) = .empty;
     for (reviews) |review| {
         const user = review.user orelse continue;
-        if (!eq(u8, review.commit_id, pull.headRefOid) or !otherHuman(user.login, job.login, user.type)) continue;
+        if (!review.matchesHead(pull.headRefOid) or !otherHuman(user.login, job.login, user.type)) continue;
         const changes = eq(u8, review.state, "CHANGES_REQUESTED");
         const approved = eq(u8, review.state, "APPROVED");
         if (changes or approved) {
             var superseded = false;
             for (reviews) |other| {
                 const author = other.user orelse continue;
-                if (other.id <= review.id or !eq(u8, other.commit_id, pull.headRefOid) or !std.ascii.eqlIgnoreCase(user.login, author.login)) continue;
+                if (other.id <= review.id or !other.matchesHead(pull.headRefOid) or !std.ascii.eqlIgnoreCase(user.login, author.login)) continue;
                 if (eq(u8, other.state, "APPROVED") or eq(u8, other.state, "CHANGES_REQUESTED") or eq(u8, other.state, "DISMISSED"))
                     superseded = true;
             }

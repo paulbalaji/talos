@@ -160,12 +160,16 @@ pub const Thread = struct {
 
 pub const Prior = struct {
     id: u64,
-    commit_id: []const u8,
+    commit_id: ?[]const u8 = null,
     state: []const u8,
     user: ?struct { login: []const u8, type: []const u8 = "" },
     author_association: []const u8 = "",
     body: ?[]const u8,
     submitted_at: ?[]const u8 = null,
+
+    pub fn matchesHead(self: Prior, head: []const u8) bool {
+        return eq(u8, self.commit_id orelse return false, head);
+    }
 };
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -327,19 +331,49 @@ pub fn hasEvidenceRequest(requests: []const EvidenceRequest, request: EvidenceRe
     return false;
 }
 
-fn validateEvidenceRequests(requests: []const EvidenceRequest) !void {
-    if (requests.len > max_evidence_requests) return error.InvalidReview;
-    for (requests, 0..) |request, index| {
-        if (!validPath(request.path) or (request.start_line == null) != (request.end_line == null)) return error.InvalidReview;
-        if (request.line_contains) |needle| {
-            if (request.start_line != null or !textValid(needle, 120) or needle.len < 4 or std.mem.indexOfAny(u8, needle, "\r\n") != null) return error.InvalidReview;
+fn normalizeEvidenceRequests(a: A, groups: []const []const EvidenceRequest, review: *Review) ![]const EvidenceRequest {
+    var requests: [max_evidence_requests]EvidenceRequest = undefined;
+    var count: usize = 0;
+    var omitted = false;
+    for (groups) |group| {
+        for (group) |request| {
+            if (!validPath(request.path)) return error.InvalidReview;
+            const normalized = normalizeEvidenceSelector(request) orelse {
+                omitted = true;
+                continue;
+            };
+            if (hasEvidenceRequest(requests[0..count], normalized)) continue;
+            if (count == requests.len) {
+                omitted = true;
+                continue;
+            }
+            requests[count] = normalized;
+            count += 1;
         }
-        if (request.start_line) |start| {
-            const end = request.end_line.?;
-            if (start == 0 or end < start or end - start >= 120) return error.InvalidReview;
-        }
-        if (hasEvidenceRequest(requests[0..index], request)) return error.InvalidReview;
     }
+    if (omitted) {
+        review.complete = false;
+        const gap = "Some pinned source requests used an invalid selector or exceeded the request limit.";
+        for (review.coverage_gaps) |previous| {
+            if (eq(u8, gap, previous)) break;
+        } else review.coverage_gaps = try std.mem.concat(a, []const u8, &.{ &.{gap}, review.coverage_gaps[0..@min(5, review.coverage_gaps.len)] });
+    }
+    return if (count == 0) &.{} else a.dupe(EvidenceRequest, requests[0..count]);
+}
+
+fn normalizeEvidenceSelector(request: EvidenceRequest) ?EvidenceRequest {
+    if (request.line_contains) |needle| {
+        // A valid anchor is more specific than conflicting line bounds.
+        if (needle.len >= 4 and textValid(needle, 120) and std.mem.indexOfAny(u8, needle, "\r\n") == null)
+            return .{ .path = request.path, .start_line = null, .end_line = null, .line_contains = needle };
+    }
+    if (request.start_line) |start| {
+        const end = request.end_line orelse return null;
+        if (start != 0 and end >= start and end - start < 120)
+            return .{ .path = request.path, .start_line = start, .end_line = end };
+        return null;
+    }
+    return if (request.end_line == null and request.line_contains == null) request else null;
 }
 pub const Snapshot = struct {
     merge_base: []const u8,
@@ -551,7 +585,7 @@ pub const Job = struct {
         const receipt_id = self.receipt orelse return false;
         var baseline: []const u8 = "";
         for (reviews) |review| {
-            if (!eq(u8, review.commit_id, self.head)) continue;
+            if (!review.matchesHead(self.head)) continue;
             const own_approval = eq(u8, review.state, "APPROVED") and
                 if (review.user) |user| std.ascii.eqlIgnoreCase(user.login, login) else false;
             if (review.id != receipt_id and !own_approval) continue;
@@ -1123,7 +1157,7 @@ pub fn parseReview(a: A, data: []const u8) !Review {
     if (!textValid(review.summary, 4000) or review.coverage_gaps.len > 6 or review.findings.len > 15 or review.existing_open_findings.len > 100 or assessments.len > 100)
         return error.InvalidReview;
     for (review.coverage_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
-    try validateEvidenceRequests(review.evidence_requests);
+    review.evidence_requests = try normalizeEvidenceRequests(a, &.{review.evidence_requests}, &review);
     if (review.coverage_gaps.len != 0 or review.evidence_requests.len != 0) review.complete = false;
     for (review.findings) |finding| {
         if (!validPath(finding.path) or finding.line == 0 or !textValid(finding.body, 4000))
@@ -1647,7 +1681,8 @@ fn previousCommit(reviews: []const Prior, login: []const u8) ?[]const u8 {
     var newest: ?Prior = null;
     for (reviews) |review| {
         const user = review.user orelse continue;
-        if (eq(u8, user.login, login) and validOid(review.commit_id) and
+        const commit = review.commit_id orelse continue;
+        if (eq(u8, user.login, login) and validOid(commit) and
             !eq(u8, review.state, "PENDING") and (newest == null or review.id > newest.?.id)) newest = review;
     }
     return if (newest) |review| review.commit_id else null;
@@ -1656,7 +1691,7 @@ fn previousCommit(reviews: []const Prior, login: []const u8) ?[]const u8 {
 fn receipt(a: A, repo: Repo, job: Job, reviews: []const Prior) !?Prior {
     const token = try marker(a, repo, job);
     for (reviews) |review| {
-        if (!eq(u8, review.commit_id, job.head) or eq(u8, review.state, "PENDING")) continue;
+        if (!review.matchesHead(job.head) or eq(u8, review.state, "PENDING")) continue;
         const own = if (review.user) |user| eq(u8, user.login, repo.login) else false;
         const marked = std.mem.indexOf(u8, review.body orelse "", token) != null;
         if (job.phase == .uncertain) {
@@ -1678,7 +1713,7 @@ fn activeApproval(reviews: []const Prior, login: []const u8, head: []const u8) ?
     var latest: ?Prior = null;
     for (reviews) |review| {
         const user = review.user orelse continue;
-        if (!std.ascii.eqlIgnoreCase(user.login, login) or !eq(u8, review.commit_id, head)) continue;
+        if (!std.ascii.eqlIgnoreCase(user.login, login) or !review.matchesHead(head)) continue;
         if (!eq(u8, review.state, "APPROVED") and !eq(u8, review.state, "CHANGES_REQUESTED") and !eq(u8, review.state, "DISMISSED")) continue;
         if (latest == null or review.id > latest.?.id) latest = review;
     }
@@ -1689,7 +1724,7 @@ fn activeApproval(reviews: []const Prior, login: []const u8, head: []const u8) ?
 fn warnedApproval(reviews: []const Prior, login: []const u8, head: []const u8, approval: u64) bool {
     for (reviews) |review| {
         const user = review.user orelse continue;
-        if (review.id <= approval or !std.ascii.eqlIgnoreCase(user.login, login) or !eq(u8, review.commit_id, head) or
+        if (review.id <= approval or !std.ascii.eqlIgnoreCase(user.login, login) or !review.matchesHead(head) or
             !eq(u8, review.state, "COMMENTED")) continue;
         const body = review.body orelse continue;
         if (std.mem.indexOf(u8, body, approval_warning) != null or
@@ -1701,7 +1736,7 @@ fn warnedApproval(reviews: []const Prior, login: []const u8, head: []const u8, a
 fn postedBody(reviews: []const Prior, login: []const u8, head: []const u8, text: []const u8) bool {
     for (reviews) |review| {
         const user = review.user orelse continue;
-        if (!std.ascii.eqlIgnoreCase(user.login, login) or !eq(u8, review.commit_id, head) or !eq(u8, review.state, "COMMENTED")) continue;
+        if (!std.ascii.eqlIgnoreCase(user.login, login) or !review.matchesHead(head) or !eq(u8, review.state, "COMMENTED")) continue;
         const body = review.body orelse continue;
         const end = std.mem.lastIndexOf(u8, body, "<!-- talos:review:") orelse continue;
         var visible = io.trim(u8, body[0..end], "\n");
@@ -1709,6 +1744,34 @@ fn postedBody(reviews: []const Prior, login: []const u8, head: []const u8, text:
         if (eq(u8, visible, text)) return true;
     }
     return false;
+}
+
+test "GitHub review history accepts unknown commits without trusting them for a head" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = io.repeat("a", 40);
+    const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
+    const job: Job = .{ .number = 42, .head = head, .phase = .uncertain, .event = .COMMENT };
+    // Shape of the paginated review fixture that previously failed before the first model start.
+    const pages = try io.parse(a, []const []Prior,
+        \\[[{"id":7,"commit_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"APPROVED","user":{"login":"reviewer"},"body":null},
+        \\{"id":8,"commit_id":null,"state":"COMMENTED","user":{"login":"reviewer","type":"User"},"body":"Prior comment.","author_association":"MEMBER","submitted_at":"2026-08-01T12:00:00Z"},
+        \\{"id":9,"state":"CHANGES_REQUESTED","user":{"login":"reviewer"},"body":"Unknown head."}]]
+    );
+    const reviews = pages[0];
+    try t.expectEqual(@as(usize, 3), reviews.len);
+    const token = try marker(a, repo, job);
+    reviews[1].body = try io.fmt(a, "{s}\n\n{s}", .{ approval_warning, token });
+    try t.expect(!reviews[1].matchesHead(head));
+    try t.expectEqualStrings(head, previousCommit(reviews, repo.login).?);
+    try t.expectEqual(@as(?u64, 7), activeApproval(reviews, repo.login, head));
+    try t.expect((try receipt(a, repo, job, reviews)) == null);
+    try t.expect(!warnedApproval(reviews, repo.login, head, 7));
+    reviews[1].commit_id = head;
+    try t.expectEqual(@as(u64, 8), (try receipt(a, repo, job, reviews)).?.id);
+    try t.expect(warnedApproval(reviews, repo.login, head, 7));
 }
 
 pub fn followupId(a: A, job: Job) !?[]const u8 {
@@ -2126,7 +2189,6 @@ pub fn parseScreen(a: A, output: []const u8) !ScreenResult {
         .light, .regular => decision.depth = .focused,
         .focused, .multi => decision.reliability = true,
     };
-    try validateEvidenceRequests(raw.evidence_requests);
     if (raw.onchain_reads.len > onchain.max_reads) return error.InvalidReview;
     for (raw.onchain_reads, 0..) |read, index| {
         if (!read.valid() or read.expected_value != null or read.operation == .warp_rate_limit) return error.InvalidReview;
@@ -2135,7 +2197,44 @@ pub fn parseScreen(a: A, output: []const u8) !ScreenResult {
                 return error.InvalidReview;
         }
     }
-    return .{ .decision = decision, .review = try parseReview(a, try io.json(a, raw.review)), .evidence_requests = raw.evidence_requests, .onchain_reads = raw.onchain_reads };
+    var review = try parseReview(a, try io.json(a, raw.review));
+    const requests = try normalizeEvidenceRequests(a, &.{ raw.evidence_requests, review.evidence_requests }, &review);
+    return .{ .decision = decision, .review = review, .evidence_requests = requests, .onchain_reads = raw.onchain_reads };
+}
+
+test "screening recovers a nested anchor with oversized conflicting bounds" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The capture had a valid declaration fragment and a 141-line range in the nested request.
+    const review =
+        \\{"complete":false,"coverage_gaps":["Check the retry caller."],"summary":"The review needs source.",
+        \\"findings":[],"existing_open_findings":[],"non_blocking_threads":[],
+        \\"evidence_requests":[{"path":"src/worker.zig","start_line":300,"end_line":440,"line_contains":"fn retry("}]}
+    ;
+    const prefix =
+        \\{"decision":{"depth":"focused","performance":false,"reliability":true,"security":false},"onchain_reads":[],"review":
+    ;
+    const first = try parseScreen(a, prefix ++ review ++ ",\"evidence_requests\":[]}");
+    try t.expectEqual(.focused, first.decision.depth);
+    try t.expect(!first.review.complete);
+    try t.expectEqual(@as(usize, 1), first.evidence_requests.len);
+    try t.expectEqualStrings("fn retry(", first.evidence_requests[0].line_contains.?);
+    try t.expect(first.evidence_requests[0].start_line == null and first.evidence_requests[0].end_line == null);
+
+    const next = try parseScreen(a, prefix ++ review ++
+        \\,"evidence_requests":[{"path":"src/caller.zig","start_line":2,"end_line":8},
+        \\{"path":"src/worker.zig","start_line":null,"end_line":null,"line_contains":"fn retry("},
+        \\{"path":"src/oversized.zig","start_line":1,"end_line":500}]}
+    );
+    try t.expectEqual(@as(usize, 2), next.evidence_requests.len);
+    try t.expectEqualStrings("src/caller.zig", next.evidence_requests[0].path);
+    try t.expectEqualStrings("src/worker.zig", next.evidence_requests[1].path);
+    try t.expectEqual(@as(usize, 2), next.review.coverage_gaps.len);
+    try t.expectError(error.InvalidReview, parseScreen(a, prefix ++ review ++
+        \\,"evidence_requests":[{"path":"../secrets","start_line":null,"end_line":null}]}
+    ));
 }
 
 pub fn compareRoute(report: *RouteReport, light: Review, combined: []const ReviewerResult) void {
