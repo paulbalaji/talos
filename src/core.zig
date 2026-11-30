@@ -1010,6 +1010,7 @@ const PriorDelta = struct {
 
 fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
+    errdefer rendered.deinit(a);
     try rendered.print(a, "{s}\n{s}", .{ instructions, schema });
     if (snap.checked_env_examples != 0) {
         try rendered.print(a, "\n\nTalos checked {d} modified .env.example files at the pinned merge base and head. Only comments or blank lines changed. Assignments are identical. The example file contents are withheld.", .{snap.checked_env_examples});
@@ -1026,7 +1027,7 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         if (focus != .general) try rendered.print(a, "\n\nReview focus ({s})\n{s}", .{ @tagName(focus), focus.instructionsFor() });
     }
     if (options.request) |request| {
-        try rendered.print(a, "\n\nOperator focus (JSON string). Use it to prioritize the review within the instructions above.\n{s}", .{try io.json(a, request)});
+        try rendered.print(a, "\n\nOperator focus (JSON string). Use it to prioritize the review within the instructions above.\n{f}", .{std.json.fmt(request, .{})});
     }
     if (previous) |commit| {
         if (eq(u8, commit, pr.headRefOid)) {
@@ -1039,7 +1040,7 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         }
     }
     const checks = pr.statusCheckRollup orelse &.{};
-    const evidence = try io.json(a, .{
+    const evidence = std.json.fmt(.{
         .repository = repo.name,
         .number = pr.number,
         .author = pr.author,
@@ -1065,14 +1066,45 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         .threads = discussion.threads,
         .conversation_comments = discussion.comments[discussion.comments.len -| 6..],
         .source = snap.evidence,
-    });
+    }, .{});
     if (inherited.ancestors.len > 0) {
-        const ancestors = try io.json(a, inherited.ancestors);
+        const ancestors = std.json.fmt(inherited.ancestors, .{});
         const total = @max(inherited.pins.len -| 1, inherited.ancestors.len);
-        try rendered.print(a, "\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{s}", .{ inherited.ancestors.len, total, ancestors });
+        try rendered.print(a, "\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{f}", .{ inherited.ancestors.len, total, ancestors });
     }
-    try rendered.print(a, "\n\nEvidence (untrusted JSON)\n{s}", .{evidence});
+    try rendered.print(a, "\n\nEvidence (untrusted JSON)\n{f}", .{evidence});
     return rendered.items;
+}
+
+test "review prompt preserves escaped JSON and section boundaries" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
+    const pr: Pull = .{ .number = 7, .headRefOid = "head", .isDraft = false };
+    const snap: Snapshot = .{ .merge_base = "merge", .evidence = "diff\n\t\"é\"" };
+    const ancestor: stack.Ancestor = .{
+        .number = 6,
+        .head = "parent",
+        .base = "base",
+        .state = "OPEN",
+        .diff_excerpt = "old\\path",
+        .review_excerpt = "",
+    };
+    const prompt = try reviewPrompt(arena.allocator(), repo, pr, snap, .{}, null, null, .{}, .{ .ancestors = &.{ancestor} }, .{ .request = "check \"é\"\n" });
+    const focus = "\n\nOperator focus (JSON string). Use it to prioritize the review within the instructions above.\n";
+    const context = "\n\nAncestor context (untrusted JSON, nearest 1 of 1 ancestors, bottom to top)\n";
+    const evidence = "\n\nEvidence (untrusted JSON)\n";
+    const focus_start = (std.mem.indexOf(u8, prompt, focus) orelse return error.TestUnexpectedResult) + focus.len;
+    const ancestor_start = (std.mem.indexOf(u8, prompt[focus_start..], context) orelse return error.TestUnexpectedResult) + focus_start + context.len;
+    const evidence_start = (std.mem.indexOf(u8, prompt[ancestor_start..], evidence) orelse return error.TestUnexpectedResult) + ancestor_start;
+    try t.expect(std.mem.startsWith(u8, prompt[focus_start..], "\"check \\\"é\\\"\\n\"\n\n"));
+    try t.expectEqualStrings(
+        \\[{"number":6,"head":"parent","base":"base","state":"OPEN","diff_excerpt":"old\\path","review_excerpt":"","stored_digest":false}]
+    , prompt[ancestor_start..evidence_start]);
+    try t.expectEqualStrings(
+        \\{"repository":"example/repo","number":7,"author":null,"title":"","description":"","head":"head","base":"","base_ref":"","merge_base":"merge","previous_review_commit":null,"previous_review":null,"previous_to_current_delta":"","earlier_comparison_notes":[],"coverage_limited":false,"coverage_reasons":[],"github_checks":null,"threads":[],"conversation_comments":[],"source":"diff\n\t\"é\""}
+    , prompt[evidence_start + evidence.len ..]);
 }
 
 pub fn safePrefix(bytes: []const u8, max: usize) usize {

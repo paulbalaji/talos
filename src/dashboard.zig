@@ -219,7 +219,7 @@ fn ready(fd: net.Socket.Handle, events: i16, timer: *io.Timer) !void {
     while (true) {
         const remaining = socket_deadline -| timer.read();
         if (remaining == 0) return error.SocketTimeout;
-        const ms = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        const ms = @divCeil(remaining, std.time.ns_per_ms);
         const result = c.poll(&poll_fds, poll_fds.len, @intCast(ms));
         if (result == 0) return error.SocketTimeout;
         switch (c.errno(result)) {

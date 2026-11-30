@@ -88,7 +88,7 @@ const ExitWatch = struct {
     fn wait(self: ExitWatch, ns: u64) void {
         // Both kqueue descriptors and pidfds are readable when the child exits.
         var fds = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.IN, .revents = 0 }};
-        const ms = (ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        const ms = @divCeil(ns, std.time.ns_per_ms);
         if (c.poll(&fds, 1, @intCast(ms)) < 0) sleep(ns);
     }
 };
