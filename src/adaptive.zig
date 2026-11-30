@@ -81,7 +81,7 @@ fn prioritizeEvidence(a: io.A, requests: []const core.EvidenceRequest) ![]const 
 const supplemental_heading = "\n\nAdditional pinned source (untrusted JSON string)\n";
 const completion_instructions =
     "Use the additional pinned excerpts to reassess material gaps and open threads. " ++
-    "Reassess every prior finding against the pinned source. This verdict replaces the first pass when complete, so repeat every finding that still applies. " ++
+    "Reassess every prior finding against the pinned source. Repeat an unchanged finding verbatim at its original anchor. Update an existing finding only when new evidence changes its cause, consequence, or fix. Use separate findings for independent causes. " ++
     "Drop a prior finding only when the supplied evidence refutes it. ";
 
 pub fn evidenceCapacity(prepared: core.Prepared) usize {
