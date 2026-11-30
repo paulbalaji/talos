@@ -11,16 +11,19 @@ pub const Plan = struct {
     screen: routing.Screen,
     progress: core.RouteProgress,
     start_limit: u32,
-    evidence: ?[]const u8 = null,
-    evidence_limited: bool = false,
-    evidence_provided: []const core.EvidenceRequest = &.{},
+    evidence: ?PinnedEvidence = null,
     completion_evidence: ?PinnedEvidence = null,
 };
 
 pub const PinnedEvidence = struct {
     source: []const u8 = "",
+    proof_bytes: ?usize = null,
     provided: []const core.EvidenceRequest = &.{},
     limited: bool = false,
+
+    fn verificationSource(self: PinnedEvidence) []const u8 {
+        return self.source[0 .. self.proof_bytes orelse self.source.len];
+    }
 };
 
 pub const Outcome = struct {
@@ -362,14 +365,13 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
     const completing = if (progress.completion_requests) |requests| requests.len != 0 else false;
     if (completing and plan.completion_evidence == null) return outcome;
     var context = if (completing) plan.prepared.context_for_completion orelse plan.prepared.context else plan.prepared.context;
+    const screen_evidence = plan.evidence orelse PinnedEvidence{};
     var additional: []const u8 = "";
     var screened: []const core.EvidenceRequest = &.{};
     outcome.evidence_limited = progress.initial_evidence_limited;
-    if (plan.evidence) |evidence| {
-        if (!try appendEvidence(a, &context, evidence)) {
-            additional = evidence;
-            screened = plan.evidence_provided;
-        }
+    if (!try appendEvidence(a, &context, screen_evidence.source)) {
+        additional = screen_evidence.verificationSource();
+        screened = screen_evidence.provided;
     }
     if (progress.onchain_observations) |observations| {
         const limited = try core.appendOnchain(a, &context, observations);
@@ -398,7 +400,7 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
                 outcome.evidence_limited = true;
             } else {
                 delivered = evidence.provided;
-                additional = try std.mem.concat(a, u8, &.{ additional, "\n", evidence.source });
+                additional = try std.mem.concat(a, u8, &.{ additional, "\n", evidence.verificationSource() });
                 if (!try completeReviews(a, reviewer, plan, progress, applied, context, required, screened, delivered)) return outcome;
             }
         }
@@ -418,7 +420,7 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
             }
         }
     }
-    if (plan.evidence_limited or screened.len < progress.evidence_requests.len) {
+    if (screen_evidence.limited or screened.len < progress.evidence_requests.len) {
         for (progress.evidence_requests) |request| {
             if (core.hasEvidenceRequest(screened, request) or core.hasEvidenceRequest(delivered, request)) continue;
             outcome.evidence_limited = true;
@@ -966,6 +968,56 @@ test "completion resumes just the requesting reviewer and forwards supported fin
     try t.expectEqual(@as(usize, 1), finished.review_results.?[0].review.findings.len);
 }
 
+test "an evidence omission is visible context but cannot verify a finding" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const excerpt = "Pinned head file caller.zig, lines 10-10:\nreturn pending.pop();\n";
+    const omission = "Evidence request 2 for missing.zig omitted (path absent at the pinned head).";
+    const note_verdict = try io.json(a, .{
+        .summary = "The supplied line supports the claim.",
+        .assessments = &.{.{
+            .claim = 0,
+            .disposition = "verified",
+            .reason = "The cited line proves the finding.",
+            .source_quote = omission,
+            .same_root_as = @as(?u32, null),
+        }},
+    });
+
+    var plan = sample_plan;
+    plan.screen = .{ .floor = .{ .depth = .multi, .reliability = true }, .ask_model = false };
+    const pinned: []const core.EvidenceRequest = &.{.{ .path = "caller.zig", .start_line = 10, .end_line = 10 }};
+    plan.progress.evidence_requests = pinned;
+    const evidence: PinnedEvidence = .{ .source = excerpt ++ omission, .proof_bytes = excerpt.len, .provided = pinned };
+    plan.evidence = evidence;
+    var reviewer: MockReviewer = .{ .singleton = true, .synthesis_output = note_verdict };
+    const checked = try run(a, &reviewer, plan);
+    try t.expectEqual(@as(u32, 3), reviewer.count);
+    try t.expect(std.mem.indexOf(u8, reviewer.prompts[2], omission) != null);
+    try t.expectEqual(@as(usize, 0), checked.review_results.?[0].review.findings.len);
+    try t.expect(!checked.review_results.?[0].review.complete);
+
+    var supported: MockReviewer = .{ .singleton = true };
+    const retained = try run(a, &supported, plan);
+    try t.expectEqual(@as(usize, 1), retained.review_results.?[0].review.findings.len);
+    try t.expect(retained.review_results.?[0].review.complete);
+
+    plan.evidence = null;
+    plan.progress.evidence_requests = &.{};
+    var first: MockReviewer = .{ .request_source = true, .singleton = true };
+    const pending = try run(a, &first, plan);
+    plan.progress = pending.progress;
+    plan.completion_evidence = evidence;
+    plan.completion_evidence.?.provided = plan.progress.completion_requests.?;
+    var completion: MockReviewer = .{ .singleton = true, .synthesis_output = note_verdict };
+    const completed = try run(a, &completion, plan);
+    try t.expectEqual(@as(u32, 2), completion.count);
+    try t.expect(std.mem.indexOf(u8, completion.prompts[1], omission) != null);
+    try t.expectEqual(@as(usize, 0), completed.review_results.?[0].review.findings.len);
+}
+
 test "a complete second pass can clear its prior finding after seeing pinned evidence" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1124,8 +1176,7 @@ test "a screening request omitted by the byte budget remains eligible for comple
     plan.progress.screen_waiting = false;
     plan.progress.decision = .{};
     plan.progress.evidence_requests = first.evidence_requests;
-    plan.evidence = "Evidence request omitted (byte budget).";
-    plan.evidence_limited = true;
+    plan.evidence = .{ .source = "Evidence request omitted (byte budget).", .proof_bytes = 0, .limited = true };
 
     var initial: MockReviewer = .{ .request_source = true };
     const waiting = try run(a, &initial, plan);
@@ -1606,8 +1657,7 @@ test "requested evidence is checkpointed before the full review" {
     try t.expectEqual(@as(u32, 1), first.count);
     plan.progress = try io.parse(a, core.RouteProgress, try io.json(a, pending.progress));
     try t.expectEqualStrings("caller.zig", plan.progress.evidence_requests[0].path);
-    plan.evidence = "Pinned head file caller.zig, lines 10-12:\nretry(pending);";
-    plan.evidence_provided = plan.progress.evidence_requests;
+    plan.evidence = .{ .source = "Pinned head file caller.zig, lines 10-12:\nretry(pending);", .provided = plan.progress.evidence_requests };
 
     var resumed: MockReviewer = .{};
     const reviewed = try run(a, &resumed, plan);
