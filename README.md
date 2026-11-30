@@ -261,7 +261,9 @@ Fable receives the review context when Claude consults it. It requires Fable acc
 
 Each reviewer in a list starts with the same pinned source and discussion. Talos runs them in order, groups findings at the same diff line, and sends one review. Choose providers that can receive the repo's source and discussion.
 
-Full reviewers can request specific missing source. Talos fetches one shared batch of up to six excerpts at the pinned head and retries only the affected reviewers. Requests can name a line range or use unique text to locate a declaration. Missing source or exhausted provider budget preserves the existing findings and coverage limits. When a reviewer returns invalid output, Talos tries another configured provider when the required review count can still be met.
+Full reviewers can request specific missing source. Talos fetches one shared batch of up to six excerpts at the pinned head and retries only the affected reviewers. Requests can name a line range or use unique text to locate a declaration. If the file is unknown, Talos can look for literal matches in a narrow directory at the pinned head using cached Git objects. A partial search keeps coverage open. Missing source or exhausted provider budget preserves the existing findings and coverage limits. When a reviewer returns invalid output, Talos tries another configured provider when the required review count can still be met.
+
+When space remains after pinned evidence, reviewers receive a bounded GitHub check rollup from the PR snapshot. The statuses help reviewers choose where to look in the source. Status updates leave saved source analysis reusable.
 
 `--comments` allows publishing new findings and warnings about earlier approvals. `--approvals` requires complete coverage and no findings from every configured reviewer. Talos can approve while CI is running. GitHub enforces required checks, merge conflicts, and conversation resolution when merging. Each reviewer must give an evidence-based reason why each open thread is non-blocking. Any active finding or unassessed thread blocks approval. The author must differ from the configured GitHub identity.
 

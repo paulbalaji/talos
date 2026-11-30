@@ -44,7 +44,7 @@ pub fn repeat(comptime pattern: []const u8, comptime count: usize) *const [patte
 pub const A = std.mem.Allocator;
 pub const eq = std.mem.eql;
 pub const trim = std.mem.trim;
-const output_limit = 32 * 1024 * 1024;
+const default_output_limit = 32 * 1024 * 1024;
 const output_check_ns = 50 * std.time.ns_per_ms;
 
 fn commandInstant() std.Io.Timestamp {
@@ -281,6 +281,7 @@ pub const Command = struct {
     dir: std.Io.Dir,
     transport: ?Transport = null,
     failure_stdout: ?FailureOutput = null,
+    output_limit: usize = default_output_limit,
 
     // Unlinked files bound memory usage and avoid stdin/stdout pipe deadlocks.
     fn stream(self: Command, name: []const u8) !std.Io.File {
@@ -351,7 +352,7 @@ pub const Command = struct {
             const now = commandInstant();
             const elapsed = @as(u64, @intCast(@max(0, started.durationTo(now).nanoseconds)));
             if (elapsed >= deadline) return error.SubprocessTimeout;
-            if (try stdout.length(system()) > output_limit or try stderr.length(system()) > output_limit)
+            if (try stdout.length(system()) > self.output_limit or try stderr.length(system()) > self.output_limit)
                 return error.SubprocessOutputLimit;
             const duration = @min(output_check_ns, deadline - elapsed);
             if (watch) |event| event.wait(duration) else sleep(duration);
@@ -373,9 +374,9 @@ pub const Command = struct {
             }
             return error.SubprocessFailed;
         }
-        if (try stdout.length(system()) > output_limit or try stderr.length(system()) > output_limit)
+        if (try stdout.length(system()) > self.output_limit or try stderr.length(system()) > self.output_limit)
             return error.SubprocessOutputLimit;
-        return readFileOutput(stdout, a, output_limit);
+        return readFileOutput(stdout, a, self.output_limit);
     }
 };
 

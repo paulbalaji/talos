@@ -1584,6 +1584,17 @@ test "a saved analysis survives restart and requires the same prompt and reviewe
     const same = (try core.prepare(a, &fake, repo, job, .scheduled)).?;
     try t.expect(try saved.matches(a, repo, same));
 
+    fake.target.statusCheckRollup = &.{.{ .name = "build", .status = "COMPLETED", .conclusion = "FAILURE" }};
+    const newer_checks = (try core.prepare(a, &fake, repo, job, .scheduled)).?;
+    try t.expect(try saved.matches(a, repo, newer_checks));
+    const with_checks = try core.withReviewChecks(a, newer_checks.pr, newer_checks.context);
+    try t.expect(std.mem.indexOf(u8, with_checks, "\"conclusion\":\"FAILURE\"") != null);
+
+    fake.pinned_snapshot = .{ .merge_base = base, .evidence = "Different pinned source" };
+    const changed_source = (try core.prepare(a, &fake, repo, job, .scheduled)).?;
+    try t.expect(!try saved.matches(a, repo, changed_source));
+    fake.pinned_snapshot = null;
+
     fake.target.body = "Changed PR description";
     const changed_input = (try core.prepare(a, &fake, repo, job, .scheduled)).?;
     try t.expect(!try saved.matches(a, repo, changed_input));

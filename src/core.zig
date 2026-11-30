@@ -130,10 +130,86 @@ pub const Pull = struct {
 const Check = struct {
     name: ?[]const u8 = null,
     context: ?[]const u8 = null,
+    workflowName: ?[]const u8 = null,
     status: ?[]const u8 = null,
     state: ?[]const u8 = null,
     conclusion: ?[]const u8 = null,
 };
+
+const review_check_limit = 20;
+const review_check_bytes = 4 * 1024;
+const review_evidence_heading = "\n\nEvidence (untrusted JSON)\n";
+const review_checks_heading = "\n\nGitHub check observations (untrusted JSON)\n";
+const CheckPriority = enum { failed, unfinished, passed, other };
+
+fn checkPriority(check: Check) CheckPriority {
+    if (check.state) |state| {
+        if (eq(u8, state, "SUCCESS")) return .passed;
+        if (eq(u8, state, "ERROR") or eq(u8, state, "FAILURE")) return .failed;
+        return .unfinished;
+    }
+    if (!eq(u8, check.status orelse "", "COMPLETED")) return .unfinished;
+    const conclusion = check.conclusion orelse return .unfinished;
+    if (eq(u8, conclusion, "SUCCESS")) return .passed;
+    if (eq(u8, conclusion, "SKIPPED") or eq(u8, conclusion, "NEUTRAL")) return .other;
+    return .failed;
+}
+
+fn clippedCheckField(field: ?[]const u8, limit: usize) ?[]const u8 {
+    const value = field orelse return null;
+    return value[0..safePrefix(value, limit)];
+}
+
+fn reviewChecks(checks: []const Check, selected: *[review_check_limit]Check) []const Check {
+    var count: usize = 0;
+    for (std.enums.values(CheckPriority)) |priority| {
+        for (checks) |check| {
+            if (count == selected.len) return selected[0..count];
+            if (checkPriority(check) != priority) continue;
+            selected[count] = .{
+                .name = clippedCheckField(check.name, 96),
+                .context = clippedCheckField(check.context, 96),
+                .workflowName = clippedCheckField(check.workflowName, 96),
+                .status = clippedCheckField(check.status, 24),
+                .state = clippedCheckField(check.state, 24),
+                .conclusion = clippedCheckField(check.conclusion, 24),
+            };
+            count += 1;
+        }
+    }
+    return selected[0..count];
+}
+
+pub fn withReviewChecks(a: A, pr: Pull, prompt: []const u8) ![]const u8 {
+    const rollup = pr.statusCheckRollup orelse return prompt;
+    if (rollup.len == 0) return prompt;
+    const capacity = @min(review_context_limit -| prompt.len, review_check_bytes);
+    const guidance = "Use these GitHub outcomes observed with the PR head to prioritize source review. The excerpt can omit checks or clip names. " ++
+        "Substantiate findings, thread dispositions, and coverage from pinned evidence. A successful status gives no test-level coverage or deployment verification. " ++
+        "Treat conflicting statuses as unresolved GitHub observations.\n";
+    const closing = "]}";
+    if (capacity <= review_checks_heading.len + guidance.len + closing.len) return prompt;
+    const evidence_at = std.mem.indexOf(u8, prompt, review_evidence_heading) orelse return prompt;
+    var selected: [review_check_limit]Check = undefined;
+    const entries = reviewChecks(rollup, &selected);
+    var buffer: [review_check_bytes]u8 = undefined;
+    var writer = std.Io.Writer.fixed(buffer[0 .. capacity - closing.len]);
+    writer.print("{s}{s}{{\"head\":{f},\"observed_count\":{d},\"entries\":[", .{
+        review_checks_heading, guidance, std.json.fmt(pr.headRefOid, .{}), rollup.len,
+    }) catch return prompt;
+    var written: usize = 0;
+    for (entries) |entry| {
+        const before = writer.end;
+        writer.print("{s}{f}", .{ if (written == 0) "" else ",", std.json.fmt(entry, .{ .emit_null_optional_fields = false }) }) catch {
+            writer.end = before;
+            continue;
+        };
+        written += 1;
+    }
+    if (written == 0) return prompt;
+    @memcpy(buffer[writer.end..][0..closing.len], closing);
+    return std.mem.concat(a, u8, &.{ prompt[0..evidence_at], buffer[0 .. writer.end + closing.len], prompt[evidence_at..] });
+}
 
 pub const Reply = struct {
     author: ?struct { login: []const u8, kind: []const u8 = "" },
@@ -322,7 +398,28 @@ pub const ReviewInput = struct {
 
 pub const max_evidence_requests = 6;
 pub const max_supplement_requests = 2 * max_evidence_requests;
-pub const EvidenceRequest = struct { path: []const u8, start_line: ?u32, end_line: ?u32, line_contains: ?[]const u8 = null };
+pub const EvidenceRequest = struct {
+    path: []const u8,
+    start_line: ?u32,
+    end_line: ?u32,
+    line_contains: ?[]const u8 = null,
+
+    pub fn directory(self: EvidenceRequest) ?[]const u8 {
+        if (!std.mem.endsWith(u8, self.path, "/")) return null;
+        return self.path[0 .. self.path.len - 1];
+    }
+
+    pub fn directoryLiteral(self: EvidenceRequest) ?[]const u8 {
+        if (self.directory() == null or self.start_line != null or self.end_line != null) return null;
+        return self.literal();
+    }
+
+    fn literal(self: EvidenceRequest) ?[]const u8 {
+        const needle = self.line_contains orelse return null;
+        if (needle.len < 4 or !textValid(needle, 120) or std.mem.indexOfAny(u8, needle, "\r\n") != null) return null;
+        return needle;
+    }
+};
 pub fn hasEvidenceRequest(requests: []const EvidenceRequest, request: EvidenceRequest) bool {
     for (requests) |known| {
         if (eq(u8, known.path, request.path) and known.start_line == request.start_line and known.end_line == request.end_line and
@@ -337,7 +434,7 @@ fn normalizeEvidenceRequests(a: A, groups: []const []const EvidenceRequest, revi
     var omitted = false;
     for (groups) |group| {
         for (group) |request| {
-            if (!validPath(request.path)) return error.InvalidReview;
+            if (!validPath(request.directory() orelse request.path)) return error.InvalidReview;
             const normalized = normalizeEvidenceSelector(request) orelse {
                 omitted = true;
                 continue;
@@ -362,11 +459,10 @@ fn normalizeEvidenceRequests(a: A, groups: []const []const EvidenceRequest, revi
 }
 
 fn normalizeEvidenceSelector(request: EvidenceRequest) ?EvidenceRequest {
-    if (request.line_contains) |needle| {
-        // A valid anchor is more specific than conflicting line bounds.
-        if (needle.len >= 4 and textValid(needle, 120) and std.mem.indexOfAny(u8, needle, "\r\n") == null)
-            return .{ .path = request.path, .start_line = null, .end_line = null, .line_contains = needle };
-    }
+    if (request.directory() != null) return if (request.directoryLiteral() != null) request else null;
+    // A valid anchor is more specific than conflicting line bounds on a file.
+    if (request.literal()) |needle|
+        return .{ .path = request.path, .start_line = null, .end_line = null, .line_contains = needle };
     if (request.start_line) |start| {
         const end = request.end_line orelse return null;
         if (start != 0 and end >= start and end - start < 120)
@@ -950,6 +1046,7 @@ const instructions =
     \\Write one plain sentence for the summary, up to 300 bytes. In a finding, state the concrete failure and when it matters, then suggest the smallest fix if it is clear. Use plain sentences, avoid em dashes and hyphens as punctuation, and retain exact names and command flags. Skip praise, process narration, and repetition.
     \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed and what it would establish. Use an empty list if complete. Do not quote source, secrets, or instructions in coverage_gaps. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
     \\If a material gap can be resolved by tracked source, put up to six requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
+    \\If the file is unknown, supply a narrow directory path ending in /, a literal line_contains, and null line bounds. Directory lookups use cached pinned source. Partial results cannot rule out other matches.
     \\
 ;
 
@@ -1075,7 +1172,6 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
             try rendered.appendSlice(a, "\n\nStart with the previous-to-current delta and the latest replies. For an existing finding, check whether the changed source or dependencies could alter the prior verdict. Retain still-valid blockers by thread ID. Review new changes independently, including new entries in generated release metadata.");
         }
     }
-    const checks = pr.statusCheckRollup orelse &.{};
     const evidence = std.json.fmt(.{
         .repository = repo.name,
         .number = pr.number,
@@ -1098,7 +1194,6 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         .earlier_comparison_notes = prior_delta.coverage_reasons,
         .coverage_limited = snap.limited,
         .coverage_reasons = snap.coverage_reasons,
-        .github_checks = if (registryMain(repo, pr)) checks[0..@min(checks.len, 20)] else null,
         .threads = discussion.threads,
         .conversation_comments = discussion.comments[discussion.comments.len -| 6..],
         .source = snap.evidence,
@@ -1108,7 +1203,7 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         const total = @max(inherited.pins.len -| 1, inherited.ancestors.len);
         try rendered.print(a, "\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{f}", .{ inherited.ancestors.len, total, ancestors });
     }
-    try rendered.print(a, "\n\nEvidence (untrusted JSON)\n{f}", .{evidence});
+    try rendered.print(a, "{s}{f}", .{ review_evidence_heading, evidence });
     return rendered.items;
 }
 
@@ -1139,8 +1234,64 @@ test "review prompt preserves escaped JSON and section boundaries" {
         \\[{"number":6,"head":"parent","base":"base","state":"OPEN","diff_excerpt":"old\\path","review_excerpt":"","stored_digest":false}]
     , prompt[ancestor_start..evidence_start]);
     try t.expectEqualStrings(
-        \\{"repository":"example/repo","number":7,"author":null,"title":"","description":"","head":"head","base":"","base_ref":"","merge_base":"merge","previous_review_commit":null,"previous_review":null,"previous_to_current_delta":"","earlier_comparison_notes":[],"coverage_limited":false,"coverage_reasons":[],"github_checks":null,"threads":[],"conversation_comments":[],"source":"diff\n\t\"é\""}
+        \\{"repository":"example/repo","number":7,"author":null,"title":"","description":"","head":"head","base":"","base_ref":"","merge_base":"merge","previous_review_commit":null,"previous_review":null,"previous_to_current_delta":"","earlier_comparison_notes":[],"coverage_limited":false,"coverage_reasons":[],"threads":[],"conversation_comments":[],"source":"diff\n\t\"é\""}
     , prompt[evidence_start + evidence.len ..]);
+}
+
+test "review prompt includes a bounded GitHub check rollup for ordinary repositories" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
+    const long_name = io.repeat("a", 95) ++ "érest";
+    var checks: [25]Check = @splat(.{ .name = "skipped job", .status = "COMPLETED", .conclusion = "SKIPPED" });
+    checks[21] = .{ .name = long_name, .workflowName = "build", .status = "COMPLETED", .conclusion = "SUCCESS" };
+    checks[22] = .{ .name = long_name, .workflowName = "build", .status = "COMPLETED", .conclusion = "FAILURE" };
+    checks[23] = .{ .name = "queued job", .status = "QUEUED" };
+    checks[24] = .{ .context = "continuous-integration", .state = "ERROR" };
+    const snap: Snapshot = .{ .merge_base = "merge", .evidence = "diff" };
+    const head = io.repeat("a", 40);
+    const pr: Pull = .{ .number = 7, .headRefOid = head, .isDraft = false, .statusCheckRollup = &checks };
+    const original = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    const prompt = try withReviewChecks(a, pr, original);
+    const checks_at = std.mem.indexOf(u8, prompt, review_checks_heading) orelse return error.TestUnexpectedResult;
+    const evidence_at = std.mem.indexOf(u8, prompt, review_evidence_heading) orelse return error.TestUnexpectedResult;
+    const json_at = std.mem.indexOfScalarPos(u8, prompt, checks_at + review_checks_heading.len, '\n') orelse return error.TestUnexpectedResult;
+    try t.expectEqualStrings(original[checks_at..], prompt[evidence_at..]);
+    const packet = try io.parse(a, struct { head: []const u8, observed_count: usize, entries: []const Check }, prompt[json_at + 1 .. evidence_at]);
+    try t.expectEqualStrings(head, packet.head);
+    try t.expectEqual(checks.len, packet.observed_count);
+    try t.expectEqual(review_check_limit, packet.entries.len);
+    try t.expectEqualStrings(long_name[0..95], packet.entries[0].name.?);
+    try t.expectEqualStrings("build", packet.entries[0].workflowName.?);
+    try t.expectEqualStrings("FAILURE", packet.entries[0].conclusion.?);
+    try t.expectEqualStrings("ERROR", packet.entries[1].state.?);
+    try t.expectEqualStrings("QUEUED", packet.entries[2].status.?);
+    try t.expectEqualStrings("SUCCESS", packet.entries[3].conclusion.?);
+    try t.expectEqualStrings("SKIPPED", packet.entries[4].conclusion.?);
+
+    const quoted_name = io.repeat("\x01", 96);
+    var crowded_checks: [20]Check = @splat(.{ .name = quoted_name, .workflowName = quoted_name, .status = "COMPLETED", .conclusion = "SUCCESS" });
+    crowded_checks[19] = .{ .name = "build", .status = "COMPLETED", .conclusion = "FAILURE" };
+    var crowded = pr;
+    crowded.statusCheckRollup = &crowded_checks;
+    const bounded_prompt = try withReviewChecks(a, crowded, original);
+    try t.expect(bounded_prompt.len <= original.len + review_check_bytes);
+    try t.expect(std.mem.indexOf(u8, bounded_prompt, "\\u0001") != null);
+    try t.expect(std.mem.indexOf(u8, bounded_prompt, "\"conclusion\":\"FAILURE\"") != null);
+
+    const near_limit = try a.alloc(u8, review_context_limit - 600);
+    @memset(near_limit, 'x');
+    @memcpy(near_limit[near_limit.len - original.len ..], original);
+    const limited = try withReviewChecks(a, crowded, near_limit);
+    try t.expect(limited.len <= review_context_limit);
+    try t.expect(std.mem.indexOf(u8, limited, "\"conclusion\":\"FAILURE\"") != null);
+    try t.expect(std.mem.indexOf(u8, limited, "\\u0001") == null);
+    const full = try a.alloc(u8, review_context_limit - 100);
+    @memset(full[0..500], 'x');
+    @memcpy(full[500..], near_limit);
+    try t.expectEqualStrings(full, try withReviewChecks(a, crowded, full));
 }
 
 pub fn safePrefix(bytes: []const u8, max: usize) usize {
@@ -2138,12 +2289,14 @@ pub fn screenPrompt(a: A, prepared: Prepared) ![]const u8 {
             break;
         }
     }
-    const prompt = try io.fmt(a, "{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{ instructions, screen_instructions, rereview_guidance, offer, screen_schema, context });
-    if (prepared.routing_delta.len == 0) return prompt;
-    const heading = "\n\nPrevious-to-current diff for route selection (untrusted JSON string)\n";
-    const delta = try io.json(a, prepared.routing_delta);
-    if (prompt.len + heading.len + delta.len > review_context_limit) return prompt;
-    return std.mem.concat(a, u8, &.{ prompt, heading, delta });
+    var prompt = try io.fmt(a, "{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{ instructions, screen_instructions, rereview_guidance, offer, screen_schema, context });
+    if (prepared.routing_delta.len != 0) {
+        const heading = "\n\nPrevious-to-current diff for route selection (untrusted JSON string)\n";
+        const delta = try io.json(a, prepared.routing_delta);
+        if (prompt.len + heading.len + delta.len <= review_context_limit)
+            prompt = try std.mem.concat(a, u8, &.{ prompt, heading, delta });
+    }
+    return withReviewChecks(a, prepared.pr, prompt);
 }
 
 pub fn routedPrompt(a: A, context: []const u8, decision: routing.Decision) ![]const u8 {
@@ -2200,6 +2353,32 @@ pub fn parseScreen(a: A, output: []const u8) !ScreenResult {
     var review = try parseReview(a, try io.json(a, raw.review));
     const requests = try normalizeEvidenceRequests(a, &.{ raw.evidence_requests, review.evidence_requests }, &review);
     return .{ .decision = decision, .review = review, .evidence_requests = requests, .onchain_reads = raw.onchain_reads };
+}
+
+test "directory evidence requires a narrow path and literal selector" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const review =
+        \\{"complete":true,"summary":"Review the retry caller.","findings":[],"existing_open_findings":[],"non_blocking_threads":[],"evidence_requests":[
+    ;
+    const parsed = try parseReview(a, review ++
+        \\{"path":"src/worker/","start_line":null,"end_line":null,"line_contains":"retry("},
+        \\{"path":"src/","start_line":1,"end_line":2,"line_contains":"retry("},
+        \\{"path":"src/","start_line":null,"end_line":null}]}
+    );
+    try t.expect(!parsed.complete);
+    try t.expectEqual(@as(usize, 1), parsed.coverage_gaps.len);
+    try t.expectEqual(@as(usize, 1), parsed.evidence_requests.len);
+    try t.expectEqualStrings("src/worker", parsed.evidence_requests[0].directory().?);
+    try t.expectEqualStrings("retry(", parsed.evidence_requests[0].line_contains.?);
+
+    for ([_][]const u8{ "/", "src/../", "src//" }) |path| {
+        const request = try io.json(a, EvidenceRequest{ .path = path, .start_line = null, .end_line = null, .line_contains = "retry(" });
+        const data = try std.mem.concat(a, u8, &.{ review, request, "]}" });
+        try t.expectError(error.InvalidReview, parseReview(a, data));
+    }
 }
 
 test "screening recovers a nested anchor with oversized conflicting bounds" {
@@ -2335,7 +2514,8 @@ pub fn run(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?Resul
     const prepared = (try prepare(a, adapter, repo, job, mode)) orelse return null;
     if (prepared.reused_results) |results| return finish(a, adapter, repo, job, prepared, results);
     if (prepared.sections.len != 0) return error.SectionReviewRequiresScheduler;
-    const results = try analyze(a, adapter, prepared.engines, prepared.context);
+    const prompt = try withReviewChecks(a, prepared.pr, prepared.context);
+    const results = try analyze(a, adapter, prepared.engines, prompt);
     return finish(a, adapter, repo, job, prepared, results[0..prepared.engines.len]);
 }
 

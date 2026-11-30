@@ -19,6 +19,7 @@ pub const PinnedEvidence = struct {
     source: []const u8 = "",
     proof_bytes: ?usize = null,
     provided: []const core.EvidenceRequest = &.{},
+    partial: []const core.EvidenceRequest = &.{},
     limited: bool = false,
 
     fn verificationSource(self: PinnedEvidence) []const u8 {
@@ -367,11 +368,11 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
     var context = if (completing) plan.prepared.context_for_completion orelse plan.prepared.context else plan.prepared.context;
     const screen_evidence = plan.evidence orelse PinnedEvidence{};
     var additional: []const u8 = "";
-    var screened: []const core.EvidenceRequest = &.{};
+    var screened: PinnedEvidence = .{};
     outcome.evidence_limited = progress.initial_evidence_limited;
     if (!try appendEvidence(a, &context, screen_evidence.source)) {
         additional = screen_evidence.verificationSource();
-        screened = screen_evidence.provided;
+        screened = screen_evidence;
     }
     if (progress.onchain_observations) |observations| {
         const limited = try core.appendOnchain(a, &context, observations);
@@ -388,28 +389,32 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
         return outcome;
     }
     progress.malformed_reviewers = 0;
+    const seen = if (screened.partial.len == 0)
+        screened.provided
+    else
+        try std.mem.concat(a, core.EvidenceRequest, &.{ screened.provided, screened.partial });
     if (progress.completion_requests == null) {
-        progress.completion_requests = try completionRequests(a, progress.results, screened);
+        progress.completion_requests = try completionRequests(a, progress.results, seen);
         if (progress.completion_requests.?.len != 0) return outcome;
     }
-    var delivered: []const core.EvidenceRequest = &.{};
+    var delivered: PinnedEvidence = .{};
     if (plan.completion_evidence) |evidence| {
         outcome.evidence_limited = outcome.evidence_limited or evidence.limited;
-        if (evidence.provided.len != 0) {
+        if (evidence.provided.len != 0 or evidence.partial.len != 0) {
             if (try appendEvidence(a, &context, evidence.source)) {
                 outcome.evidence_limited = true;
             } else {
-                delivered = evidence.provided;
+                delivered = evidence;
                 additional = try std.mem.concat(a, u8, &.{ additional, "\n", evidence.verificationSource() });
-                if (!try completeReviews(a, reviewer, plan, progress, applied, context, required, screened, delivered)) return outcome;
+                if (!try completeReviews(a, reviewer, plan, progress, applied, context, required, screened.provided, delivered)) return outcome;
             }
         }
         // A second pass is useful only for specific new source identified
         // after the first batch, or requests that did not fit its slots.
         // Carry earlier excerpts forward within the same source byte budget.
-        if (!plan.prepared.dry and progress.prior_completion_requests.len == 0 and delivered.len != 0) {
+        if (!plan.prepared.dry and progress.prior_completion_requests.len == 0 and (delivered.provided.len != 0 or delivered.partial.len != 0)) {
             const prior = progress.completion_requests.?;
-            const next = try newCompletionRequests(a, progress.results, screened, prior);
+            const next = try newCompletionRequests(a, progress.results, seen, prior);
             if (next.len != 0) {
                 progress.prior_completion_requests = prior;
                 progress.completion_requests = next;
@@ -420,9 +425,9 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
             }
         }
     }
-    if (screen_evidence.limited or screened.len < progress.evidence_requests.len) {
+    if (screen_evidence.limited or screened.provided.len < progress.evidence_requests.len) {
         for (progress.evidence_requests) |request| {
-            if (core.hasEvidenceRequest(screened, request) or core.hasEvidenceRequest(delivered, request)) continue;
+            if (core.hasEvidenceRequest(screened.provided, request) or core.hasEvidenceRequest(delivered.provided, request)) continue;
             outcome.evidence_limited = true;
             break;
         }
@@ -458,7 +463,8 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
             occupied.set(lens);
             const prompt = try workflow.workerPrompt(a, context, applied, lens, required);
             if (prompt.len > core.review_context_limit) return error.ReviewContextLimit;
-            requests[count] = .{ .engine = engine, .lens_index = lens, .prompt = prompt, .depth = applied.depth };
+            const with_checks = try core.withReviewChecks(a, plan.prepared.pr, prompt);
+            requests[count] = .{ .engine = engine, .lens_index = lens, .prompt = with_checks, .depth = applied.depth };
             count += 1;
             tried |= bit;
         }
@@ -517,7 +523,7 @@ fn runPasses(reviewer: anytype, requests: []const FullPass, responses: []anyerro
     }
 }
 
-fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress, applied: routing.Decision, context: []const u8, required: usize, screened: []const core.EvidenceRequest, provided: []const core.EvidenceRequest) !bool {
+fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress, applied: routing.Decision, context: []const u8, required: usize, screened: []const core.EvidenceRequest, evidence: PinnedEvidence) !bool {
     const results = try a.dupe(core.ReviewerResult, progress.results);
     progress.results = results;
     const round_is_final = plan.prepared.dry or progress.prior_completion_requests.len != 0;
@@ -535,7 +541,7 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
         if (!progress.needsCompletion(result.*)) continue;
         const bit = core.providerBit(result.engine);
         for (result.review.evidence_requests) |request| {
-            if (core.hasEvidenceRequest(provided, request)) break;
+            if (core.hasEvidenceRequest(evidence.provided, request) or core.hasEvidenceRequest(evidence.partial, request)) break;
         } else {
             progress.completion_done |= bit;
             continue;
@@ -557,7 +563,8 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
         })});
         const prior_visible = prompt.len + prior.len <= core.review_context_limit;
         const retry_prompt = if (prior_visible) try std.mem.concat(a, u8, &.{ prompt, prior }) else prompt;
-        requests[count] = .{ .engine = result.engine, .prompt = retry_prompt, .lens_index = result.lens_index orelse index, .depth = applied.depth, .completion = true };
+        const with_checks = try core.withReviewChecks(a, plan.prepared.pr, retry_prompt);
+        requests[count] = .{ .engine = result.engine, .prompt = with_checks, .lens_index = result.lens_index orelse index, .depth = applied.depth, .completion = true };
         recipients[count] = .{ .index = index, .prior_visible = prior_visible };
         count += 1;
     }
@@ -586,7 +593,7 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
             var review = core.parseReview(a, raw) catch continue;
             var carried: std.ArrayList(core.EvidenceRequest) = .empty;
             for (result.review.evidence_requests) |request| {
-                if (core.hasEvidenceRequest(provided, request) or core.hasEvidenceRequest(screened, request)) continue;
+                if (core.hasEvidenceRequest(evidence.provided, request) or core.hasEvidenceRequest(screened, request)) continue;
                 review.complete = false;
                 if (review.coverage_gaps.len == 0) review.coverage_gaps = result.review.coverage_gaps;
                 if (round_is_final or review.evidence_requests.len + carried.items.len >= core.max_evidence_requests or
@@ -1189,6 +1196,43 @@ test "a screening request omitted by the byte budget remains eligible for comple
     try t.expectEqual(@as(u32, 1), completion.count);
     try t.expect(recovered.report != null and recovered.progress.results[0].review.complete);
     try t.expect(!recovered.evidence_limited);
+}
+
+test "partial directory matches reach the reviewer and keep coverage open" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request =
+        \\{"complete":false,"coverage_gaps":["Check all retry callers."],"summary":"Find the retry caller.","findings":[],"existing_open_findings":[],"non_blocking_threads":[],"evidence_requests":[{"path":"src/worker/","start_line":null,"end_line":null,"line_contains":"retry("}]}
+    ;
+    const original = try core.parseReview(a, request);
+    const excerpt = "Pinned src/worker/caller.zig lines 3-6";
+    var plan = sample_plan;
+    plan.progress.screen_waiting = false;
+    plan.progress.decision = .{};
+    plan.progress.results = &.{.{ .engine = .codex, .review = original }};
+    plan.progress.completion_requests = original.evidence_requests;
+    const evidence: PinnedEvidence = .{ .source = excerpt, .partial = original.evidence_requests, .limited = true };
+    plan.completion_evidence = evidence;
+
+    var completion: MockReviewer = .{};
+    const finished = try run(a, &completion, plan);
+    try t.expectEqual(@as(u32, 1), completion.count);
+    try t.expect(std.mem.indexOf(u8, completion.prompts[0], excerpt) != null);
+    try t.expect(finished.report != null and finished.evidence_limited);
+    try t.expect(!finished.progress.results[0].review.complete);
+    try t.expectEqualStrings(original.coverage_gaps[0], finished.progress.results[0].review.coverage_gaps[0]);
+
+    plan.progress.completion_requests = null;
+    plan.progress.evidence_requests = original.evidence_requests;
+    plan.completion_evidence = null;
+    plan.evidence = evidence;
+    var screened: MockReviewer = .{};
+    const repeated = try run(a, &screened, plan);
+    try t.expectEqual(@as(u32, 0), screened.count);
+    try t.expect(repeated.report != null and repeated.evidence_limited);
+    try t.expectEqual(@as(usize, 0), repeated.progress.completion_requests.?.len);
 }
 
 test "completion can follow one new pinned dependency across a checkpoint" {
