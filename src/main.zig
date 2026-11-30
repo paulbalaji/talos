@@ -288,12 +288,12 @@ const Adapter = struct {
         var newest: ?core.Prior = null;
         for (reviews_value) |prior| {
             const user = prior.user orelse continue;
-            if (!std.ascii.eqlIgnoreCase(user.login, self.repo.login) or !eq(u8, prior.commit_id, pin.headRefOid) or
+            if (!std.ascii.eqlIgnoreCase(user.login, self.repo.login) or !prior.matchesHead(pin.headRefOid) or
                 eq(u8, prior.state, "PENDING") or (newest != null and newest.?.id >= prior.id)) continue;
             newest = prior;
         }
         const prior = newest orelse return null;
-        return .{ .commit_id = prior.commit_id, .event = .COMMENT, .body = prior.body orelse "", .comments = &.{} };
+        return .{ .commit_id = pin.headRefOid, .event = .COMMENT, .body = prior.body orelse "", .comments = &.{} };
     }
 
     pub fn checkStack(self: *Adapter, context: stack.Context) !void {
