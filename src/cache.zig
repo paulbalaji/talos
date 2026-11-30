@@ -96,7 +96,12 @@ fn lastUse(dir: std.Io.Dir) !?i64 {
 
 fn size(a: io.A, dir: std.Io.Dir) !u64 {
     var walker = try dir.walk(a);
-    defer walker.deinit();
+    defer {
+        // On early exit, Zig 0.17.1 deinit frees buffers without closing
+        // descendants. The caller still owns the root directory.
+        while (walker.inner.stack.items.len > 1) walker.leave(io.system());
+        walker.deinit();
+    }
     var bytes: u64 = 0;
     while (try walker.next(io.system())) |entry| {
         if (entry.kind == .sym_link) return error.GitCacheContainsSymlink;
@@ -219,7 +224,16 @@ test "eviction never follows symlinks to another checkout" {
         var dir = (try openCache(repo_dir)).?;
         defer dir.close(io.system());
         try touch(a, dir, 50);
-        try dir.symLink(io.system(), external, "objects", .{ .is_directory = true });
+        try dir.createDir(io.system(), "objects", .default_dir);
+        try dir.symLink(io.system(), external, "objects/linked", .{ .is_directory = true });
+        const probe = try dir.openDir(io.system(), "objects", .{});
+        const expected_handle = probe.handle;
+        probe.close(io.system());
+
+        try testing.expectError(error.GitCacheContainsSymlink, size(a, dir));
+        const reopened = try dir.openDir(io.system(), "objects", .{});
+        defer reopened.close(io.system());
+        try testing.expectEqual(expected_handle, reopened.handle);
     }
     try testing.expectError(error.GitCacheContainsSymlink, object_cache.maintain(50));
     try object_cache.maintain(50 + 7 * day_seconds);

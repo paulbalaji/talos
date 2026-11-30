@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
-extern "c" fn getpgrp() c.pid_t;
 
 pub var process_io: std.Io = undefined;
 
@@ -320,15 +319,13 @@ pub const Command = struct {
         const pid = c.fork();
         if (pid < 0) return error.SpawnFailed;
         if (pid == 0) {
-            // The parent can establish this group first. On macOS the
-            // child's redundant setpgid can then return EPERM.
-            if ((c.setpgid(0, 0) != 0 and getpgrp() != c.getpid()) or c.chdir(self.cwd) != 0 or
+            while (c.setpgid(0, 0) != 0) if (std.posix.errno(-1) != .INTR) c._exit(126);
+            if (c.chdir(self.cwd) != 0 or
                 c.dup2(stdin.handle, 0) < 0 or c.dup2(stdout.handle, 1) < 0 or
                 c.dup2(stderr.handle, 2) < 0) c._exit(126);
             _ = c.execve(argv[0].?, argv.ptr, envp.slice.ptr);
             c._exit(127);
         }
-        _ = c.setpgid(pid, pid);
         const watch = ExitWatch.open(pid);
         defer if (watch) |event| {
             _ = c.close(event.fd);
@@ -336,9 +333,10 @@ pub const Command = struct {
         var status: c_int = 0;
         var reaped = false;
         defer {
+            // The leader might still be setting up its group on early failure.
+            if (!reaped) _ = c.kill(pid, .KILL);
             _ = c.kill(-pid, .KILL);
             if (!reaped) {
-                _ = c.kill(pid, .KILL);
                 while (c.waitpid(pid, &status, 0) < 0 and std.posix.errno(-1) == .INTR) {}
             }
         }
@@ -408,4 +406,28 @@ test "only a terminal Claude API error is a provider rate limit" {
     const env = std.process.Environ.Map.init(a);
     const command: Command = .{ .a = a, .env = &env, .cwd = cwd, .dir = scratch.dir, .transport = .claude };
     try t.expectError(error.ClaudeRateLimited, command.run(&.{ "/bin/sh", "-c", "/bin/cat; exit 1" }, limited, 2));
+}
+
+test "command timeout kills descendants in its process group" {
+    const t = std.testing;
+    var scratch = t.tmpDir(.{});
+    defer scratch.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try scratch.dir.realPathFileAlloc(system(), ".", a);
+    const env = std.process.Environ.Map.init(a);
+    const command: Command = .{ .a = a, .env = &env, .cwd = cwd, .dir = scratch.dir };
+    const script =
+        \\(
+        \\    printf started > descendant-started
+        \\    /bin/sleep 1.25
+        \\    printf survived > descendant-survived
+        \\) &
+        \\wait
+    ;
+    try t.expectError(error.SubprocessTimeout, command.run(&.{ "/bin/sh", "-c", script }, "", 1));
+    try scratch.dir.access(system(), "descendant-started", .{});
+    sleep(500 * std.time.ns_per_ms);
+    try t.expectError(error.FileNotFound, scratch.dir.access(system(), "descendant-survived", .{}));
 }
