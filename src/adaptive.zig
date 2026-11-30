@@ -233,7 +233,15 @@ pub fn mergeParallelSections(a: io.A, plan: Plan, responses: []const SectionOutc
 
 fn finishSections(a: io.A, plan: Plan, outcome: *Outcome) !void {
     const progress = &outcome.progress;
-    const sections = progress.sections;
+    const sections = &progress.sections;
+    // Older checkpoints can carry a pre-synthesis value for worker-only results.
+    if (sections.synthesis_gap == null) for (sections.results) |result| {
+        if (result.complete_before_synthesis == null) continue;
+        const repaired = try a.dupe(core.ReviewerResult, sections.results);
+        for (repaired) |*entry| entry.complete_before_synthesis = null;
+        sections.results = repaired;
+        break;
+    };
     progress.results = sections.results;
     outcome.review_results = sections.results;
     outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
@@ -288,8 +296,10 @@ fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []con
             }
             review.existing_open_findings = still_open.items;
         }
-        combined.complete_before_synthesis =
-            (combined.complete_before_synthesis orelse review.complete) and (pass.complete_before_synthesis orelse pass.review.complete);
+        if (combined.complete_before_synthesis != null or pass.complete_before_synthesis != null) {
+            combined.complete_before_synthesis =
+                (combined.complete_before_synthesis orelse review.complete) and (pass.complete_before_synthesis orelse pass.review.complete);
+        }
         review.complete = review.complete and pass.review.complete;
         if (review.existing_open_findings.len + pass.review.existing_open_findings.len > 100) review.complete = false;
         review.coverage_gaps = try mergeUnique(a, []const u8, review.coverage_gaps, pass.review.coverage_gaps, 12);
@@ -303,7 +313,7 @@ fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []con
         for (pass.review.findings) |finding| {
             if (findings.items.len == 32) {
                 review.complete = false;
-                combined.complete_before_synthesis = false;
+                if (combined.complete_before_synthesis != null) combined.complete_before_synthesis = false;
                 review.coverage_gaps = try mergeUnique(a, []const u8, review.coverage_gaps, &.{"Additional findings exceeded the retained review limit."}, 13);
                 break;
             }
@@ -1397,6 +1407,59 @@ test "multi review checkpoints the synthesis start and prefers a distinct provid
     try t.expectEqual(@as(?core.Engine, .kimi), consolidated.report.?.synthesis_provider);
     try t.expectEqual(@as(usize, 1), consolidated.review_results.?[0].review.findings.len);
     try t.expectEqualStrings("Retry can lose the pending item.", consolidated.synthesis_summary.?);
+}
+
+test "section aggregation only reports synthesis gaps when synthesis recorded one" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var worker: core.ReviewerResult = .{
+        .engine = .codex,
+        .review = .{
+            .complete = false,
+            .summary = "",
+            .findings = &.{},
+            .existing_open_findings = &.{},
+            .coverage_gaps = &.{"The caller was unavailable."},
+        },
+    };
+    var complete = worker;
+    complete.review.complete = true;
+    complete.review.coverage_gaps = &.{};
+
+    const worker_only = try combineSections(a, &.{}, &.{ complete, worker }, .full);
+    try t.expect(!worker_only[0].review.complete);
+    try t.expectEqual(@as(?bool, null), worker_only[0].complete_before_synthesis);
+    try t.expectEqualStrings(worker.review.coverage_gaps[0], worker_only[0].review.coverage_gaps[0]);
+
+    var synthesis_gap = worker;
+    synthesis_gap.complete_before_synthesis = true;
+    const synthesized = try combineSections(a, &.{}, &.{ complete, synthesis_gap }, .full);
+    try t.expect(!synthesized[0].review.complete);
+    try t.expectEqual(@as(?bool, true), synthesized[0].complete_before_synthesis);
+
+    const finding: core.Finding = .{ .severity = .P2, .path = "caller.zig", .line = 8, .body = "Retry loses queued work." };
+    complete.review.findings = &@as([32]core.Finding, @splat(finding));
+    worker.review.findings = &.{finding};
+    const capped = try combineSections(a, &.{}, &.{ complete, worker }, .full);
+    try t.expectEqual(@as(usize, 32), capped[0].review.findings.len);
+    try t.expect(!capped[0].review.complete);
+    try t.expectEqual(@as(?bool, null), capped[0].complete_before_synthesis);
+    try t.expectEqualStrings("Additional findings exceeded the retained review limit.", capped[0].review.coverage_gaps[1]);
+
+    var restored: Outcome = .{ .progress = sample_plan.progress };
+    restored.progress.sections.results = &.{synthesis_gap};
+    const legacy = try io.parse(a, core.RouteProgress, try io.json(a, restored.progress));
+    restored.progress = legacy;
+    try finishSections(a, sample_plan, &restored);
+    try t.expectEqual(@as(?bool, null), restored.review_results.?[0].complete_before_synthesis);
+    try t.expect(!restored.review_results.?[0].review.complete);
+
+    restored.progress = legacy;
+    restored.progress.sections.synthesis_gap = "Source verification was incomplete.";
+    try finishSections(a, sample_plan, &restored);
+    try t.expectEqual(@as(?bool, true), restored.review_results.?[0].complete_before_synthesis);
 }
 
 test "an ordinary provider failure tries a configured fallback within the start limit" {
