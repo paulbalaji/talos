@@ -36,7 +36,7 @@ pub fn parse(a: A, name: []const u8, previous: ?core.Repo, default_engines: []co
     var new_engines = false;
     var models = std.EnumArray(core.Engine, ?[]const u8).initFill(null);
     var light = std.EnumArray(core.Engine, ?[]const u8).initFill(null);
-    var explicit_light: std.EnumSet(core.Engine) = .initEmpty();
+    var explicit_light: std.EnumSet(core.Engine) = .empty;
     if (previous) |old| {
         repo.routing_mode = old.routing_mode;
         repo.fallback_engines = old.fallback_engines;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const io = @import("io.zig");
 
 pub const bytes_per_section = 36 * 1024;
 pub const max_sections = 10;
@@ -84,8 +85,8 @@ test "sections preserve late hunks and repeat their file headers" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
-    const first = "@@ -100,1 +100,1 @@\n+first" ++ "x" ** 20000 ++ "\n";
-    const last = "@@ -300,1 +300,1 @@\n+last" ++ "y" ** 20000 ++ "\n";
+    const first = "@@ -100,1 +100,1 @@\n+first" ++ io.repeat("x", 20000) ++ "\n";
+    const last = "@@ -300,1 +300,1 @@\n+last" ++ io.repeat("y", 20000) ++ "\n";
     var splitter: Splitter = .{ .patch = header ++ first ++ last, .standalone_limit = 60 * 1024 };
     const a = arena.allocator();
     try t.expectEqualStrings(header ++ first, (try splitter.next(a)).?.patch);
@@ -100,7 +101,7 @@ test "a hunk above the cap is reported without hiding later files" {
     defer arena.deinit();
     const last = "diff --git a/last b/last\n@@ -1 +1 @@\n-last\n+first\n";
     const limit = 60 * 1024;
-    var splitter: Splitter = .{ .patch = "diff --git a/big b/big\n@@ -1 +1 @@\n+" ++ "x" ** limit ++ "\n" ++ last, .standalone_limit = limit };
+    var splitter: Splitter = .{ .patch = "diff --git a/big b/big\n@@ -1 +1 @@\n+" ++ io.repeat("x", limit) ++ "\n" ++ last, .standalone_limit = limit };
     const a = arena.allocator();
     const section = (try splitter.next(a)).?;
     try t.expectEqualStrings(last, section.patch);
@@ -115,7 +116,7 @@ test "a large hunk gets its own section with intact line coordinates" {
     defer arena.deinit();
     const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
     const first = "@@ -10 +10 @@\n+first\n";
-    const middle = "@@ -70 +70 @@\n+" ++ "x" ** (47 * 1024) ++ "\n";
+    const middle = "@@ -70 +70 @@\n+" ++ io.repeat("x", (47 * 1024)) ++ "\n";
     const last = "@@ -300 +300 @@\n+last\n";
     var splitter: Splitter = .{ .patch = header ++ first ++ middle ++ last, .standalone_limit = 60 * 1024 };
     const a = arena.allocator();

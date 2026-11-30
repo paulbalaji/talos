@@ -215,12 +215,11 @@ pub const Client = struct {
         if (numbers.len == 0) return &.{};
         const a = self.cmd.a;
         var query: std.ArrayList(u8) = .empty;
-        const writer = query.writer(a);
-        try writer.writeAll("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
+        try query.appendSlice(a, "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
         for (numbers) |number| {
-            try writer.print("p{d}:pullRequest(number:{d}){{number headRefOid baseRefOid headRefName baseRefName headRepository{{nameWithOwner}} isCrossRepository state isDraft nativeStack:stack{{id number}}}}", .{ number, number });
+            try query.print(a, "p{d}:pullRequest(number:{d}){{number headRefOid baseRefOid headRefName baseRefName headRepository{{nameWithOwner}} isCrossRepository state isDraft nativeStack:stack{{id number}}}}", .{ number, number });
         }
-        try writer.writeAll("}}");
+        try query.appendSlice(a, "}}");
         const args = [_][]const u8{ "-f", try io.fmt(a, "query={s}", .{query.items}) } ++ try self.repoFields();
         const input = self.apiWithin("graphql", &args, "", seconds) catch |err| return transportFailure(err, error.GitHubStackFailed);
         const response = try io.parse(a, GraphResponse(struct { repository: std.json.Value }), input);
@@ -388,7 +387,7 @@ pub const Client = struct {
         return decodeRegistryFiles(a, raw, before, after);
     }
 
-    pub fn agentImageBuild(self: Client, image: agent_image.Image, commit: []const u8, tag: []const u8, digest: []const u8, timer: *std.time.Timer, limit: u32) !u64 {
+    pub fn agentImageBuild(self: Client, image: agent_image.Image, commit: []const u8, tag: []const u8, digest: []const u8, timer: *io.Timer, limit: u32) !u64 {
         if (!std.ascii.eqlIgnoreCase(self.repo, registry_pin_source) or !core.validOid(commit) or !agent_image.validTag(tag) or
             !std.mem.startsWith(u8, commit, tag[0..7])) return error.InvalidAgentImageBuild;
         const a = self.cmd.a;
@@ -453,7 +452,7 @@ pub const Client = struct {
         const listed = try io.parse(a, []const ReviewComment, data);
         if (listed.len >= review_comment_page_size or listed.len != expected.len) return error.ReviewReadbackMismatch;
 
-        var matched = std.StaticBitSet(review_comment_page_size).initEmpty();
+        var matched: std.StaticBitSet(review_comment_page_size) = .empty;
         for (listed) |summary| {
             if (summary.pull_request_review_id != id or summary.in_reply_to_id != null) return error.ReviewReadbackMismatch;
             // GitHub's review-scoped list can omit the original line and side.
@@ -714,11 +713,11 @@ test "native discovery skips fetching stacks with only excluded pulls" {
     const a = arena.allocator();
     var scratch = t.tmpDir(.{});
     defer scratch.cleanup();
-    const env = std.process.EnvMap.init(a);
-    const path = try scratch.dir.realpathAlloc(a, ".");
+    const env = std.process.Environ.Map.init(a);
+    const path = try scratch.dir.realPathFileAlloc(io.system(), ".", a);
     var calls: u32 = 0;
     const client: Client = .{
-        .cmd = .{ .a = a, .env = &env, .cwd = try a.dupeZ(u8, path), .dir = scratch.dir },
+        .cmd = .{ .a = a, .env = &env, .cwd = path, .dir = scratch.dir },
         .gh = "/usr/bin/false",
         .repo = "example/repo",
         .calls = &calls,
@@ -726,8 +725,8 @@ test "native discovery skips fetching stacks with only excluded pulls" {
     const entry: core.Entry = .{ .repo = .{ .name = client.repo, .login = "tester" }, .ignored_pulls = &.{2} };
     const ref: stack.NativeRef = .{ .id = "stack-id", .number = 1 };
     const pulls = [_]core.Pull{
-        .{ .number = 1, .headRefOid = "a" ** 40, .isDraft = false, .isCrossRepository = true, .nativeStack = ref },
-        .{ .number = 2, .headRefOid = "b" ** 40, .isDraft = false, .nativeStack = ref },
+        .{ .number = 1, .headRefOid = io.repeat("a", 40), .isDraft = false, .isCrossRepository = true, .nativeStack = ref },
+        .{ .number = 2, .headRefOid = io.repeat("b", 40), .isDraft = false, .nativeStack = ref },
     };
     try t.expectEqual(@as(usize, 0), (try client.nativeGroups(entry, &pulls)).len);
     try t.expectEqual(@as(u32, 0), calls);

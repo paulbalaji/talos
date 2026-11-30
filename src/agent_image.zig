@@ -105,7 +105,7 @@ pub fn promotionTag(before: []const u8, after: []const u8, old_pins: Pins, new_p
     return if (eq(u8, before[old_end..], after[new_end..])) target else null;
 }
 
-pub fn remainingSeconds(timer: *std.time.Timer, limit: u32) !u32 {
+pub fn remainingSeconds(timer: *io.Timer, limit: u32) !u32 {
     const elapsed = timer.read() / std.time.ns_per_s;
     if (elapsed >= limit) return error.ImageEvidenceTimeout;
     return @intCast(limit - elapsed);
@@ -114,7 +114,7 @@ pub fn remainingSeconds(timer: *std.time.Timer, limit: u32) !u32 {
 pub const Client = struct {
     cmd: io.Command,
     curl: []const u8,
-    timer: *std.time.Timer,
+    timer: *io.Timer,
     limit: u32,
     image: Image = .agent,
 

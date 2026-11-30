@@ -39,9 +39,8 @@ const Attempt = struct {
 fn running(start: *const telemetry.Event, now: i64) bool {
     if (now -| start.at > active_attempt_seconds) return false;
     const pid = start.pid orelse return false;
-    if (pid == 0 or pid > std.math.maxInt(std.posix.pid_t)) return false;
-    std.posix.kill(@intCast(pid), 0) catch return false;
-    return true;
+    if (pid == 0 or pid > std.math.maxInt(std.c.pid_t)) return false;
+    return std.c.kill(@intCast(pid), @fromBackingInt(@intCast(0))) == 0;
 }
 
 fn pairAttempts(a: A, events: []const telemetry.Event, now: i64) ![]Attempt {
@@ -382,7 +381,7 @@ test "queue rows distinguish durable publication, limited coverage and cooldown"
     defer arena.deinit();
     const a = arena.allocator();
     const entry: core.Entry = .{ .repo = .{ .name = "example/repo", .login = "reviewer" } };
-    var job: core.Job = .{ .number = 7, .head = "a" ** 40 };
+    var job: core.Job = .{ .number = 7, .head = io.repeat("a", 40) };
     var availability: Availability = .{ .now = 1000, .paused = false };
     availability.budget.noteFailure(990, error.GitHubRateLimited);
     const waiting = try buildJobRow(a, entry, job, null, &.{}, availability);
@@ -409,7 +408,7 @@ test "queue rows distinguish durable publication, limited coverage and cooldown"
     try t.expectEqualStrings("local", saved.verdict.?.publication);
     try t.expectEqual(@as(?core.PublicationDisposition, .insufficient_evidence), saved.verdict.?.disposition);
     try t.expectEqual(@as(?usize, null), saved.percent);
-    job.head = "b" ** 40;
+    job.head = io.repeat("b", 40);
     try t.expect((try buildJobRow(a, entry, job, null, &.{}, availability)).verdict == null);
 }
 
@@ -931,7 +930,7 @@ test "pending rows surface the most recently finished pass for the current sched
     defer arena.deinit();
     const a = arena.allocator();
     const repo: core.Repo = .{ .name = "example/repo", .login = "reviewer" };
-    const job: core.Job = .{ .number = 42, .head = "b" ** 40 };
+    const job: core.Job = .{ .number = 42, .head = io.repeat("b", 40) };
     const entry: core.Entry = .{ .repo = repo };
     const slow: telemetry.Event = .{
         .id = "slow",
@@ -962,7 +961,7 @@ test "pending rows surface the most recently finished pass for the current sched
     var previous_head = slow_finished;
     previous_head.id = "old";
     previous_head.at = 999;
-    previous_head.scope.head = "a" ** 40;
+    previous_head.scope.head = io.repeat("a", 40);
     const attempts = try pairAttempts(a, &.{ slow, fast, fast_finished, slow_finished, preview, previous_head }, 1000);
     const result = try buildJobRow(a, entry, job, null, attempts, .{ .now = 1000, .paused = false });
     const latest = result.last_pass.?;
@@ -978,13 +977,13 @@ test "metrics pair starts and finishes and account for advisor models separately
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
-    const now = std.time.timestamp();
-    const scope: telemetry.Scope = .{ .repo = "example/repo", .pr = 42, .head = "a" ** 40 };
+    defer db.dir.close(io.system());
+    const now = io.timestamp();
+    const scope: telemetry.Scope = .{ .repo = "example/repo", .pr = 42, .head = io.repeat("a", 40) };
     const started: telemetry.Event = .{
-        .id = "1" ** 32,
+        .id = io.repeat("1", 32),
         .at = now - 10,
         .kind = .started,
         .scope = scope,
@@ -1005,7 +1004,7 @@ test "metrics pair starts and finishes and account for advisor models separately
     try telemetry.append(a, db.dir, started);
     try telemetry.append(a, db.dir, finished);
     var unreported = finished;
-    unreported.id = "2" ** 32;
+    unreported.id = io.repeat("2", 32);
     unreported.engine = .kimi;
     unreported.model = "kimi";
     unreported.tokens = null;
@@ -1076,11 +1075,11 @@ test "extended usage includes attempts and verdicts older than 90 days" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
-    const now = std.time.timestamp();
-    const scope: telemetry.Scope = .{ .repo = "example/repo", .pr = 8, .head = "a" ** 40 };
+    defer db.dir.close(io.system());
+    const now = io.timestamp();
+    const scope: telemetry.Scope = .{ .repo = "example/repo", .pr = 8, .head = io.repeat("a", 40) };
     var attempt: telemetry.Event = .{
         .id = "old-attempt",
         .at = now - 120 * day_seconds,
@@ -1108,7 +1107,7 @@ test "extended usage includes attempts and verdicts older than 90 days" {
     attempt.at = now;
     attempt.tokens = .{ .input = 100 };
     verdict.at = now;
-    verdict.head = "b" ** 40;
+    verdict.head = io.repeat("b", 40);
     try telemetry.append(a, db.dir, attempt);
     try telemetry.recordVerdict(db.dir, verdict);
 
@@ -1144,9 +1143,9 @@ test "review detail limits groups and counts older attempts for a visible group"
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
 
     const repo = "example/repo";
     const now = 1_700_000_000;
@@ -1160,7 +1159,7 @@ test "review detail limits groups and counts older attempts for a visible group"
             .scope = .{
                 .repo = repo,
                 .pr = 1,
-                .head = "a" ** 40,
+                .head = io.repeat("a", 40),
                 .review_id = try io.fmt(a, "run-{d}", .{index % 41}),
             },
             .engine = .codex,
@@ -1186,12 +1185,12 @@ test "history retains imported verdicts without telemetry records" {
     defer arena.deinit();
     const a = arena.allocator();
     const root = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
     {
-        var dir = try std.fs.openDirAbsolute(root, .{});
-        defer dir.close();
-        try dir.makePath("repos/example/first/results");
-        try dir.makePath("repos/example/second/results");
+        var dir = try std.Io.Dir.openDirAbsolute(io.system(), root, .{});
+        defer dir.close(io.system());
+        try dir.createDirPath(io.system(), "repos/example/first/results");
+        try dir.createDirPath(io.system(), "repos/example/second/results");
         try io.write(dir, "repos/example/first/results/42.json",
             \\{"commit_id":"first-head","event":"COMMENT","body":"First review","comments":[]}
         );
@@ -1200,8 +1199,8 @@ test "history retains imported verdicts without telemetry records" {
         );
     }
     var db = try store.Store.open(a, root);
-    defer db.dir.close();
-    const now = std.time.timestamp();
+    defer db.dir.close(io.system());
+    const now = io.timestamp();
     const history = try getHistory(a, db, now - 60, now);
     try t.expectEqual(@as(usize, 2), history.rows.len);
     for (history.rows) |row| {
@@ -1220,13 +1219,13 @@ test "queue reflects case-insensitive repository pauses and resumes" {
     defer arena.deinit();
     const a = arena.allocator();
     const root = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
     var db = try store.Store.open(a, root);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
 
     const repo = "example/repo";
     const now = 1_700_000_000;
-    var jobs = [_]core.Job{.{ .number = 7, .head = "a" ** 40 }};
+    var jobs = [_]core.Job{.{ .number = 7, .head = io.repeat("a", 40) }};
     var entries = [_]core.Entry{
         .{ .repo = .{ .name = repo, .login = "reviewer" }, .jobs = &jobs },
         .{ .repo = .{ .name = "example/other", .login = "reviewer" } },

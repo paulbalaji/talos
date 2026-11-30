@@ -40,7 +40,7 @@ pub const Snapshot = struct {
 
 const setting = "provider_usage";
 
-pub fn load(a: io.A, dir: std.fs.Dir, now: i64) !Snapshot {
+pub fn load(a: io.A, dir: std.Io.Dir, now: i64) !Snapshot {
     const db = try sqlite.Db.open(a, dir);
     defer db.close();
     const raw = (try db.setting(a, setting)) orelse return .{};
@@ -50,7 +50,7 @@ pub fn load(a: io.A, dir: std.fs.Dir, now: i64) !Snapshot {
     return data;
 }
 
-pub fn save(dir: std.fs.Dir, data: Snapshot) !void {
+pub fn save(dir: std.Io.Dir, data: Snapshot) !void {
     const a = std.heap.page_allocator;
     const db = try sqlite.Db.open(a, dir);
     defer db.close();
@@ -59,10 +59,10 @@ pub fn save(dir: std.fs.Dir, data: Snapshot) !void {
     try db.setSetting(setting, json);
 }
 
-pub fn migrate(db: sqlite.Db, dir: std.fs.Dir) !void {
+pub fn migrate(db: sqlite.Db, dir: std.Io.Dir) !void {
     if (try db.hasSetting(setting)) return;
     const a = std.heap.page_allocator;
-    const raw = dir.readFileAlloc(a, "usage.json", 16 * 1024) catch |err| switch (err) {
+    const raw = io.readFile(dir, a, "usage.json", 16 * 1024) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -72,21 +72,21 @@ pub fn migrate(db: sqlite.Db, dir: std.fs.Dir) !void {
 }
 
 pub const Ledger = struct {
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
     data: Snapshot,
-    mutex: std.Thread.Mutex = .{},
+    mutex: std.Io.Mutex = .init,
 
     pub fn snapshot(self: *Ledger) Snapshot {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io.system());
+        defer self.mutex.unlock(io.system());
         return self.data;
     }
 
     // Count attempted starts before dispatch. A killed worker cannot refund an
     // invocation that may already have reached the provider.
     pub fn start(self: *Ledger, engine: core.Engine, now: i64) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io.system());
+        defer self.mutex.unlock(io.system());
         var next = self.data;
         next.roll(now);
         const provider = next.get(engine);

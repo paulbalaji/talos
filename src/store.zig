@@ -78,24 +78,24 @@ const RecentResults = struct {
 pub const Store = struct {
     a: A,
     path: []const u8,
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
 
     pub fn open(a: A, path: []const u8) !Store {
         if (!std.fs.path.isAbsolute(path) or std.mem.indexOfAny(u8, path, "\r\n") != null)
             return error.InvalidTalosHome;
-        std.fs.makeDirAbsolute(path) catch |err| switch (err) {
+        std.Io.Dir.createDirAbsolute(io.system(), path, .default_dir) catch |err| switch (err) {
             error.FileNotFound => {
-                try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return err);
-                try std.fs.makeDirAbsolute(path);
+                try std.Io.Dir.cwd().createDirPath(io.system(), std.fs.path.dirname(path) orelse return err);
+                try std.Io.Dir.createDirAbsolute(io.system(), path, .default_dir);
             },
             error.PathAlreadyExists => {},
             else => return err,
         };
-        var dir = try std.fs.openDirAbsolute(path, .{ .iterate = true, .no_follow = true });
-        errdefer dir.close();
-        const stat = try dir.stat();
-        if (stat.mode & 0o077 != 0) return error.TalosHomeMustBePrivate;
-        const real_path = try dir.realpathAlloc(a, ".");
+        var dir = try std.Io.Dir.openDirAbsolute(io.system(), path, .{ .iterate = true, .follow_symlinks = false });
+        errdefer dir.close(io.system());
+        const stat = try dir.stat(io.system());
+        if (stat.permissions.toMode() & 0o077 != 0) return error.TalosHomeMustBePrivate;
+        const real_path = try dir.realPathFileAlloc(io.system(), ".", a);
         errdefer a.free(real_path);
         const store: Store = .{ .a = a, .path = real_path, .dir = dir };
         try store.migrate();
@@ -128,18 +128,18 @@ pub const Store = struct {
         return sqlite.Db.open(self.a, self.dir);
     }
 
-    pub fn lock(self: Store) !std.fs.File {
+    pub fn lock(self: Store) !std.Io.File {
         return self.exclusive("watch.lock");
     }
 
-    pub fn batchLock(self: Store) !std.fs.File {
+    pub fn batchLock(self: Store) !std.Io.File {
         return self.exclusive("review-batch.lock");
     }
 
-    fn exclusive(self: Store, name: []const u8) !std.fs.File {
-        const file = try self.dir.createFile(name, .{ .truncate = false, .mode = 0o600 });
-        errdefer file.close();
-        if (!try file.tryLock(.exclusive)) return error.AlreadyRunning;
+    fn exclusive(self: Store, name: []const u8) !std.Io.File {
+        const file = try self.dir.createFile(io.system(), name, .{ .truncate = false, .permissions = .fromMode(0o600) });
+        errdefer file.close(io.system());
+        if (!try file.tryLock(io.system(), .exclusive)) return error.AlreadyRunning;
         return file;
     }
 
@@ -285,7 +285,7 @@ pub const Store = struct {
             return claim;
         }
         var lease: [16]u8 = undefined;
-        std.crypto.random.bytes(&lease);
+        io.system().random(&lease);
         const token: sqlite.Blob = .{ .bytes = &lease };
         try db.run(
             \\INSERT INTO reviewer_pass(key, lease, lease_until) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET
@@ -415,8 +415,8 @@ fn saveState(db: sqlite.Db, state: *const State) !void {
     );
 }
 
-fn readLegacy(dir: std.fs.Dir, a: A, path: []const u8, max_bytes: usize) !?[]const u8 {
-    const fd = std.posix.openat(dir.fd, path, .{
+fn readLegacy(dir: std.Io.Dir, a: A, path: []const u8, max_bytes: usize) !?[]const u8 {
+    const fd = std.posix.openat(dir.handle, path, .{
         .ACCMODE = .RDONLY,
         .CLOEXEC = true,
         .NOFOLLOW = true,
@@ -425,37 +425,37 @@ fn readLegacy(dir: std.fs.Dir, a: A, path: []const u8, max_bytes: usize) !?[]con
         error.FileNotFound => return null,
         else => return err,
     };
-    const file: std.fs.File = .{ .handle = fd };
-    defer file.close();
-    const stat = try std.posix.fstat(fd);
-    if (stat.mode & std.posix.S.IFMT != std.posix.S.IFREG or stat.nlink != 1) return error.InvalidLegacyStateFile;
-    return try file.readToEndAlloc(a, max_bytes);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io.system());
+    const stat = try file.stat(io.system());
+    if (stat.kind != .file or stat.nlink != 1) return error.InvalidLegacyStateFile;
+    return try io.readFileOutput(file, a, max_bytes);
 }
 
-fn openLegacy(parent: std.fs.Dir, path: []const u8) !?std.fs.Dir {
-    return parent.openDir(path, .{ .iterate = true, .no_follow = true }) catch |err| switch (err) {
+fn openLegacy(parent: std.Io.Dir, path: []const u8) !?std.Io.Dir {
+    return parent.openDir(io.system(), path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
 }
 
-fn importRepositories(db: sqlite.Db, root: std.fs.Dir) !void {
+fn importRepositories(db: sqlite.Db, root: std.Io.Dir) !void {
     var repos = (try openLegacy(root, "repos")) orelse return;
-    defer repos.close();
+    defer repos.close(io.system());
     var owners = repos.iterate();
-    while (try owners.next()) |owner| {
+    while (try owners.next(io.system())) |owner| {
         if (owner.kind != .directory) continue;
         var owner_dir = (try openLegacy(repos, owner.name)) orelse continue;
-        defer owner_dir.close();
+        defer owner_dir.close(io.system());
         var children = owner_dir.iterate();
-        while (try children.next()) |child| {
+        while (try children.next(io.system())) |child| {
             if (child.kind != .directory) continue;
             var name_buffer: [152]u8 = undefined;
             const repo = std.fmt.bufPrint(&name_buffer, "{s}/{s}", .{ owner.name, child.name }) catch continue;
             if (!core.validRepoName(repo)) continue;
             var repo_dir = (try openLegacy(owner_dir, child.name)) orelse continue;
-            defer repo_dir.close();
-            if (repo_dir.access("paused", .{})) |_| {
+            defer repo_dir.close(io.system());
+            if (repo_dir.access(io.system(), "paused", .{})) |_| {
                 try db.run("INSERT OR IGNORE INTO paused_repository VALUES (?)", .{repo});
             } else |err| if (err != error.FileNotFound) return err;
             try importResults(db, repo_dir, repo);
@@ -463,22 +463,22 @@ fn importRepositories(db: sqlite.Db, root: std.fs.Dir) !void {
     }
 }
 
-fn importResults(db: sqlite.Db, repo_dir: std.fs.Dir, repo: []const u8) !void {
+fn importResults(db: sqlite.Db, repo_dir: std.Io.Dir, repo: []const u8) !void {
     var dir = (try openLegacy(repo_dir, "results")) orelse return;
-    defer dir.close();
+    defer dir.close(io.system());
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     var results = dir.iterate();
-    while (try results.next()) |file| {
+    while (try results.next(io.system())) |file| {
         const suffix = ".json";
         if (file.kind != .file or !std.mem.endsWith(u8, file.name, suffix)) continue;
         const number = std.fmt.parseInt(u32, file.name[0 .. file.name.len - suffix.len], 10) catch continue;
         if (number == 0) continue;
         defer _ = scratch.reset(.retain_capacity);
         const data = (try readLegacy(dir, a, file.name, 4 * 1024 * 1024)) orelse continue;
-        const stat = try dir.statFile(file.name);
-        try putResult(db, repo, number, @intCast(@divFloor(stat.mtime, std.time.ns_per_s)), data);
+        const stat = try dir.statFile(io.system(), file.name, .{});
+        try putResult(db, repo, number, @intCast(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_s)), data);
         const record = try io.parse(a, core.Result, data);
         if (record.explanation) |detail| try saveIntent(db, a, repo, number, record.commit_id, record.event, detail);
         for (record.history) |old| if (old.explanation) |detail| try saveIntent(db, a, repo, number, old.commit_id, old.event, detail);
@@ -518,7 +518,7 @@ fn saveReview(db: sqlite.Db, a: A, repo: []const u8, number: u32, candidate: cor
     }
     const encoded = try io.json(a, saved);
     defer a.free(encoded);
-    try putResult(db, repo, number, std.time.timestamp(), encoded);
+    try putResult(db, repo, number, io.timestamp(), encoded);
     if (saved.explanation) |detail| {
         try saveIntent(db, a, repo, number, saved.commit_id, saved.event, detail);
         if (detail.publication == .local) try recordVerdict(db, a, repo, number, saved.commit_id, saved.event, detail);
@@ -541,7 +541,7 @@ fn confirmReview(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []con
         if (try confirmRecent(a, &saved, head, followup_id, event, id)) |detail| {
             const encoded = try io.json(a, saved);
             defer a.free(encoded);
-            try putResult(db, repo, number, std.time.timestamp(), encoded);
+            try putResult(db, repo, number, io.timestamp(), encoded);
             try recordVerdict(db, a, repo, number, head, event, detail);
             try removeIntent(db, repo, number, head, event, followup_id);
             return;
@@ -610,20 +610,20 @@ test "results preserve legacy reads and bound same-head history by review identi
     defer arena.deinit();
     const a = arena.allocator();
     const root = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
     const repo = "example/repo";
     const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const base = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const legacy = "{\"commit_id\":\"" ++ head ++ "\",\"event\":\"COMMENT\",\"body\":\"Legacy verdict\",\"comments\":[]}";
     const legacy_path = "repos/example/repo/results/42.json";
     {
-        var dir = try std.fs.openDirAbsolute(root, .{});
-        defer dir.close();
-        try dir.makePath("repos/example/repo/results");
+        var dir = try std.Io.Dir.openDirAbsolute(io.system(), root, .{});
+        defer dir.close(io.system());
+        try dir.createDirPath(io.system(), "repos/example/repo/results");
         try io.write(dir, legacy_path, legacy);
     }
     var db = try Store.open(a, root);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     try db.confirmResult(repo, 42, head, "", .COMMENT, 54);
     try t.expectEqualStrings(legacy, try db.readResult(repo, 42));
     {
@@ -714,12 +714,12 @@ test "publication intent verdict and job update commit together and surviving in
     defer arena.deinit();
     const a = arena.allocator();
     const root = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
     var db = try Store.open(a, root);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     const repo = "example/repo";
-    const head = "a" ** 40;
-    const base = "b" ** 40;
+    const head = io.repeat("a", 40);
+    const base = io.repeat("b", 40);
     var jobs = [_]core.Job{.{ .number = 42, .head = head }};
     var entries = [_]core.Entry{.{ .repo = .{ .name = repo, .login = "reviewer" }, .jobs = &jobs }};
     var state: State = .{ .entries = &entries };
@@ -799,9 +799,9 @@ test "pass leases reject stale owners and recover accepted work on restart" {
     defer arena.deinit();
     const a = arena.allocator();
     const root = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
     var db = try Store.open(a, root);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     const key: [32]u8 = @splat(72);
     const accepted_key: [32]u8 = @splat(73);
     const first = try db.claimPass(key, 1, 10);
@@ -811,7 +811,7 @@ test "pass leases reject stale owners and recover accepted work on restart" {
     const ready = try db.claimPass(accepted_key, 10, 100);
     try t.expect(try db.finishPass(accepted_key, ready.claimed, "accepted body", 11));
     var reopened = try Store.open(a, root);
-    defer reopened.dir.close();
+    defer reopened.dir.close(io.system());
     try reopened.recoverPasses(12);
     try t.expect(!try reopened.finishPass(key, second.claimed, "orphaned body", 13));
     try t.expect((try reopened.claimPass(key, 13, 20)) == .claimed);

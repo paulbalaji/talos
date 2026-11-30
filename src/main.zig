@@ -73,8 +73,8 @@ const usage =
     \\
 ;
 
-fn pick(a: A, env: *const std.process.EnvMap, names: []const []const u8) !std.process.EnvMap {
-    var result = std.process.EnvMap.init(a);
+fn pick(a: A, env: *const std.process.Environ.Map, names: []const []const u8) !std.process.Environ.Map {
+    var result = std.process.Environ.Map.init(a);
     for (names) |name| {
         if (env.get(name)) |value| try result.put(name, value);
     }
@@ -87,9 +87,9 @@ const Tool = repo_config.Tool;
 const Programs = repo_config.Programs;
 const Local = struct {
     a: A,
-    env: *const std.process.EnvMap,
+    env: *const std.process.Environ.Map,
     scratch: [:0]const u8,
-    scratch_dir: std.fs.Dir,
+    scratch_dir: std.Io.Dir,
     programs: Programs,
     counts: ?*queue.TickCounts = null,
     meter: ?*usage_meter.Ledger = null,
@@ -107,7 +107,7 @@ const Local = struct {
         return tools;
     }
 
-    fn command(self: Local, env: *const std.process.EnvMap) io.Command {
+    fn command(self: Local, env: *const std.process.Environ.Map) io.Command {
         return .{ .a = self.a, .env = env, .cwd = self.scratch, .dir = self.scratch_dir };
     }
 
@@ -118,14 +118,14 @@ const Local = struct {
         return io.executable(self.a, self.env.get("PATH") orelse "/usr/bin:/bin", name);
     }
 
-    fn githubEnv(self: Local) !std.process.EnvMap {
+    fn githubEnv(self: Local) !std.process.Environ.Map {
         var env = try pick(self.a, self.env, &(common_env ++ .{ "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE" }));
         try env.put("GH_PROMPT_DISABLED", "1");
         try env.put("GH_NO_UPDATE_NOTIFIER", "1");
         return env;
     }
 
-    fn gh(self: Local, env: *const std.process.EnvMap, name: []const u8) !github.Client {
+    fn gh(self: Local, env: *const std.process.Environ.Map, name: []const u8) !github.Client {
         return .{
             .cmd = self.command(env),
             .gh = try self.bin(.gh),
@@ -134,7 +134,7 @@ const Local = struct {
         };
     }
 
-    fn git(self: Local, env: *std.process.EnvMap, db: store.Store, repo: core.Repo) !source.Git {
+    fn git(self: Local, env: *std.process.Environ.Map, db: store.Store, repo: core.Repo) !source.Git {
         try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
         try env.put("GIT_CONFIG_SYSTEM", "/dev/null");
         try env.put("GIT_TERMINAL_PROMPT", "0");
@@ -147,7 +147,7 @@ const Local = struct {
         };
     }
 
-    fn reviewerEnv(self: Local, engine: core.Engine, bin_path: []const u8, profile: runner.Profile) !std.process.EnvMap {
+    fn reviewerEnv(self: Local, engine: core.Engine, bin_path: []const u8, profile: runner.Profile) !std.process.Environ.Map {
         var env = try pick(self.a, self.env, &common_env);
         try runner.configureEnvironment(engine, profile, self.env, &env);
         try env.put("PATH", try io.fmt(self.a, "{s}:{s}", .{
@@ -424,7 +424,7 @@ const ReviewBatch = struct {
     workers: [queue.parallel_jobs]*ReviewWorker = undefined,
     len: usize = 0,
     pending: usize = 0,
-    completed: std.Thread.Semaphore = .{},
+    completed: std.Io.Semaphore = .{},
     limited: std.atomic.Value(u8) = .init(0),
 
     fn usageSnapshot(self: *const ReviewBatch) usage_meter.Snapshot {
@@ -510,9 +510,9 @@ const ParallelPass = struct {
         const name = @tagName(self.request.engine);
         tools.scratch = try std.fs.path.joinZ(tools.a, &.{ tools.scratch, name });
         const parent = tools.scratch_dir;
-        tools.scratch_dir = try parent.makeOpenPath(name, .{});
-        defer parent.deleteTree(name) catch {};
-        defer tools.scratch_dir.close();
+        tools.scratch_dir = try parent.createDirPathOpen(io.system(), name, .{});
+        defer parent.deleteTree(io.system(), name) catch {};
+        defer tools.scratch_dir.close(io.system());
         return invokeReviewer(tools, self.request.engine, self.worker.fullProfile(self.request.engine), core.schema, self.request.prompt);
     }
 };
@@ -523,7 +523,7 @@ const ReviewWorker = struct {
     // Only the coordinator uses adapter, gh_env and job. The worker borrows
     // immutable context and uses its own arena, processes and scratch directory.
     adapter: Adapter = undefined,
-    gh_env: std.process.EnvMap = undefined,
+    gh_env: std.process.Environ.Map = undefined,
     job: *core.Job,
     job_key: [32]u8 = undefined,
     prepared: core.Prepared = undefined,
@@ -576,11 +576,11 @@ const ReviewWorker = struct {
     fn publicationBlocked(self: *const ReviewWorker, budget: queue.Budget) bool {
         return self.waiting_for_ancestor or stack.blocked(self.adapter.entry.*, self.job.*) or
             stack.ancestorEvidenceChanged(self.adapter.entry.*, self.prepared.inherited) or
-            !budget.canScan(std.time.timestamp());
+            !budget.canScan(io.timestamp());
     }
 
     pub fn available(self: *ReviewWorker, engine: core.Engine) bool {
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         const at = self.policy.engineAt(engine, now, self.batch.limited.load(.monotonic), self.batch.usageSnapshot()) orelse return false;
         return at <= now;
     }
@@ -672,7 +672,7 @@ const ReviewWorker = struct {
     fn analyze(self: *ReviewWorker) void {
         self.result = self.analyzeInScratch();
         self.done.store(true, .release);
-        self.batch.completed.post();
+        self.batch.completed.post(io.system());
     }
 
     fn analyzeInScratch(self: *ReviewWorker) !core.ReviewResults {
@@ -686,9 +686,9 @@ const ReviewWorker = struct {
     fn analyzeSingle(self: *ReviewWorker) !core.ReviewResults {
         const a = self.arena.allocator();
         const scratch = if (self.scratch_root) |root| try io.tempIn(a, root) else try io.temp(a);
-        defer std.fs.deleteTreeAbsolute(scratch) catch {};
-        var dir = try std.fs.openDirAbsolute(scratch, .{});
-        defer dir.close();
+        defer std.Io.Dir.cwd().deleteTree(io.system(), scratch) catch {};
+        var dir = try std.Io.Dir.openDirAbsolute(io.system(), scratch, .{});
+        defer dir.close(io.system());
         self.tools = .{
             .a = a,
             .env = self.adapter.tools.env,
@@ -845,7 +845,7 @@ const FollowupService = struct {
 
     pub fn prepare(self: *FollowupService, job: followup.Job, source_pr: core.Pull, parent: []const u8, input: []const u8) !followup.Prepared {
         const a = self.app.a;
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         const provider_usage: usage_meter.Snapshot = if (self.app.meter) |meter| meter.snapshot() else .{};
         var selected: ?core.Engine = null;
         for (try self.repo.providers(a)) |engine| {
@@ -929,7 +929,7 @@ const FollowupService = struct {
         if (!eq(u8, head, job.head.?)) return error.FollowupTargetChanged;
         var body: std.ArrayList(u8) = .empty;
         try core.reviewProse(a, &body, job.summary);
-        try body.writer(a).print("\n\nFollowup to <{s}>.\n\n{s}", .{ try job.source.url(a), try followup.marker(a, job.source) });
+        try body.print(a, "\n\nFollowup to <{s}>.\n\n{s}", .{ try job.source.url(a), try followup.marker(a, job.source) });
         try self.client.createFollowup(try job.source.branch(a), job.base, job.title, body.items);
     }
 
@@ -964,12 +964,12 @@ const FollowupService = struct {
 
 const Main = struct {
     a: A,
-    env: *const std.process.EnvMap,
+    env: *const std.process.Environ.Map,
     home: []const u8,
     db: store.Store,
     scratch: [:0]const u8,
-    scratch_dir: std.fs.Dir,
-    output: std.fs.File = std.fs.File.stdout(),
+    scratch_dir: std.Io.Dir,
+    output: std.Io.File = std.Io.File.stdout(),
     counts: ?*queue.TickCounts = null,
     meter: ?*usage_meter.Ledger = null,
 
@@ -1029,11 +1029,11 @@ const Main = struct {
             var entry: core.Entry = .{ .repo = repo };
             const natives = try client.nativeGroups(entry, pulls);
             var repo_dir = (try self.objectCache(repo).repoDir(true)) orelse return error.RepositoryDirectoryMissing;
-            repo_dir.close();
+            repo_dir.close(io.system());
             try entry.discover(self.a, pulls, true);
             try stack.syncNative(&entry, self.a, natives);
             try stack.autogroup(&entry, self.a, pulls);
-            entry.last_scan = std.time.timestamp();
+            entry.last_scan = io.timestamp();
             entry.next_scan = entry.last_scan + repo.interval;
             try state.add(self.a, entry);
             try self.db.save(state);
@@ -1050,7 +1050,7 @@ const Main = struct {
         try self.out("Default reviewers for new repos {s}\n", .{try engineNames(self.a, state.default_engines)});
     }
 
-    fn adapter(self: Main, entry: *core.Entry, state: *const store.State, gh_env: *std.process.EnvMap) !Adapter {
+    fn adapter(self: Main, entry: *core.Entry, state: *const store.State, gh_env: *std.process.Environ.Map) !Adapter {
         const repo = try io.parse(self.a, core.Repo, try io.json(self.a, entry.repo));
         const tools = self.local(repo);
         gh_env.* = try tools.githubEnv();
@@ -1109,7 +1109,7 @@ const Main = struct {
                 if (pull.number != job.number or !core.isReviewable(pull) or !eq(u8, pull.headRefOid, job.head)) continue;
                 self.refreshReviewInput(entry.repo, client, job, pull) catch |err| {
                     if (err == error.GitHubRateLimited) return err;
-                    try entry.problem(self.a, std.time.timestamp(), job.number, @errorName(err));
+                    try entry.problem(self.a, io.timestamp(), job.number, @errorName(err));
                 };
                 checked += 1;
                 break;
@@ -1132,8 +1132,8 @@ const Main = struct {
         job.observeReviewInput(current, legacy_changed, repo.approvals);
     }
 
-    fn tick(self: Main, state: *store.State, lock: std.fs.File) !void {
-        var counts: queue.TickCounts = .{ .at = std.time.timestamp() };
+    fn tick(self: Main, state: *store.State, lock: std.Io.File) !void {
+        var counts: queue.TickCounts = .{ .at = io.timestamp() };
         var worker = self;
         worker.counts = &counts;
         try worker.scanDue(state, &counts);
@@ -1144,7 +1144,7 @@ const Main = struct {
 
     fn scanDue(self: Main, state: *store.State, counts: *queue.TickCounts) !void {
         for (state.entries) |*entry| {
-            const now = std.time.timestamp();
+            const now = io.timestamp();
             var changed = false;
             if (entry.next_cache_check <= now) {
                 self.objectCache(entry.repo).maintain(now) catch |err| {
@@ -1155,11 +1155,11 @@ const Main = struct {
             }
             if (entry.next_scan <= now and state.queue_budget.canScan(now) and !try self.db.paused(entry.repo.name)) {
                 if (self.scan(entry, state.followups)) |_| {
-                    entry.last_scan = std.time.timestamp();
+                    entry.last_scan = io.timestamp();
                     entry.next_scan = entry.last_scan + entry.repo.interval;
                     entry.scan_attempts = 0;
                 } else |err| {
-                    state.queue_budget.noteFailure(std.time.timestamp(), err);
+                    state.queue_budget.noteFailure(io.timestamp(), err);
                     entry.scan_attempts +|= 1;
                     entry.next_scan = now + scanRetryDelay(entry.*, err);
                     try entry.problem(self.a, now, null, @errorName(err));
@@ -1181,7 +1181,7 @@ const Main = struct {
     fn scanNow(self: Main, state: *store.State, args: []const []const u8) !void {
         if (args.len == 2) return self.scanReviewNow(state, args[0], try prNumber(args[1]));
         if (args.len != 0) return error.Usage;
-        var counts: queue.TickCounts = .{ .at = std.time.timestamp() };
+        var counts: queue.TickCounts = .{ .at = io.timestamp() };
         var worker = self;
         worker.counts = &counts;
         var enabled: usize = 0;
@@ -1202,7 +1202,7 @@ const Main = struct {
         const entry = state.find(name) orelse return error.UnknownRepository;
         if (entry.isIgnored(number)) return error.IgnoredPullRequest;
         if (try self.db.paused(entry.repo.name)) return error.RepoPaused;
-        if (!state.queue_budget.canScan(std.time.timestamp())) return error.GitHubRateLimited;
+        if (!state.queue_budget.canScan(io.timestamp())) return error.GitHubRateLimited;
         const tools = self.local(entry.repo);
         const env = try tools.githubEnv();
         const client = try tools.gh(&env, entry.repo.name);
@@ -1221,7 +1221,7 @@ const Main = struct {
         return error.NoMatchingReviewJob;
     }
 
-    fn followupService(self: Main, state: *store.State, repo: core.Repo, env: *std.process.EnvMap) !FollowupService {
+    fn followupService(self: Main, state: *store.State, repo: core.Repo, env: *std.process.Environ.Map) !FollowupService {
         const tools = self.local(repo);
         env.* = try tools.githubEnv();
         return .{
@@ -1276,7 +1276,7 @@ const Main = struct {
         const entry = state.find(target.repo) orelse return error.UnknownRepository;
         target.repo = entry.repo.name;
 
-        var env: std.process.EnvMap = undefined;
+        var env: std.process.Environ.Map = undefined;
         var service = try self.followupService(state, entry.repo, &env);
         const source_pr = try service.client.pull(target.pr);
         if (entry.ignoresPull(source_pr)) return error.IgnoredPullRequest;
@@ -1285,7 +1285,7 @@ const Main = struct {
         if (!followup_git.allowed(job.path)) return error.FollowupPathDisallowed;
         if (preview) {
             if (!eq(u8, source_pr.state, "MERGED")) return self.out("Waiting for the source PR to merge.\n", .{});
-            var ledger: usage_meter.Ledger = .{ .dir = self.db.dir, .data = try usage_meter.load(self.a, self.db.dir, std.time.timestamp()) };
+            var ledger: usage_meter.Ledger = .{ .dir = self.db.dir, .data = try usage_meter.load(self.a, self.db.dir, io.timestamp()) };
             service.app.meter = &ledger;
             const parent = try service.baseHead(job);
             var prepared = try service.prepare(job, source_pr, parent, "");
@@ -1314,7 +1314,7 @@ const Main = struct {
     }
 
     fn tickFollowup(self: Main, state: *store.State, counts: *queue.TickCounts) !void {
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         if (!state.queue_budget.canScan(now)) return;
         var candidate: ?*followup.Job = null;
         for (state.followups) |*job| {
@@ -1329,20 +1329,20 @@ const Main = struct {
         }
         const job = candidate orelse return;
         const entry = state.find(job.source.repo) orelse return error.UnknownRepository;
-        var env: std.process.EnvMap = undefined;
+        var env: std.process.Environ.Map = undefined;
         var service = try self.followupService(state, entry.repo, &env);
         counts.jobs += 1;
         if (followup.advance(self.a, &service, job)) |_| {
             job.attempts = 0;
-            job.next = std.time.timestamp() + entry.repo.interval;
+            job.next = io.timestamp() + entry.repo.interval;
         } else |err| {
-            state.queue_budget.noteFailure(std.time.timestamp(), err);
+            state.queue_budget.noteFailure(io.timestamp(), err);
             if (err == error.ReviewerCoolingDown or err == error.RepoPaused) {
                 job.note = if (err == error.ReviewerCoolingDown) "Waiting for a reviewer." else "The repo is paused.";
-                job.next = std.time.timestamp() + entry.repo.interval;
+                job.next = io.timestamp() + entry.repo.interval;
             } else {
                 job.attempts +|= 1;
-                job.next = std.time.timestamp() + core.delay(job.attempts);
+                job.next = io.timestamp() + core.delay(job.attempts);
                 job.note = @errorName(err);
                 if (job.attempts >= 6) job.paused = true;
             }
@@ -1371,20 +1371,23 @@ const Main = struct {
         try self.showQueueBudget(state.queue_budget);
     }
 
-    fn reviewBatch(self: Main, state: *store.State, counts: *queue.TickCounts, lock: std.fs.File) !void {
+    fn reviewBatch(self: Main, state: *store.State, counts: *queue.TickCounts, lock: std.Io.File) !void {
         const limit = state.queue_budget.limit;
         var batch: ReviewBatch = .{ .starts_left = limit -| counts.reviewer_starts, .receipts_left = limit, .meter = self.meter };
         defer batch.deinit();
         batch.slots.setLimit(limit);
         var window_limit = limit;
-        var window = try std.time.Timer.start();
+        var window = try io.Timer.start();
         const interval = 15 * std.time.ns_per_s;
         try self.admitReady(state, counts, &batch);
 
         while (batch.pending != 0) {
-            lock.unlock();
-            batch.completed.timedWait(interval -| window.read()) catch {};
-            try lock.lock(.exclusive);
+            lock.unlock(io.system());
+            batch.completed.waitTimeout(io.system(), .{ .duration = .{
+                .raw = .fromNanoseconds(interval -| window.read()),
+                .clock = io.Timer.clock,
+            } }) catch {};
+            try lock.lock(io.system(), .exclusive);
 
             var cycle = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer cycle.deinit();
@@ -1482,7 +1485,7 @@ const Main = struct {
                     .claude => error.ClaudeRateLimited,
                     .kimi => error.KimiRateLimited,
                 };
-                state.queue_budget.noteFailure(std.time.timestamp(), err);
+                state.queue_budget.noteFailure(io.timestamp(), err);
             }
             if (!try work.rebind(self.a, state)) continue;
             self.finishJob(state, work) catch |err| switch (err) {
@@ -1492,7 +1495,7 @@ const Main = struct {
             if (work.counts.reviewer_starts == 0 and work.job.phase == .pending) {
                 // A saturated provider or an evidence-only step must not
                 // send this job through GitHub preparation in a tight loop.
-                work.job.next = @max(work.job.next, std.time.timestamp() + 15);
+                work.job.next = @max(work.job.next, io.timestamp() + 15);
             }
             // Finish can adopt strings from the pinned snapshot. Keep the
             // current state usable after releasing the worker's arena.
@@ -1503,7 +1506,7 @@ const Main = struct {
     fn admit(self: Main, state: *store.State, counts: *queue.TickCounts, batch: *ReviewBatch, lane: *queue.RepoJobs, has_slot: bool) !bool {
         const entry = &state.entries[lane.index];
         const allow_fresh_routed = !entry.repo.usesRouting() or retainedCount(state) + batch.pending < queue.parallel_jobs;
-        const decision = state.queue_budget.pick(entry, std.time.timestamp(), batch.starts_left, batch.receipts_left, lane.selected(), batch.limited.load(.monotonic), batch.usageSnapshot(), allow_fresh_routed);
+        const decision = state.queue_budget.pick(entry, io.timestamp(), batch.starts_left, batch.receipts_left, lane.selected(), batch.limited.load(.monotonic), batch.usageSnapshot(), allow_fresh_routed);
         if (decision.job == null and !decision.budget_deferred) return false;
         if (try self.db.paused(entry.repo.name)) return false;
         if (decision.budget_deferred or ((!has_slot or batch.len == batch.workers.len) and decision.job != null)) batch.deferRepo(lane.index);
@@ -1655,7 +1658,7 @@ const Main = struct {
                 work.plan = try self.prepareReviewEvidence(&work.adapter, plan, section);
             }
         }
-        if (!state.queue_budget.canReview(repo, job.route_progress, std.time.timestamp(), batch.limited.load(.monotonic), batch.usageSnapshot()))
+        if (!state.queue_budget.canReview(repo, job.route_progress, io.timestamp(), batch.limited.load(.monotonic), batch.usageSnapshot()))
             return error.ReviewerCoolingDown;
         work.job_key = try ReviewWorker.jobKey(self.a, repo, job.*);
         work.thread = try std.Thread.spawn(.{}, ReviewWorker.analyze, .{work});
@@ -1687,7 +1690,7 @@ const Main = struct {
         const window = @min(queue.parallel_sections, 1 + work.batch.starts_left / root.start_limit);
         var plans: std.ArrayList(SectionPlan) = .empty;
         var occupied = sections.pending.len;
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         const limited = work.batch.limited.load(.monotonic);
         const provider_usage = work.batch.usageSnapshot();
         for (0..root.prepared.sections.len) |index| {
@@ -1887,7 +1890,7 @@ const Main = struct {
     fn jobFailed(self: Main, state: *store.State, entry: *core.Entry, job: *core.Job, err: anyerror) !void {
         if (!retryableReviewRead(err)) job.analysis = null;
         if (err == error.StackChanged or err == error.GitHubStackChanged) entry.next_scan = 0;
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         state.queue_budget.noteFailure(now, err);
         try core.recordFailure(entry, self.a, job, now, err);
         if (!job.schedulable()) {
@@ -2000,7 +2003,7 @@ const Main = struct {
         const entry = state.find(args[0]) orelse return error.UnknownRepository;
         const number = try prNumber(args[1]);
         if (entry.isIgnored(number)) return error.IgnoredPullRequest;
-        var env: std.process.EnvMap = undefined;
+        var env: std.process.Environ.Map = undefined;
         var service = try self.followupService(state, entry.repo, &env);
         const pr = try service.client.pull(number);
         if (entry.ignoresPull(pr)) return error.IgnoredPullRequest;
@@ -2012,7 +2015,7 @@ const Main = struct {
             return error.AuditMergeOutsideTarget;
         try service.work.fetch(pr.baseRefName, target);
         const input = try merged_audit.prepare(self.a, &service.work, pr, target, try service.client.files(pr.number));
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         var ledger: usage_meter.Ledger = .{ .dir = self.db.dir, .data = try usage_meter.load(self.a, self.db.dir, now) };
         const current = ledger.snapshot();
         const engine = for (try entry.repo.providers(self.a)) |provider| {
@@ -2042,7 +2045,7 @@ const Main = struct {
 
     fn reviewOptions(a: A, args: []const []const u8, allow_publish: bool) !core.ReviewOptions {
         var options: core.ReviewOptions = .{};
-        var focuses: core.ReviewFocusSet = .initEmpty();
+        var focuses: core.ReviewFocusSet = .empty;
         var index: usize = 0;
         while (index < args.len) {
             const flag = args[index];
@@ -2087,15 +2090,15 @@ const Main = struct {
             } else {
                 if (try self.db.paused(entry.repo.name)) continue;
                 try self.scan(entry, state.followups); // This copy is never written back.
-                const queued = entry.due(std.time.timestamp()) orelse continue;
+                const queued = entry.due(io.timestamp()) orelse continue;
                 if (queued.phase != .pending) continue;
                 job = queued.*;
             }
-            var gh_env: std.process.EnvMap = undefined;
+            var gh_env: std.process.Environ.Map = undefined;
             var live = try self.adapter(entry, state, &gh_env);
             var prepared = (try core.prepare(self.a, &live, entry.repo, &job, .{ .preview = preview })).?;
             var preview_id: [16]u8 = undefined;
-            std.crypto.random.bytes(&preview_id);
+            io.system().random(&preview_id);
             live.tools.telemetry = .{ .dir = self.db.dir, .scope = .{
                 .repo = entry.repo.name,
                 .pr = job.number,
@@ -2162,7 +2165,7 @@ const Main = struct {
         if (!json_output) try self.showQueueBudget(state.queue_budget);
         if (state.entries.len == 0 and !json_output) try self.out("No repositories registered\n", .{});
         if (json_output) try self.out("[", .{});
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         const provider_usage = try usage_meter.load(self.a, self.db.dir, now);
         var first = true;
         for (state.entries) |entry| {
@@ -2287,7 +2290,7 @@ const Main = struct {
     }
 
     fn showUsage(self: Main, state: *const store.State, current: usage_meter.Snapshot) !void {
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         var data = current;
         for (std.meta.tags(core.Engine)) |engine| {
             const count = data.get(engine);
@@ -2299,25 +2302,25 @@ const Main = struct {
         }
     }
 
-    fn withUsage(self: Main, state: *store.State, lock: std.fs.File, preview_args: ?[]const []const u8) !void {
+    fn withUsage(self: Main, state: *store.State, lock: std.Io.File, preview_args: ?[]const []const u8) !void {
         var metered = self;
         var ledger: usage_meter.Ledger = .{
             .dir = self.db.dir,
-            .data = try usage_meter.load(self.a, self.db.dir, std.time.timestamp()),
+            .data = try usage_meter.load(self.a, self.db.dir, io.timestamp()),
         };
         metered.meter = &ledger;
         if (preview_args) |args| return metered.dry(state, args);
         return metered.tick(state, lock);
     }
 
-    fn scheduledTick(self: Main, lock: std.fs.File) !void {
-        log_retention.maintain(self.a, self.db.dir, std.time.nanoTimestamp()) catch |err|
+    fn scheduledTick(self: Main, lock: std.Io.File) !void {
+        log_retention.maintain(self.a, self.db.dir, std.Io.Clock.real.now(io.system()).nanoseconds) catch |err|
             std.log.warn("diagnostic log maintenance failed ({s})", .{@errorName(err)});
-        defer log_retention.maintain(self.a, self.db.dir, std.time.nanoTimestamp()) catch |err|
+        defer log_retention.maintain(self.a, self.db.dir, std.Io.Clock.real.now(io.system()).nanoseconds) catch |err|
             std.log.warn("diagnostic log maintenance failed ({s})", .{@errorName(err)});
         const result: anyerror!void = tick: {
             self.cleanReviewScratch() catch |err| break :tick err;
-            self.db.recoverPasses(std.time.timestamp()) catch |err| break :tick err;
+            self.db.recoverPasses(io.timestamp()) catch |err| break :tick err;
             var state = self.db.load() catch |err| break :tick err;
             break :tick self.withUsage(&state, lock, null);
         };
@@ -2328,15 +2331,15 @@ const Main = struct {
     }
 
     fn cleanReviewScratch(self: Main) !void {
-        self.db.dir.makeDir("review-scratch") catch |err| if (err != error.PathAlreadyExists) return err;
-        var dir = try self.db.dir.openDir("review-scratch", .{ .iterate = true, .no_follow = true });
-        defer dir.close();
+        self.db.dir.createDir(io.system(), "review-scratch", .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+        var dir = try self.db.dir.openDir(io.system(), "review-scratch", .{ .iterate = true, .follow_symlinks = false });
+        defer dir.close(io.system());
         var paths = dir.iterate();
-        while (try paths.next()) |entry| {
+        while (try paths.next(io.system())) |entry| {
             // The provider batch lock covers the whole tick, so these
             // private directories can only belong to an interrupted tick.
             if (entry.kind == .directory and entry.name.len == "pass-XXXXXX".len and
-                std.mem.startsWith(u8, entry.name, "pass-")) try dir.deleteTree(entry.name);
+                std.mem.startsWith(u8, entry.name, "pass-")) try dir.deleteTree(io.system(), entry.name);
         }
     }
 
@@ -2382,7 +2385,7 @@ const Main = struct {
     }
 
     fn dashboardRequest(self: Main, request: dashboard.Request) ![]const u8 {
-        const now = std.time.timestamp();
+        const now = io.timestamp();
         const query = try parseDashboardQuery(self.a, request.query);
         switch (request.route) {
             .state => {
@@ -2417,8 +2420,8 @@ const Main = struct {
         const entry = state.find(name) orelse return error.UnknownRepository;
         if (entry.isIgnored(number)) return error.IgnoredPullRequest;
         var request_app = try self.dashboardLookup();
-        defer std.fs.deleteTreeAbsolute(request_app.scratch) catch {};
-        defer request_app.scratch_dir.close();
+        defer std.Io.Dir.cwd().deleteTree(io.system(), request_app.scratch) catch {};
+        defer request_app.scratch_dir.close(io.system());
         const tools = request_app.local(entry.repo);
         const env = try tools.githubEnv();
         const client = try tools.gh(&env, entry.repo.name);
@@ -2435,8 +2438,8 @@ const Main = struct {
     fn dashboardLookup(self: Main) !Main {
         var request_app = self;
         request_app.scratch = try io.temp(self.a);
-        errdefer std.fs.deleteTreeAbsolute(request_app.scratch) catch {};
-        request_app.scratch_dir = try std.fs.openDirAbsolute(request_app.scratch, .{});
+        errdefer std.Io.Dir.cwd().deleteTree(io.system(), request_app.scratch) catch {};
+        request_app.scratch_dir = try std.Io.Dir.openDirAbsolute(io.system(), request_app.scratch, .{});
         return request_app;
     }
 
@@ -2446,8 +2449,8 @@ const Main = struct {
         var observed = try self.db.load();
         const earlier = observed.find(input.repo) orelse return error.UnknownRepository;
         var request_app = try self.dashboardLookup();
-        defer std.fs.deleteTreeAbsolute(request_app.scratch) catch {};
-        defer request_app.scratch_dir.close();
+        defer std.Io.Dir.cwd().deleteTree(io.system(), request_app.scratch) catch {};
+        defer request_app.scratch_dir.close(io.system());
         const target: union(enum) { pr: core.Pull, stack: stack.NativeGroup } = switch (input.kind) {
             .pr => .{ .pr = try request_app.choose(earlier, input.number) },
             .stack => .{ .stack = try request_app.fetchNativeStack(earlier.repo, input.number) },
@@ -2455,7 +2458,7 @@ const Main = struct {
         // Remote lookups can take seconds. Only the local queue transaction
         // needs the same lock the CLI and watcher use.
         const lock = try self.db.lock();
-        defer lock.close();
+        defer lock.close(io.system());
         var state = try self.db.load();
         const entry = state.find(input.repo) orelse return error.UnknownRepository;
         if (!eq(u8, try io.json(self.a, earlier.repo), try io.json(self.a, entry.repo))) return error.DashboardTargetChanged;
@@ -2510,7 +2513,7 @@ const Main = struct {
                     offset = std.fmt.parseUnsigned(u32, params[i + 1], 10) catch return error.Usage;
                 } else return error.Usage;
             }
-            return self.out("{s}\n", .{try dashboard_data.metricsJson(self.a, self.db, days orelse 30, offset orelse 0, std.time.timestamp())});
+            return self.out("{s}\n", .{try dashboard_data.metricsJson(self.a, self.db, days orelse 30, offset orelse 0, io.timestamp())});
         }
         if (eq(u8, cmd, "followup") and params.len > 0 and eq(u8, params[0], "status"))
             return self.followupStatus(try self.db.load(), params[1..]);
@@ -2527,7 +2530,7 @@ const Main = struct {
         }
         if (eq(u8, cmd, "usage") and params.len == 0) {
             const state = try self.db.load();
-            return self.showUsage(&state, try usage_meter.load(self.a, self.db.dir, std.time.timestamp()));
+            return self.showUsage(&state, try usage_meter.load(self.a, self.db.dir, io.timestamp()));
         }
         if (eq(u8, cmd, "defaults") and params.len == 0) {
             var state = try self.db.load();
@@ -2558,16 +2561,16 @@ const Main = struct {
             if (err == error.AlreadyRunning and is_tick) return;
             return err;
         } else null;
-        defer if (batch_lock) |file| file.close();
+        defer if (batch_lock) |file| file.close(io.system());
         const lock = self.db.lock() catch |err| {
             if (err == error.AlreadyRunning and is_tick) return;
             return err;
         };
-        defer lock.close();
+        defer lock.close(io.system());
         if (is_tick) return self.scheduledTick(lock);
         var state = try self.db.load();
         if (is_audit) {
-            lock.unlock();
+            lock.unlock(io.system());
             return self.auditMerged(&state, params);
         }
         if (eq(u8, cmd, "forks")) {
@@ -2601,7 +2604,7 @@ const Main = struct {
         if (eq(u8, cmd, "queue-budget")) return self.setQueueBudget(&state, params);
         if (eq(u8, cmd, "usage") and params.len == 2) {
             const engine = std.meta.stringToEnum(core.Engine, params[0]) orelse return error.UnknownReviewer;
-            var current = try usage_meter.load(self.a, self.db.dir, std.time.timestamp());
+            var current = try usage_meter.load(self.a, self.db.dir, io.timestamp());
             current.get(engine).limit = std.fmt.parseUnsigned(u32, params[1], 10) catch return error.InvalidProviderBudget;
             try usage_meter.save(self.db.dir, current);
             return self.showUsage(&state, current);
@@ -2657,7 +2660,7 @@ const DashboardQueueRequest = struct {
     }
 
     fn reviewOptions(self: DashboardQueueRequest, a: A) !?core.ReviewOptions {
-        var selected: core.ReviewFocusSet = .initEmpty();
+        var selected: core.ReviewFocusSet = .empty;
         if (self.mode) |mode| {
             if (self.modes != null) return error.InvalidReviewMode;
             try addReviewFocus(&selected, mode);
@@ -2779,11 +2782,11 @@ fn formatTime(a: A, timestamp: i64) ![]const u8 {
     });
 }
 
-fn start(a: A) !void {
+fn start(a: A, init: std.process.Init) !void {
     _ = std.c.umask(0o077);
-    const argv = try std.process.argsAlloc(a);
+    const argv = try init.minimal.args.toSlice(a);
     var args: []const []const u8 = argv[1..];
-    const env = try std.process.getEnvMap(a);
+    const env = init.environ_map;
     const home = env.get("HOME") orelse return error.HomeNotSet;
     var root = env.get("TALOS_HOME") orelse try std.fs.path.join(a, &.{ home, ".local", "state", "talos" });
     if (args.len >= 2 and eq(u8, args[0], "--home")) {
@@ -2792,25 +2795,26 @@ fn start(a: A) !void {
     }
     if (args.len == 0 or eq(u8, args[0], "--help") or eq(u8, args[0], "-h")) return io.out("{s}\n", .{usage});
     var db = try store.Store.open(a, root);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     if (eq(u8, args[0], "dashboard")) {
         // HTTP queue requests own their scratch. The long-lived server can
         // exit through launchd without leaving an empty process directory.
-        const app: Main = .{ .a = a, .env = &env, .home = home, .db = db, .scratch = try a.dupeZ(u8, db.path), .scratch_dir = db.dir };
+        const app: Main = .{ .a = a, .env = env, .home = home, .db = db, .scratch = try a.dupeSentinel(u8, db.path, 0), .scratch_dir = db.dir };
         return app.dashboardCommand(args[1..]);
     }
     const scratch = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(scratch) catch {};
-    var dir = try std.fs.openDirAbsolute(scratch, .{ .iterate = true });
-    defer dir.close();
-    const app: Main = .{ .a = a, .env = &env, .home = home, .db = db, .scratch = scratch, .scratch_dir = dir };
+    defer std.Io.Dir.cwd().deleteTree(io.system(), scratch) catch {};
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), scratch, .{ .iterate = true });
+    defer dir.close(io.system());
+    const app: Main = .{ .a = a, .env = env, .home = home, .db = db, .scratch = scratch, .scratch_dir = dir };
     return app.dispatch(args);
 }
 
-pub fn main() void {
+pub fn main(init: std.process.Init) void {
+    io.process_io = init.io;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    start(arena.allocator()) catch |err| {
+    start(arena.allocator(), init) catch |err| {
         if (err != error.ScheduledTickFailed) std.log.err("{s}", .{@errorName(err)});
         if (err == error.Usage)
             std.log.err("See talos --help", .{});
@@ -2884,9 +2888,9 @@ test "each reviewer combination registers with only its selected executables" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     const cases = [_]struct { flag: []const u8, engines: []const core.Engine }{
         .{ .flag = "claude", .engines = &.{.claude} },
         .{ .flag = "codex", .engines = &.{.codex} },
@@ -2896,16 +2900,16 @@ test "each reviewer combination registers with only its selected executables" {
         .{ .flag = "claude,kimi", .engines = &.{ .claude, .kimi } },
         .{ .flag = "kimi,codex,claude", .engines = &.{ .kimi, .codex, .claude } },
     };
-    var env = std.process.EnvMap.init(a);
-    const output = try db.dir.createFile("output", .{});
-    defer output.close();
+    var env = std.process.Environ.Map.init(a);
+    const output = try db.dir.createFile(io.system(), "output", .{});
+    defer output.close(io.system());
     const app: Main = .{ .a = a, .db = db, .env = &env, .home = path, .scratch = path, .scratch_dir = db.dir, .output = output };
     for (cases, 0..) |case, index| {
         const bin_name = try io.fmt(a, "bin-{d}", .{index});
-        try db.dir.makeDir(bin_name);
-        var bin = try db.dir.openDir(bin_name, .{});
-        defer bin.close();
-        try env.put("PATH", try bin.realpathAlloc(a, "."));
+        try db.dir.createDir(io.system(), bin_name, .default_dir);
+        var bin = try db.dir.openDir(io.system(), bin_name, .{});
+        defer bin.close(io.system());
+        try env.put("PATH", try bin.realPathFileAlloc(io.system(), ".", a));
         try writeExecutable(bin, "git", "#!/bin/sh\nexit 1\n");
         try writeExecutable(bin, "gh",
             \\#!/bin/sh
@@ -2930,7 +2934,7 @@ test "each reviewer combination registers with only its selected executables" {
         try t.expectEqualSlices(core.Engine, case.engines, try configured.engines(a));
         const tools = app.local(configured);
         for (case.engines) |engine| {
-            try t.expectEqualStrings(try bin.realpathAlloc(a, @tagName(engine)), try tools.bin(reviewerTool(engine)));
+            try t.expectEqualStrings(try bin.realPathFileAlloc(io.system(), @tagName(engine), a), try tools.bin(reviewerTool(engine)));
         }
         try t.expectEqual(@as(u32, 240), configured.interval);
     }
@@ -2968,10 +2972,10 @@ test "each reviewer combination registers with only its selected executables" {
     try t.expectError(error.UnknownReviewer, parseEngines(a, "claude,"));
 }
 
-fn writeExecutable(dir: std.fs.Dir, name: []const u8, contents: []const u8) !void {
-    const file = try dir.createFile(name, .{ .mode = 0o700 });
-    defer file.close();
-    try file.writeAll(contents);
+fn writeExecutable(dir: std.Io.Dir, name: []const u8, contents: []const u8) !void {
+    const file = try dir.createFile(io.system(), name, .{ .permissions = .fromMode(0o700) });
+    defer file.close(io.system());
+    try file.writeStreamingAll(io.system(), contents);
 }
 
 test "a budget-deferred ensemble gets first turn after reload" {
@@ -2980,9 +2984,9 @@ test "a budget-deferred ensemble gets first turn after reload" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     const commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const prior =
         "{\"id\":1,\"commit_id\":\"" ++ commit ++ "\",\"state\":\"COMMENTED\",\"user\":{\"login\":\"test\"},\"body\":null}";
@@ -2994,7 +2998,7 @@ test "a budget-deferred ensemble gets first turn after reload" {
         "  *'/reviews?per_page=100') printf '%s' '[[" ++ prior ++ "]]' ;;\n" ++
         "  *'/reviews/1') printf '%s' '" ++ prior ++ "' ;;\n" ++
         "  *) exit 1 ;;\nesac\n");
-    const gh = try db.dir.realpathAlloc(a, "gh");
+    const gh = try db.dir.realPathFileAlloc(io.system(), "gh", a);
     const quiet_until = std.math.maxInt(i64);
     var light_jobs = [_]core.Job{
         .{ .number = 1, .head = commit },
@@ -3012,7 +3016,7 @@ test "a budget-deferred ensemble gets first turn after reload" {
         .{ .repo = repos[1], .jobs = &heavy_jobs, .next_scan = quiet_until, .next_cache_check = quiet_until },
         .{ .repo = repos[2], .jobs = &tail_jobs, .next_scan = quiet_until, .next_cache_check = quiet_until },
     };
-    const env = std.process.EnvMap.init(a);
+    const env = std.process.Environ.Map.init(a);
     const app: Main = .{ .a = a, .db = db, .env = &env, .home = path, .scratch = path, .scratch_dir = db.dir };
     var state: store.State = .{ .entries = &entries, .queue_budget = .{ .limit = 3 } };
     var exhausted: ReviewBatch = .{ .starts_left = 0, .receipts_left = 0 };
@@ -3107,7 +3111,7 @@ test "an in-flight review binds to the reloaded job and discards a superseded jo
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const head = "a" ** 40;
+    const head = io.repeat("a", 40);
     const repo: core.Repo = .{ .name = "example/review", .login = "reviewer" };
     var original: core.Job = .{ .number = 42, .head = head };
     var work: ReviewWorker = .{ .job = &original, .batch = undefined };
@@ -3131,7 +3135,7 @@ test "same-source review keeps checkpoints after bot threads and queues a focuse
     const a = arena.allocator();
     const app: Main = .{ .a = a, .env = undefined, .home = undefined, .db = undefined, .scratch = undefined, .scratch_dir = undefined };
     const repo: core.Repo = .{ .name = "example/review", .login = "reviewer" };
-    const pr: core.Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const pr: core.Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .isDraft = false };
     const thread: core.Thread = .{
         .id = "new-thread",
         .isResolved = false,
@@ -3199,9 +3203,9 @@ test "review workers overlap and use separate scratch directories" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
-    var dir = try std.fs.openDirAbsolute(path, .{});
-    defer dir.close();
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), path, .{});
+    defer dir.close(io.system());
     const program =
         \\#!/bin/sh
         \\set -eu
@@ -3216,7 +3220,7 @@ test "review workers overlap and use separate scratch directories" {
         \\while [ "$1" != "--output-last-message" ]; do shift; done
         \\printf '%s' '{"complete":true,"summary":"Fixture","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}' > "$2"
     ;
-    var env = std.process.EnvMap.init(a);
+    var env = std.process.Environ.Map.init(a);
     try env.put("HOME", path);
     try env.put("PATH", "/usr/bin:/bin");
     var batch: ReviewBatch = .{ .starts_left = 2, .receipts_left = 2 };
@@ -3224,7 +3228,7 @@ test "review workers overlap and use separate scratch directories" {
     defer batch.deinit();
     for (&workers, [_][]const u8{ "one", "two" }) |*slot, name| {
         try writeExecutable(dir, name, program);
-        const repo: core.Repo = .{ .name = "test/repo", .login = "test", .codex = try dir.realpathAlloc(a, name) };
+        const repo: core.Repo = .{ .name = "test/repo", .login = "test", .codex = try dir.realPathFileAlloc(io.system(), name, a) };
         const work = try std.heap.page_allocator.create(ReviewWorker);
         work.* = .{ .job = undefined, .batch = &batch };
         slot.* = work;
@@ -3243,11 +3247,11 @@ test "review workers overlap and use separate scratch directories" {
         try t.expectEqualStrings("Fixture", results[0].review.summary);
         try t.expectEqual(@as(u32, 1), work.counts.reviewer_starts);
     }
-    const one = try dir.readFileAlloc(a, "one.cwd", 4096);
-    const two = try dir.readFileAlloc(a, "two.cwd", 4096);
+    const one = try dir.readFileAlloc(io.system(), "one.cwd", a, .limited(4096));
+    const two = try dir.readFileAlloc(io.system(), "two.cwd", a, .limited(4096));
     try t.expect(!eq(u8, one, two));
-    try t.expectError(error.FileNotFound, std.fs.accessAbsolute(one, .{}));
-    try t.expectError(error.FileNotFound, std.fs.accessAbsolute(two, .{}));
+    try t.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io.system(), one, .{}));
+    try t.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io.system(), two, .{}));
 }
 
 test "finishing workers repay outstanding reservations after a budget reduction" {
@@ -3272,9 +3276,9 @@ test "providers in one review overlap and clean up their own scratch" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
-    var dir = try std.fs.openDirAbsolute(path, .{});
-    defer dir.close();
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), path, .{});
+    defer dir.close(io.system());
     const program =
         \\#!/bin/sh
         \\set -eu
@@ -3296,14 +3300,14 @@ test "providers in one review overlap and clean up their own scratch" {
     ;
     try writeExecutable(dir, "fake-codex", program);
     try writeExecutable(dir, "fake-claude", program);
-    var env = std.process.EnvMap.init(a);
+    var env = std.process.Environ.Map.init(a);
     try env.put("HOME", path);
     try env.put("PATH", "/usr/bin:/bin");
     const repo: core.Repo = .{
         .name = "test/repo",
         .login = "test",
-        .codex = try dir.realpathAlloc(a, "fake-codex"),
-        .claude = try dir.realpathAlloc(a, "fake-claude"),
+        .codex = try dir.realPathFileAlloc(io.system(), "fake-codex", a),
+        .claude = try dir.realPathFileAlloc(io.system(), "fake-claude", a),
     };
     var batch: ReviewBatch = .{ .starts_left = 2, .receipts_left = 0 };
     var worker: ReviewWorker = .{ .job = undefined, .batch = &batch };
@@ -3320,8 +3324,8 @@ test "providers in one review overlap and clean up their own scratch" {
     }, &results);
     for (results) |result| try t.expectEqualStrings("Fixture", (try core.parseReview(a, try result)).summary);
     try t.expectEqual(@as(u32, 2), worker.counts.reviewer_starts);
-    try t.expectError(error.FileNotFound, dir.access("codex", .{}));
-    try t.expectError(error.FileNotFound, dir.access("claude", .{}));
+    try t.expectError(error.FileNotFound, dir.access(io.system(), "codex", .{}));
+    try t.expectError(error.FileNotFound, dir.access(io.system(), "claude", .{}));
 }
 
 test "reviewer cooldown applies to the remaining ensemble" {
@@ -3343,11 +3347,11 @@ test "queuing a finished head retries insufficient evidence and leaves deliberat
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     const app: Main = .{ .a = a, .db = db, .env = undefined, .home = path, .scratch = path, .scratch_dir = db.dir };
-    const head = "a" ** 40;
+    const head = io.repeat("a", 40);
     var jobs = [_]core.Job{.{ .number = 7, .head = head, .phase = .complete, .verdict = .{
         .head = head,
         .event = .COMMENT,
@@ -3382,7 +3386,7 @@ test "queuing a finished head retries insufficient evidence and leaves deliberat
             .at = 1,
             .followup_id = null,
             .base = .fromPull(pull),
-            .merge_base = "b" ** 40,
+            .merge_base = io.repeat("b", 40),
             .route = .regular,
             .blockers = &.{.limited_coverage},
             .coverage = .{
@@ -3406,7 +3410,7 @@ test "queuing a finished head retries insufficient evidence and leaves deliberat
     try t.expectEqual(.pending, (try app.enqueuePinnedPull(&state, &entries[0], pull, null)).phase);
 
     jobs[0].phase = .complete;
-    prior.commit_id = "c" ** 40;
+    prior.commit_id = io.repeat("c", 40);
     try db.saveResultAndState(entries[0].repo.name, pull.number, prior, &state);
     try t.expectEqual(.complete, (try app.enqueuePinnedPull(&state, &entries[0], pull, null)).phase);
 }
@@ -3417,14 +3421,14 @@ test "retryable GitHub reads preserve analysis and target changes invalidate it"
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
-    const env = std.process.EnvMap.init(a);
+    defer db.dir.close(io.system());
+    const env = std.process.Environ.Map.init(a);
     const app: Main = .{ .a = a, .db = db, .env = &env, .home = path, .scratch = path, .scratch_dir = db.dir };
     var jobs = [_]core.Job{.{
         .number = 7,
-        .head = "a" ** 40,
+        .head = io.repeat("a", 40),
         .analysis = .{ .fingerprint = @splat(1), .results = &.{} },
     }};
     var entries = [_]core.Entry{.{ .repo = .{ .name = "test/repo", .login = "reviewer" }, .jobs = &jobs }};
@@ -3444,7 +3448,7 @@ test "retryable GitHub reads preserve analysis and target changes invalidate it"
 
 test "ignored forks cannot fill the retained review budget" {
     const t = std.testing;
-    const head = "a" ** 40;
+    const head = io.repeat("a", 40);
     var forks: [queue.parallel_jobs]u32 = undefined;
     var retained: [queue.parallel_jobs]core.Job = undefined;
     for (&forks, &retained, 1..) |*number, *job, index| {

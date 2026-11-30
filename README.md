@@ -8,12 +8,12 @@ Talos baselines existing PRs and picks up new PRs and new heads. Existing drafts
 
 ## Use Talos
 
-You need Zig 0.15.2, Git, GitHub CLI with `gh api --slurp`, SQLite, and one reviewer CLI. On macOS, SQLite comes with the system and Zig uses the Xcode Command Line Tools. On Linux, install the SQLite runtime library (`libsqlite3.so.0`) and run `talos tick` from your scheduler.
+You need Zig 0.17.1, Git, GitHub CLI with `gh api --slurp`, SQLite, and one reviewer CLI. On macOS, SQLite comes with the system and Zig uses the Xcode Command Line Tools. On Linux, install the SQLite runtime library (`libsqlite3.so.0`) and run `talos tick` from your scheduler.
 
 ```sh
 git clone https://github.com/paulbalaji/talos.git
 cd talos
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=safe
 mkdir -p "$HOME/.local/bin"
 install -m 755 zig-out/bin/talos "$HOME/.local/bin/talos"
 export PATH="$HOME/.local/bin:$PATH"
@@ -267,7 +267,7 @@ Full reviewers can request specific missing source. Talos fetches one shared bat
 
 ### macOS build fallback
 
-If Zig 0.15.2 cannot link against your macOS SDK, build with an explicit deployment target.
+If Zig 0.17.1 cannot link against your macOS SDK, build with an explicit deployment target.
 
 ```sh
 case "$(uname -m)" in
@@ -275,7 +275,7 @@ case "$(uname -m)" in
   x86_64) talos_arch=x86_64 ;;
 esac
 mkdir -p zig-out/bin
-zig build-exe src/main.zig -lc -O ReleaseSafe \
+zig build-exe src/main.zig -lc -O safe \
   -target "$talos_arch-macos.15.0" --sysroot "$(xcrun --show-sdk-path)" \
   -femit-bin=zig-out/bin/talos
 install -m 755 zig-out/bin/talos "$HOME/.local/bin/talos"

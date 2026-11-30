@@ -6,12 +6,12 @@ pub const auth_env = [_][]const u8{ "KIMI_CODE_HOME", "KIMI_API_KEY" };
 pub const failure = error.KimiFailed;
 pub const default_model = "kimi-code/k3.1-pro";
 
-pub fn configureEnv(env: *std.process.EnvMap, profile: shared.Profile) !void {
+pub fn configureEnv(env: *std.process.Environ.Map, profile: shared.Profile) !void {
     if (profile.effort != .default) try env.put("KIMI_MODEL_THINKING_EFFORT", @tagName(profile.effort));
 }
 
 pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, _: []const u8) !shared.Invocation {
-    try cmd.dir.makePath("skills");
+    try cmd.dir.createDirPath(io.system(), "skills");
     try io.write(cmd.dir, "reviewer.md",
         \\---
         \\description: Talos static pull request reviewer
