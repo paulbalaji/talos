@@ -1124,26 +1124,39 @@ pub const Git = struct {
         var directory_search: DirectorySearch = .{ .arena = .init(a) };
         defer directory_search.arena.deinit();
         var lockfile: ?anyerror![]const u8 = null;
+        var shared_reads: [max_requests]?anyerror![]const u8 = @splat(null);
         for (order[0..bounded.len]) |index| {
             if (served.isSet(index)) continue;
             const request = bounded[index];
             const start_offset = evidence.items.len;
             const directory = request.directory();
-            const lockfile_read = if (eq(u8, request.path, lockfile_path) and
-                (request.line_contains != null or request.start_line != null) and remaining > request.path.len + 160)
-            load: {
-                // A lockfile can be large even when the requested entry is small.
-                // Reuse the bounded read for all explicit selectors at this head.
-                if (lockfile == null) lockfile = self.pinnedLockfile(cache_path, head);
-                break :load lockfile;
-            } else null;
             var group: std.StaticBitSet(max_requests) = .empty;
             if (directory == null) for (bounded[index..], index..) |candidate, position| {
                 if (eq(u8, candidate.path, request.path)) group.set(position);
             };
+            const cached_read: ?anyerror![]const u8 = load: {
+                if (remaining <= request.path.len + 160) break :load null;
+                if (eq(u8, request.path, lockfile_path)) {
+                    if (request.line_contains == null and request.start_line == null) break :load null;
+                    if (lockfile == null) lockfile = self.pinnedLockfile(cache_path, head);
+                    break :load lockfile;
+                }
+                if (shared_reads[index]) |read| break :load read;
+                if (group.count() < 2 or tried_whole.isSet(index) or !core.validPath(request.path) or sensitive(request.path)) break :load null;
+                const read = self.pinnedFileText(cache_path, head, request.path, excerpt_source_limit);
+                if (read) |_| {} else |err| switch (err) {
+                    error.ExcerptMissing, error.DisallowedTreeEntry, error.ExcerptTooLarge, error.ExcerptNotText => {},
+                    error.OutOfMemory => return err,
+                    // Keep the ordinary fallback available on a transient read failure.
+                    else => break :load null,
+                }
+                var members = group.iterator(.{});
+                while (members.next()) |member| shared_reads[member] = read;
+                break :load read;
+            };
             const full = if (group.count() > 1 and !tried_whole.isSet(index)) full: {
                 tried_whole.setUnion(group);
-                break :full try self.appendSmallEvidence(cache_path, head, request.path, lockfile_read, &evidence, &remaining);
+                break :full try self.appendSmallEvidence(cache_path, head, request.path, cached_read, &evidence, &remaining);
             } else false;
             if (full) {
                 try appendSharedExcerpt(a, &excerpts, bounded, group, start_offset, evidence.items.len);
@@ -1153,7 +1166,7 @@ pub const Git = struct {
             const result = if (directory) |scope| result: {
                 const literal = request.directoryLiteral() orelse break :result error.InvalidDirectoryLiteral;
                 break :result self.appendDirectoryExcerpt(cache_path, head, scope, literal, &directory_search, &evidence, &remaining);
-            } else if (lockfile_read) |read| result: {
+            } else if (cached_read) |read| result: {
                 const blob = read catch |err| break :result err;
                 break :result self.appendTextExcerpt(request, blob, null, &evidence, &remaining);
             } else self.appendExcerpt(cache_path, head, request, null, &evidence, &remaining);
@@ -1176,7 +1189,7 @@ pub const Git = struct {
                 }
                 if (!tried_whole.isSet(index) and
                     (err == error.ExcerptAnchorMissing or err == error.ExcerptPastEnd) and
-                    try self.appendSmallEvidence(cache_path, head, request.path, lockfile_read, &evidence, &remaining))
+                    try self.appendSmallEvidence(cache_path, head, request.path, cached_read, &evidence, &remaining))
                 {
                     try appendSharedExcerpt(a, &excerpts, bounded, group, start_offset, evidence.items.len);
                     served.setUnion(group);
@@ -1337,10 +1350,7 @@ pub const Git = struct {
     fn appendSmallEvidence(self: Git, cache_path: []const u8, head: []const u8, name: []const u8, cached: ?anyerror![]const u8, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
         if (!core.validPath(name) or sensitive(name) or remaining.* <= name.len + 160) return false;
         const limit = @min(max_blob_size, remaining.* - name.len - 160);
-        const text = cached orelse load: {
-            const oid = self.pinnedOid(cache_path, head, name) catch |err| break :load err;
-            break :load self.pinnedText(cache_path, oid, limit);
-        };
+        const text = cached orelse self.pinnedFileText(cache_path, head, name, limit);
         const blob = text catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
@@ -1357,7 +1367,7 @@ pub const Git = struct {
     fn appendExcerpt(self: Git, cache_path: []const u8, head: []const u8, request: core.EvidenceRequest, anchor_line: ?u32, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
         if (!core.validPath(request.path) or sensitive(request.path)) return error.DisallowedExcerptPath;
         if (remaining.* <= request.path.len + 160) return error.ExcerptBudget;
-        const blob = try self.pinnedText(cache_path, try self.pinnedOid(cache_path, head, request.path), excerpt_source_limit);
+        const blob = try self.pinnedFileText(cache_path, head, request.path, excerpt_source_limit);
         return self.appendTextExcerpt(request, blob, anchor_line, evidence, remaining);
     }
 
@@ -1427,8 +1437,11 @@ pub const Git = struct {
     fn pinnedLockfile(self: Git, cache_path: []const u8, head: []const u8) ![]const u8 {
         var bounded = self;
         bounded.cmd.output_limit = @min(self.cmd.output_limit, lockfile_source_limit);
-        const oid = try bounded.pinnedOid(cache_path, head, lockfile_path);
-        return bounded.pinnedText(cache_path, oid, lockfile_source_limit);
+        return bounded.pinnedFileText(cache_path, head, lockfile_path, lockfile_source_limit);
+    }
+
+    fn pinnedFileText(self: Git, cache_path: []const u8, head: []const u8, file: []const u8, limit: usize) ![]const u8 {
+        return self.pinnedText(cache_path, try self.pinnedOid(cache_path, head, file), limit);
     }
 
     fn pinnedText(self: Git, cache_path: []const u8, oid: []const u8, limit: usize) ![]const u8 {
@@ -2172,7 +2185,7 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, after_limit_trace[before_limit_trace.len..], "built-in: git ls-tree -rz"));
 }
 
-test "explicit root lockfile selectors share one bounded pinned blob read" {
+test "supplement selectors share bounded pinned blob reads" {
     const t = std.testing;
     const bin = "/usr/bin/git";
     std.Io.Dir.accessAbsolute(io.system(), bin, .{}) catch return error.SkipZigTest;
@@ -2212,6 +2225,8 @@ test "explicit root lockfile selectors share one bounded pinned blob read" {
     const prefix = try std.mem.concat(a, u8, &.{ importer, io.repeat("\n", 100), "#", padding, "\n" });
     const snapshot_line: u32 = @intCast(std.mem.count(u8, prefix, "\n") + 1);
     const contents = try std.mem.concat(a, u8, &.{ prefix, snapshots });
+    const ordinary_text = try std.mem.concat(a, u8, &.{ importer, io.repeat("\n", 100), "#", padding[0..max_blob_size], "\n", snapshots });
+    const ordinary = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, ordinary_text), "\n");
     const oversized = try a.alloc(u8, lockfile_source_limit + 1);
     @memset(oversized, 'x');
     var heads: [2][]const u8 = undefined;
@@ -2219,7 +2234,7 @@ test "explicit root lockfile selectors share one bounded pinned blob read" {
         const blob = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, text), "\n");
         const file = try io.fmt(a, "100644 blob {s}\tpnpm-lock.yaml\n", .{blob});
         const nested = io.trim(u8, try git.git(path, &.{"mktree"}, file), "\n");
-        const entries = try io.fmt(a, "{s}100644 blob {s}\tother.yaml\n040000 tree {s}\tworkspace\n", .{ file, blob, nested });
+        const entries = try io.fmt(a, "{s}100644 blob {s}\tother.yaml\n100644 blob {s}\tlarge.yaml\n040000 tree {s}\tworkspace\n", .{ file, blob, ordinary, nested });
         const tree = io.trim(u8, try git.git(path, &.{"mktree"}, entries), "\n");
         head.* = io.trim(u8, try git.git(path, &.{ "commit-tree", tree, "-m", "fixture" }, ""), "\n");
     }
@@ -2241,6 +2256,39 @@ test "explicit root lockfile selectors share one bounded pinned blob read" {
     const trace = try io.readFile(tmp.dir, a, "lockfile-trace", 64 * 1024);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "built-in: git ls-tree"));
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "built-in: git cat-file"));
+
+    var ranged = requests;
+    for (&ranged) |*request| request.path = "large.yaml";
+    const exact = try git.supplement(pr, null, &ranged);
+    try t.expect(!exact.limited and exact.excerpts.len == 2);
+    for (exact.excerpts, ranged) |excerpt, request| {
+        try t.expect(excerpt.complete);
+        try t.expect(core.hasEvidenceRequest(excerpt.requests, request));
+    }
+    try t.expect(std.mem.indexOf(u8, exact.evidence, importer) != null);
+    try t.expect(std.mem.indexOf(u8, exact.evidence, snapshots) != null);
+    try t.expect(std.mem.indexOf(u8, exact.evidence, "Complete pinned head file") == null);
+    const exact_trace = try io.readFile(tmp.dir, a, "lockfile-trace", 64 * 1024);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, exact_trace[trace.len..], "built-in: git ls-tree"));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, exact_trace[trace.len..], "built-in: git cat-file"));
+
+    const empty = try git.supplement(pr, null, &.{
+        .{ .path = "large.yaml", .start_line = null, .end_line = null, .line_contains = "absent anchor" },
+        .{ .path = "large.yaml", .start_line = snapshot_line + 5, .end_line = snapshot_line + 6 },
+        .{ .path = "other.yaml", .start_line = 1, .end_line = 2 },
+        .{ .path = "other.yaml", .start_line = 3, .end_line = 4 },
+        .{ .path = "absent.yaml", .start_line = 1, .end_line = 2 },
+        .{ .path = "absent.yaml", .start_line = 3, .end_line = 4 },
+    });
+    try t.expect(empty.limited and empty.excerpts.len == 0);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, empty.omissions, "anchor missing at the pinned head"));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, empty.omissions, "range starts after the end of the file"));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty.omissions, "file exceeds the size limit"));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty.omissions, "path absent at the pinned head"));
+    const empty_trace = try io.readFile(tmp.dir, a, "lockfile-trace", 64 * 1024);
+    try t.expectEqual(@as(usize, 3), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git ls-tree"));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git cat-file -s"));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git cat-file blob"));
 
     const unchanged = try git.supplement(pr, null, &.{
         .{ .path = lockfile_path, .start_line = null, .end_line = null },
