@@ -39,6 +39,7 @@ const Fake = struct {
     snapshot_threads: []const core.Thread = &.{},
     source_limited: bool = false,
     pinned_snapshot: ?core.Snapshot = null,
+    all_anchors: bool = false,
     optional_source: []const u8 = "",
     previous_delta: []const u8 = "",
     historical_coverage_reasons: []const []const u8 = &.{},
@@ -126,8 +127,8 @@ const Fake = struct {
 
     pub fn saveStackContext(_: *Fake, _: core.Pull, _: core.Snapshot, _: core.Payload) !void {}
 
-    pub fn anchor(_: *Fake, _: core.Pull, _: core.Snapshot, path: []const u8, line: u32) !bool {
-        return std.mem.eql(u8, path, "src/watch.rs") and line == 20;
+    pub fn anchor(self: *Fake, _: core.Pull, _: core.Snapshot, path: []const u8, line: u32) !bool {
+        return self.all_anchors or (std.mem.eql(u8, path, "src/watch.rs") and line == 20);
     }
 
     pub fn review(self: *Fake, engine: core.Engine, prompt_text: []const u8) ![]const u8 {
@@ -1134,6 +1135,76 @@ test "publishes one commit-bound comment, verifies it, and deduplicates a second
     try t.expectEqual(@as(?core.Result, null), try core.run(a, &fake, repo, &work, .scheduled));
     try t.expectEqual(@as(usize, 1), fake.posts);
     try t.expectEqual(@as(usize, 1), fake.reviews_run);
+}
+
+test "replied review paraphrases stay on their original threads across heads" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The two replied inline threads and follow-up findings from Hyperlane PR 10136.
+    const deploy = "typescript/cli/src/tests/ethereum/commands/xerc20.e2e-test.ts";
+    const fixture = "typescript/sdk/src/test/aevoToken.ts";
+    const deployments = "If either core deployment rejects while the other is pending, setup fails before the suite snapshots exist and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before reporting setup errors.";
+    const threads: []const core.Thread = &.{
+        .{ .id = "deploy-thread", .isResolved = false, .isOutdated = false, .diffSide = .RIGHT, .path = deploy, .line = 597, .replies = &.{
+            .{ .author = .{ .login = repo.login }, .originalCommit = .{ .oid = changed }, .url = "original-deploy", .body = "**P3.** If one core deployment rejects while the other is pending, the setup hook exits before taking suite snapshots and the pending deployment can keep writing state during teardown. Wait for both deployments to settle before failing the hook." },
+            .{ .author = .{ .login = "author" }, .url = "reply-deploy", .body = "Keeping this setup hook consistent with the other local test suites." },
+        } },
+        .{ .id = "fixture-thread", .isResolved = false, .isOutdated = false, .diffSide = .RIGHT, .path = fixture, .line = 117, .replies = &.{
+            .{ .author = .{ .login = repo.login }, .originalCommit = .{ .oid = changed }, .url = "original-fixture", .body = "**P3.** If setOwner succeeds but balance restoration or impersonation cleanup fails, a rerun sees the deployer as owner and skips the unfinished cleanup. Retry failed cleanup RPCs while the previous owner and balance are still available." },
+            .{ .author = .{ .login = "author" }, .url = "reply-fixture", .body = "Keeping the fixture simple. The suite restores the earlier snapshot and cleanup failures are visible." },
+        } },
+    };
+    const findings: []const core.Finding = &.{
+        .{ .severity = .P3, .path = deploy, .line = 597, .body = deployments },
+        .{ .severity = .P3, .path = fixture, .line = 117, .body = "If setOwner succeeds and a cleanup RPC fails, the previous owner can retain temporary funds or remain impersonated. A fixture rerun sees the new owner and skips cleanup. Retry failed cleanup calls while the previous owner and original balance are still available." },
+        .{ .severity = .P3, .path = "typescript/sdk/src/token/EvmXERC20Module.ts", .line = 276, .body = "Reading only the original minters produces unnecessary writes for minters in the incoming config." },
+        .{ .severity = .P3, .path = "typescript/sdk/src/token/EvmXERC20Module.ts", .line = 539, .body = "A failed grant discards the already written cap from the next reconciliation." },
+        .{ .severity = .P2, .path = "typescript/sdk/src/token/EvmXERC20Reader.ts", .line = 179, .body = "An owner read can abort an update that explicitly disabled ownership reconciliation." },
+        .{ .severity = .P2, .path = "typescript/sdk/src/token/types.ts", .line = 275, .body = "The inferred type accepts a variant that the runtime schema rejects." },
+    };
+    const configured: core.Repo = .{ .name = repo.name, .login = repo.login, .comments = true, .approvals = true };
+    const previous: []const core.Prior = &.{.{ .id = 1, .commit_id = changed, .state = "COMMENTED", .user = .{ .login = repo.login }, .body = null }};
+    var response: core.Review = .{ .complete = true, .summary = deployments, .findings = findings, .existing_open_findings = &.{}, .non_blocking_threads = &.{} };
+    var fake: Fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const mixed = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 4), fake.posted_result.?.comments.len);
+    for (fake.posted_result.?.comments, findings[2..]) |comment, wanted| {
+        try t.expectEqualStrings(wanted.path, comment.path);
+        try t.expectEqual(wanted.line, comment.line);
+    }
+    try t.expect(std.mem.indexOf(u8, mixed.body, "2 existing findings still open.") != null);
+    try t.expect(std.mem.indexOf(u8, fake.prompt_text, threads[0].replies[1].body) != null);
+
+    response.findings = findings[0..2];
+    fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
+    job = .{ .number = fixture_pull.number, .head = head };
+    const unchanged = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+    try t.expectEqual(core.Event.COMMENT, unchanged.event);
+    try t.expectEqual(@as(usize, 0), unchanged.comments.len);
+    try t.expectEqual(@as(usize, 0), fake.posts);
+    try t.expect(std.mem.indexOf(u8, unchanged.body, "2 existing findings still open.") != null);
+    try t.expect(std.mem.indexOf(u8, unchanged.body, deployments) == null);
+
+    fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads };
+    job = .{ .number = fixture_pull.number, .head = head, .options = .{ .request = "Check feedback", .publish_prompted = true } };
+    var prompted = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+    prompted.synthesis_summary = deployments;
+    _ = try core.finish(a, &fake, configured, &job, prompted, &.{.{ .engine = .codex, .review = response }});
+    try t.expectEqual(@as(usize, 0), fake.posted_result.?.comments.len);
+    try t.expect(std.mem.startsWith(u8, fake.posted_result.?.body, "Existing findings remain open."));
+    try t.expect(std.mem.indexOf(u8, fake.posted_result.?.body, deployments) == null);
+
+    var distinct = findings[0];
+    distinct.body = "If either core deployment succeeds while the other is pending, setup captures suite snapshots too early and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before taking snapshots.";
+    response.findings = &.{ findings[0], distinct };
+    fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
+    job = .{ .number = fixture_pull.number, .head = head };
+    _ = try core.run(a, &fake, configured, &job, .scheduled);
+    try t.expectEqual(@as(usize, 1), fake.posted_result.?.comments.len);
+    try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, distinct.body) != null);
+    try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, deployments) == null);
 }
 
 test "multiple reviewers produce one verified review with one comment per anchor" {
