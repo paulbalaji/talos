@@ -1857,8 +1857,9 @@ const Main = struct {
         var retained: usize = 0;
         for (state.entries) |entry| {
             for (entry.jobs) |job| {
+                if (!job.schedulable()) continue;
                 const has_checkpoint = if (job.route_progress) |progress| !progress.needsAnotherProvider(entry.repo) else false;
-                retained += @intFromBool(job.analysis != null or has_checkpoint);
+                if ((job.analysis != null or has_checkpoint) and !entry.isIgnored(job.number)) retained += 1;
             }
         }
         return retained;
@@ -3439,6 +3440,30 @@ test "retryable GitHub reads preserve analysis and target changes invalidate it"
     const invalidated = try db.load();
     try t.expect(invalidated.entries[0].jobs[0].analysis == null);
     try t.expectEqual(@as(i64, 0), invalidated.entries[0].next_scan);
+}
+
+test "ignored forks cannot fill the retained review budget" {
+    const t = std.testing;
+    const head = "a" ** 40;
+    var forks: [queue.parallel_jobs]u32 = undefined;
+    var retained: [queue.parallel_jobs]core.Job = undefined;
+    for (&forks, &retained, 1..) |*number, *job, index| {
+        number.* = @intCast(index);
+        job.* = .{ .number = number.*, .head = head, .analysis = .{ .fingerprint = @splat(1), .results = &.{} } };
+    }
+    var fresh = [_]core.Job{.{ .number = 1, .head = head }};
+    var entries = [_]core.Entry{
+        .{ .repo = .{ .name = "example/forks", .login = "reviewer", .allow_forks = true }, .jobs = &retained, .fork_pulls = &forks },
+        .{ .repo = .{ .name = "example/active", .login = "reviewer", .routing_mode = .adaptive }, .jobs = &fresh },
+    };
+    const state: store.State = .{ .entries = &entries };
+
+    try t.expectEqual(queue.parallel_jobs, Main.retainedCount(&state));
+    entries[0].repo.allow_forks = false;
+    const budget: queue.Budget = .{};
+    const admitted = budget.pick(&entries[1], 1, queue.default_budget, queue.default_budget, &.{}, 0, .{}, Main.retainedCount(&state) < queue.parallel_jobs);
+    try t.expect(admitted.job == &fresh[0]);
+    try t.expect(retained[0].analysis != null);
 }
 
 test "a worker admitted before an ignore cannot finish or post its review" {

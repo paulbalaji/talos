@@ -1304,6 +1304,10 @@ fn marker(a: A, repo: Repo, job: Job) ![]const u8 {
 const Note = struct {
     severity: Severity,
     body: []const u8,
+
+    fn higherPriority(_: void, left: Note, right: Note) bool {
+        return @intFromEnum(left.severity) < @intFromEnum(right.severity);
+    }
 };
 
 const FindingGroup = struct {
@@ -1411,6 +1415,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var omitted: usize = 0;
     var repeated: usize = 0;
     for (groups) |group| {
+        std.mem.sort(Note, group.notes.items, {}, Note.higherPriority);
         var message: std.ArrayList(u8) = .empty;
         for (group.notes.items) |note| {
             const before = message.items.len;

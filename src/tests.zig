@@ -1180,14 +1180,14 @@ test "multiple reviewers produce one verified review with one comment per anchor
     try t.expectEqual(@as(usize, 3), fake.reviews_run);
 }
 
-test "too many findings on one line preserve a bounded comment and report limited coverage" {
+test "a bounded inline comment keeps the highest severity findings" {
     var allocator = std.heap.ArenaAllocator.init(t.allocator);
     defer allocator.deinit();
     const a = allocator.allocator();
     var findings: [18]core.Finding = undefined;
     for (&findings, 0..) |*item, index| {
         item.* = .{
-            .severity = .P3,
+            .severity = if (index == findings.len - 1) .P1 else .P3,
             .path = "src/watch.rs",
             .line = 20,
             .body = try io.fmt(a, "Confirmed distinct defect {d}. " ++ "x" ** 3850, .{index}),
@@ -1208,6 +1208,7 @@ test "too many findings on one line preserve a bounded comment and report limite
     var job: core.Job = .{ .number = 42, .head = head };
     const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
     try t.expectEqual(@as(usize, 1), result.comments.len);
+    try t.expect(std.mem.startsWith(u8, result.comments[0].body, "**P1.**"));
     try t.expect(result.comments[0].body.len <= 60 * 1024);
     const coverage = result.explanation.?.coverage;
     try t.expect(!coverage.complete);
