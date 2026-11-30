@@ -47,6 +47,7 @@ const usage =
     \\talos [--home DIR] run-once [OWNER/REPO [PR [--mode MODE ...] [--prompt TEXT]]]
     \\talos [--home DIR] audit OWNER/REPO MERGED_PR
     \\talos [--home DIR] ignore|unignore OWNER/REPO PR
+    \\talos [--home DIR] forks OWNER/REPO [allow|ignore]
     \\talos [--home DIR] pause|resume OWNER/REPO
     \\talos [--home DIR] install|remove [--label dev.talos.NAME]
     \\talos [--home DIR] tick
@@ -256,7 +257,9 @@ const Adapter = struct {
             if (item.native == null and index > 0 and pin.state != .MERGED and pins[index - 1].state != .MERGED and
                 !stack.linked(self.repo.name, pins[index - 1], pin)) return error.StackChanged;
         }
-        for (prefix[detail_start..parent_count], pins[detail_start..parent_count], ancestors) |member, pin, *ancestor| {
+        var ancestor_count: usize = 0;
+        for (prefix[detail_start..parent_count], pins[detail_start..parent_count]) |member, pin| {
+            if (!self.repo.allowsPull(pin.pull())) continue;
             const merged_pin = pin.state == .MERGED and eq(u8, pin.headRefOid, member.pin.headRefOid);
             const base = if (merged_pin) member.diff_base else pin.baseRefOid;
             var ancestor_pr = pin.pull();
@@ -266,7 +269,7 @@ const Adapter = struct {
                 const snapshot_value = try self.git_source.snapshot(ancestor_pr, &.{}, &.{});
                 break :digest try stack.Digest.make(self.db.a, snapshot_value.evidence, try self.ancestorReview(pin));
             };
-            ancestor.* = .{
+            ancestors[ancestor_count] = .{
                 .number = pin.number,
                 .head = pin.headRefOid,
                 .base = base,
@@ -275,8 +278,9 @@ const Adapter = struct {
                 .review_excerpt = digest.findings,
                 .stored_digest = stored_digest != null,
             };
+            ancestor_count += 1;
         }
-        return .{ .pins = pins, .ancestors = ancestors, .native = item.native };
+        return .{ .pins = pins, .ancestors = ancestors[0..ancestor_count], .native = item.native };
     }
 
     fn ancestorReview(self: *Adapter, pin: stack.Pin) !?core.Payload {
@@ -770,7 +774,9 @@ const FollowupService = struct {
     work: followup_git.Work,
 
     pub fn origin(self: *FollowupService, job: followup.Job) !core.Pull {
-        return self.client.pull(job.source.pr);
+        const pull = try self.client.pull(job.source.pr);
+        if (!self.repo.allowsPull(pull)) return error.ForkReviewDisabled;
+        return pull;
     }
 
     pub fn remote(self: *FollowupService, job: followup.Job) !?[]const u8 {
@@ -1020,10 +1026,10 @@ const Main = struct {
             try self.out("Updated {s} as {s}\n", .{ name, repo.login });
         } else {
             const pulls = try client.openPulls();
-            const natives = try client.nativeGroups(pulls);
+            var entry: core.Entry = .{ .repo = repo };
+            const natives = try client.nativeGroups(entry, pulls);
             var repo_dir = (try self.objectCache(repo).repoDir(true)) orelse return error.RepositoryDirectoryMissing;
             repo_dir.close();
-            var entry: core.Entry = .{ .repo = repo };
             try entry.discover(self.a, pulls, true);
             try stack.syncNative(&entry, self.a, natives);
             try stack.autogroup(&entry, self.a, pulls);
@@ -1081,7 +1087,7 @@ const Main = struct {
             }
             break :tracked unmatched.items;
         };
-        const natives = try client.nativeGroups(pulls);
+        const natives = try client.nativeGroups(entry.*, pulls);
         const pins = try client.stackPulls(try stack.numbers(self.a, entry.stacks));
         try entry.discover(self.a, pulls, false);
         try stack.refresh(entry, self.a, pins);
@@ -1202,6 +1208,7 @@ const Main = struct {
         const client = try tools.gh(&env, entry.repo.name);
         if (!std.ascii.eqlIgnoreCase(entry.repo.login, try client.identity())) return error.GitHubIdentityChanged;
         const pull = try client.pull(number);
+        if (entry.ignoresPull(pull)) return error.IgnoredPullRequest;
         if (!core.isReviewable(pull)) return error.PullRequestNotReady;
         for (entry.jobs) |*job| {
             if (job.number != number or !eq(u8, job.head, pull.headRefOid)) continue;
@@ -1272,6 +1279,7 @@ const Main = struct {
         var env: std.process.EnvMap = undefined;
         var service = try self.followupService(state, entry.repo, &env);
         const source_pr = try service.client.pull(target.pr);
+        if (entry.ignoresPull(source_pr)) return error.IgnoredPullRequest;
         const discussion = try service.client.discussion(target.pr);
         var job = try followup.select(self.a, target, entry.repo.login, source_pr, discussion);
         if (!followup_git.allowed(job.path)) return error.FollowupPathDisallowed;
@@ -1310,11 +1318,13 @@ const Main = struct {
         if (!state.queue_budget.canScan(now)) return;
         var candidate: ?*followup.Job = null;
         for (state.followups) |*job| {
-            if (!job.active() or job.paused or job.next > now or try self.db.paused(job.source.repo)) continue;
+            if (!job.active() or job.paused or job.next > now) continue;
+            const entry = state.find(job.source.repo) orelse continue;
+            if (entry.isIgnored(job.source.pr)) continue;
             if (job.pr) |number| {
-                const entry = state.find(job.source.repo) orelse continue;
                 if (entry.isIgnored(number)) continue;
             }
+            if (try self.db.paused(job.source.repo)) continue;
             if (candidate == null or job.next < candidate.?.next) candidate = job;
         }
         const job = candidate orelse return;
@@ -1492,7 +1502,7 @@ const Main = struct {
 
     fn admit(self: Main, state: *store.State, counts: *queue.TickCounts, batch: *ReviewBatch, lane: *queue.RepoJobs, has_slot: bool) !bool {
         const entry = &state.entries[lane.index];
-        const allow_fresh_routed = retainedCount(state) + batch.pending < queue.parallel_jobs;
+        const allow_fresh_routed = !entry.repo.usesRouting() or retainedCount(state) + batch.pending < queue.parallel_jobs;
         const decision = state.queue_budget.pick(entry, std.time.timestamp(), batch.starts_left, batch.receipts_left, lane.selected(), batch.limited.load(.monotonic), batch.usageSnapshot(), allow_fresh_routed);
         if (decision.job == null and !decision.budget_deferred) return false;
         if (try self.db.paused(entry.repo.name)) return false;
@@ -1514,6 +1524,11 @@ const Main = struct {
         state.queue_budget.next_repo = batch.deferred_repo orelse (lane.index + 1) % state.entries.len;
         self.startJob(state, entry, job, batch) catch |err| switch (err) {
             error.ReviewerCoolingDown => batch.starts_left += reservation,
+            error.ForkReviewDisabled => {
+                batch.starts_left += reservation;
+                entry.fork_pulls = try std.mem.concat(self.a, u32, &.{ entry.fork_pulls, &.{job.number} });
+                try self.db.save(state);
+            },
             else => try self.jobFailed(state, entry, job, err),
         };
         return true;
@@ -1793,7 +1808,7 @@ const Main = struct {
                 }
                 return self.finishReviews(state, work, outcome.review_results orelse outcome.progress.results) catch |err| {
                     if (report.diff_sections != 0 and work.job.phase == .pending) {
-                        if (err == error.ThreadsChanged or err == error.TargetChanged or err == error.GitHubRateLimited) {
+                        if (err == error.ThreadsChanged or err == error.TargetChanged or retryableReviewRead(err)) {
                             try self.keepSectionReview(state, work, outcome.progress, report.diff_sections);
                             if (err == error.ThreadsChanged) return;
                         }
@@ -1833,7 +1848,7 @@ const Main = struct {
         }
         _ = core.finish(self.a, &work.adapter, work.adapter.repo, work.job, work.prepared, reviews) catch |err| {
             // An uncertain publication may only be reconciled by its receipt.
-            if (err == error.GitHubRateLimited and work.job.phase == .pending) try self.keepAnalysis(state, work, reviews);
+            if (retryableReviewRead(err) and work.job.phase == .pending) try self.keepAnalysis(state, work, reviews);
             return err;
         };
     }
@@ -1842,21 +1857,35 @@ const Main = struct {
         var retained: usize = 0;
         for (state.entries) |entry| {
             for (entry.jobs) |job| {
+                if (!job.schedulable()) continue;
                 const has_checkpoint = if (job.route_progress) |progress| !progress.needsAnotherProvider(entry.repo) else false;
-                retained += @intFromBool(job.analysis != null or has_checkpoint);
+                if ((job.analysis != null or has_checkpoint) and !entry.isIgnored(job.number)) retained += 1;
             }
         }
         return retained;
     }
 
     fn keepAnalysis(self: Main, state: *store.State, work: *ReviewWorker, reviews: []const core.ReviewerResult) !void {
-        // Bound transient checkpoints to one full batch, even after repeated rate limits.
+        // Bound transient checkpoints to one full batch, even after repeated read failures.
         if (retainedCount(state) >= queue.parallel_jobs) return;
         work.job.analysis = try core.SavedAnalysis.save(self.a, work.adapter.repo, work.prepared, reviews);
     }
 
+    fn retryableReviewRead(err: anyerror) bool {
+        return switch (err) {
+            error.GitHubRateLimited,
+            error.GitHubIdentityFailed,
+            error.GitHubPullFailed,
+            error.GitHubReviewsFailed,
+            error.GitHubStackFailed,
+            error.GitHubThreadsFailed,
+            => true,
+            else => false,
+        };
+    }
+
     fn jobFailed(self: Main, state: *store.State, entry: *core.Entry, job: *core.Job, err: anyerror) !void {
-        if (err != error.GitHubRateLimited) job.analysis = null;
+        if (!retryableReviewRead(err)) job.analysis = null;
         if (err == error.StackChanged or err == error.GitHubStackChanged) entry.next_scan = 0;
         const now = std.time.timestamp();
         state.queue_budget.noteFailure(now, err);
@@ -1913,7 +1942,7 @@ const Main = struct {
     }
 
     fn enqueuePinnedPull(self: Main, state: *store.State, entry: *core.Entry, pull: core.Pull, options: ?core.ReviewOptions) !core.Job {
-        if (entry.isIgnored(pull.number)) return error.IgnoredPullRequest;
+        if (entry.ignoresPull(pull)) return error.IgnoredPullRequest;
         var retry_completed = false;
         if (options == null) {
             for (entry.jobs) |job| {
@@ -1960,6 +1989,7 @@ const Main = struct {
         const env = try tools.githubEnv();
         const gh = try tools.gh(&env, entry.repo.name);
         const pr = try gh.pull(number);
+        if (entry.ignoresPull(pr)) return error.IgnoredPullRequest;
         if (!core.isReviewable(pr)) return error.PullRequestNotReady;
         if (!core.validOid(pr.headRefOid)) return error.InvalidCommit;
         return pr;
@@ -1973,6 +2003,7 @@ const Main = struct {
         var env: std.process.EnvMap = undefined;
         var service = try self.followupService(state, entry.repo, &env);
         const pr = try service.client.pull(number);
+        if (entry.ignoresPull(pr)) return error.IgnoredPullRequest;
         if (!eq(u8, pr.state, "MERGED")) return error.AuditRequiresMergedPull;
         const merged = (pr.mergeCommit orelse return error.AuditMergeCommitMissing).oid;
         if (!core.validOid(merged) or !core.validOid(pr.headRefOid)) return error.InvalidCommit;
@@ -2392,6 +2423,7 @@ const Main = struct {
         const env = try tools.githubEnv();
         const client = try tools.gh(&env, entry.repo.name);
         const pin = try client.stackPullSuggestion(number);
+        if (entry.ignoresPull(pin.pull())) return error.IgnoredPullRequest;
         if (!pin.reviewable()) return error.PullRequestNotReady;
         const stack_number: ?u32 = if (pin.nativeStack) |native| result: {
             if (!validPrNumber(native.number)) return error.GitHubTargetMismatch;
@@ -2442,7 +2474,9 @@ const Main = struct {
             .stack => |group| {
                 if (input.member) |number| {
                     for (group.pins) |pin| {
-                        if (pin.number == number and pin.reviewable()) break;
+                        if (pin.number != number or !pin.reviewable()) continue;
+                        if (entry.ignoresPull(pin.pull())) return error.IgnoredPullRequest;
+                        break;
                     } else return error.DashboardStackMemberChanged;
                 }
                 if (rescanned) for (group.pins) |pin| {
@@ -2536,16 +2570,29 @@ const Main = struct {
             lock.unlock();
             return self.auditMerged(&state, params);
         }
+        if (eq(u8, cmd, "forks")) {
+            if (params.len == 0 or params.len > 2) return error.Usage;
+            const entry = state.find(params[0]) orelse return error.UnknownRepository;
+            if (params.len == 2) {
+                const allow = if (eq(u8, params[1], "allow")) true else if (eq(u8, params[1], "ignore")) false else return error.Usage;
+                if (allow != entry.repo.allow_forks) {
+                    entry.repo.allow_forks = allow;
+                    entry.next_scan = 0;
+                    try self.db.save(&state);
+                }
+            }
+            return self.out("Fork PRs {s} for {s}\n", .{ if (entry.repo.allow_forks) "allowed" else "ignored", entry.repo.name });
+        }
         if (eq(u8, cmd, "ignore") or eq(u8, cmd, "unignore")) {
             if (params.len != 2) return error.Usage;
             const entry = state.find(params[0]) orelse return error.UnknownRepository;
             const number = try prNumber(params[1]);
             const ignored = eq(u8, cmd, "ignore");
-            if (entry.isIgnored(number) != ignored) {
+            if (entry.isManuallyIgnored(number) != ignored) {
                 try entry.setIgnored(self.a, number, ignored);
                 try self.db.save(&state);
             }
-            return self.out("{s} {s} #{d}\n", .{ if (ignored) "Ignoring" else "Review enabled for", entry.repo.name, number });
+            return self.out("{s} {s} #{d}\n", .{ if (entry.isIgnored(number)) "Ignoring" else "Review enabled for", entry.repo.name, number });
         }
         if (eq(u8, cmd, "scan")) return self.scanNow(&state, params);
         if (eq(u8, cmd, "add")) return self.add(&state, params);
@@ -2939,7 +2986,10 @@ test "a budget-deferred ensemble gets first turn after reload" {
     const commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const prior =
         "{\"id\":1,\"commit_id\":\"" ++ commit ++ "\",\"state\":\"COMMENTED\",\"user\":{\"login\":\"test\"},\"body\":null}";
-    try writeExecutable(db.dir, "gh", "#!/bin/sh\ncase \"$4\" in\n" ++
+    try writeExecutable(db.dir, "gh", "#!/bin/sh\n" ++
+        "if [ \"$1 $2\" = 'pr view' ]; then\n" ++
+        "  printf '{\"number\":%s,\"headRefOid\":\"" ++ commit ++ "\",\"baseRefOid\":\"" ++ commit ++ "\",\"isDraft\":false}' \"$3\"\n" ++
+        "  exit 0\nfi\ncase \"$4\" in\n" ++
         "  user) printf '%s' '{\"login\":\"test\"}' ;;\n" ++
         "  *'/reviews?per_page=100') printf '%s' '[[" ++ prior ++ "]]' ;;\n" ++
         "  *'/reviews/1') printf '%s' '" ++ prior ++ "' ;;\n" ++
@@ -2981,12 +3031,12 @@ test "a budget-deferred ensemble gets first turn after reload" {
     try t.expectEqual(core.Phase.pending, first.entries[1].jobs[0].phase);
     try t.expectEqual(core.Phase.complete, first.entries[2].jobs[0].phase);
     try t.expectEqual(core.Phase.complete, first.entries[0].jobs[1].phase);
-    try t.expectEqual(@as(u32, 9), first.queue_budget.last_tick.github_commands);
+    try t.expectEqual(@as(u32, 12), first.queue_budget.last_tick.github_commands);
     try t.expectEqual(@as(u32, 0), first.queue_budget.last_tick.reviewer_starts);
     try app.dispatch(&.{"tick"});
     const second = try db.load();
     try t.expectEqual(core.Phase.complete, second.entries[1].jobs[0].phase);
-    try t.expectEqual(@as(u32, 3), second.queue_budget.last_tick.github_commands);
+    try t.expectEqual(@as(u32, 4), second.queue_budget.last_tick.github_commands);
 }
 
 test "numbered preview accepts each mode and one operator prompt" {
@@ -3359,6 +3409,61 @@ test "queuing a finished head retries insufficient evidence and leaves deliberat
     prior.commit_id = "c" ** 40;
     try db.saveResultAndState(entries[0].repo.name, pull.number, prior, &state);
     try t.expectEqual(.complete, (try app.enqueuePinnedPull(&state, &entries[0], pull, null)).phase);
+}
+
+test "retryable GitHub reads preserve analysis and target changes invalidate it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try io.temp(a);
+    defer std.fs.deleteTreeAbsolute(path) catch {};
+    var db = try store.Store.open(a, path);
+    defer db.dir.close();
+    const env = std.process.EnvMap.init(a);
+    const app: Main = .{ .a = a, .db = db, .env = &env, .home = path, .scratch = path, .scratch_dir = db.dir };
+    var jobs = [_]core.Job{.{
+        .number = 7,
+        .head = "a" ** 40,
+        .analysis = .{ .fingerprint = @splat(1), .results = &.{} },
+    }};
+    var entries = [_]core.Entry{.{ .repo = .{ .name = "test/repo", .login = "reviewer" }, .jobs = &jobs }};
+    var state: store.State = .{ .entries = &entries };
+
+    try app.jobFailed(&state, &entries[0], &jobs[0], error.GitHubThreadsFailed);
+    const retained = try db.load();
+    try t.expect(retained.entries[0].jobs[0].analysis != null);
+    try t.expectEqual(@as(u8, 1), retained.entries[0].jobs[0].attempts);
+    try t.expectEqualStrings("GitHubThreadsFailed", retained.entries[0].errors[0].detail);
+
+    try app.jobFailed(&state, &entries[0], &jobs[0], error.TargetChanged);
+    const invalidated = try db.load();
+    try t.expect(invalidated.entries[0].jobs[0].analysis == null);
+    try t.expectEqual(@as(i64, 0), invalidated.entries[0].next_scan);
+}
+
+test "ignored forks cannot fill the retained review budget" {
+    const t = std.testing;
+    const head = "a" ** 40;
+    var forks: [queue.parallel_jobs]u32 = undefined;
+    var retained: [queue.parallel_jobs]core.Job = undefined;
+    for (&forks, &retained, 1..) |*number, *job, index| {
+        number.* = @intCast(index);
+        job.* = .{ .number = number.*, .head = head, .analysis = .{ .fingerprint = @splat(1), .results = &.{} } };
+    }
+    var fresh = [_]core.Job{.{ .number = 1, .head = head }};
+    var entries = [_]core.Entry{
+        .{ .repo = .{ .name = "example/forks", .login = "reviewer", .allow_forks = true }, .jobs = &retained, .fork_pulls = &forks },
+        .{ .repo = .{ .name = "example/active", .login = "reviewer", .routing_mode = .adaptive }, .jobs = &fresh },
+    };
+    const state: store.State = .{ .entries = &entries };
+
+    try t.expectEqual(queue.parallel_jobs, Main.retainedCount(&state));
+    entries[0].repo.allow_forks = false;
+    const budget: queue.Budget = .{};
+    const admitted = budget.pick(&entries[1], 1, queue.default_budget, queue.default_budget, &.{}, 0, .{}, Main.retainedCount(&state) < queue.parallel_jobs);
+    try t.expect(admitted.job == &fresh[0]);
+    try t.expect(retained[0].analysis != null);
 }
 
 test "a worker admitted before an ignore cannot finish or post its review" {

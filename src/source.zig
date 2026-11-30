@@ -1487,12 +1487,24 @@ const AnchorMatches = struct {
     limited: bool = false,
 };
 
-fn findAnchorMatches(blob: []const u8, needle: []const u8) AnchorMatches {
+fn bindingBody(text: []const u8) ?[]const u8 {
+    const line = std.mem.trimStart(u8, text, " \t");
+    const code = if (std.mem.startsWith(u8, line, "export ")) line["export ".len..] else line;
+    for ([_][]const u8{ "const ", "let " }) |prefix| {
+        if (std.mem.startsWith(u8, code, prefix)) return std.mem.trimStart(u8, code[prefix.len..], " \t");
+    }
+    return null;
+}
+
+fn findAnchorMatches(blob: []const u8, needle: []const u8, binding_only: bool) AnchorMatches {
     var matches: AnchorMatches = .{};
     var lines = std.mem.splitScalar(u8, blob, '\n');
     var line: u32 = 1;
     while (lines.next()) |text| : (line += 1) {
-        if (!containsAnchor(text, needle)) continue;
+        if (binding_only) {
+            const code = bindingBody(text) orelse continue;
+            if (!std.mem.startsWith(u8, code, needle) or (code.len > needle.len and identifierByte(code[needle.len]))) continue;
+        } else if (!containsAnchor(text, needle)) continue;
         if (matches.len == matches.lines.len) {
             matches.limited = true;
             break;
@@ -1504,12 +1516,18 @@ fn findAnchorMatches(blob: []const u8, needle: []const u8) AnchorMatches {
 }
 
 fn anchorMatches(blob: []const u8, needle: []const u8) !AnchorMatches {
-    var matches = findAnchorMatches(blob, needle);
+    var matches = findAnchorMatches(blob, needle, false);
     if (matches.len == 0 and
         ((std.mem.startsWith(u8, needle, "fn ") and std.mem.endsWith(u8, needle, "(")) or std.mem.endsWith(u8, needle, ".")))
-        matches = findAnchorMatches(blob, needle[0 .. needle.len - 1]);
-    if (matches.len == 0) return error.ExcerptAnchorMissing;
-    return matches;
+        matches = findAnchorMatches(blob, needle[0 .. needle.len - 1], false);
+    if (matches.len != 0) return matches;
+    const binding = bindingBody(needle) orelse return error.ExcerptAnchorMissing;
+    if (binding.len == 0) return error.ExcerptAnchorMissing;
+    for (binding) |byte| {
+        if (!identifierByte(byte)) return error.ExcerptAnchorMissing;
+    }
+    matches = findAnchorMatches(blob, binding, true);
+    return if (matches.len == 0) error.ExcerptAnchorMissing else matches;
 }
 
 fn excerptLines(blob: []const u8, request: ExcerptRange) !struct { text: []const u8, end: u32, more: bool } {
@@ -1915,6 +1933,16 @@ test "pinned anchors distinguish identifier suffixes and Rust generics" {
     try t.expectEqualSlices(u32, &.{ 2, 4 }, generic.lines[0..generic.len]);
     const member = try anchorMatches("this.reader = reader;\nthis.readerOptions = defaultOptions;\nf(this.reader, true);\n", "this.reader.");
     try t.expectEqualSlices(u32, &.{ 1, 3 }, member.lines[0..member.len]);
+}
+
+test "a mismatched binding keyword still finds the exact declaration" {
+    const t = std.testing;
+    const source = "    let messageLogsFiltered = [];\n// let messageLogs here\n    let messageLogs: Log[] = [];\nconsume(messageLogs);\n";
+    const corrected = try anchorMatches(source, "const messageLogs");
+    try t.expectEqualSlices(u32, &.{3}, corrected.lines[0..corrected.len]);
+    const exact = try anchorMatches(source ++ "export const messageLogs = [];", "const messageLogs");
+    try t.expectEqualSlices(u32, &.{5}, exact.lines[0..exact.len]);
+    try t.expectError(error.ExcerptAnchorMissing, anchorMatches(source, "const messageLogs = incoming"));
 }
 
 test "source excerpts cap requested lines and preserve the last line without a newline" {

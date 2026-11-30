@@ -98,7 +98,7 @@ pub const Client = struct {
         \\  repository(owner: $owner, name: $name) {
         \\    pullRequests(first: 100, after: $endCursor, states: [OPEN]) {
         \\      pageInfo { hasNextPage endCursor }
-        \\      nodes { number title headRefOid baseRefOid headRefName baseRefName headRepository { nameWithOwner } isDraft nativeStack:stack { id number } }
+        \\      nodes { number title headRefOid baseRefOid headRefName baseRefName headRepository { nameWithOwner } isCrossRepository isDraft nativeStack:stack { id number } }
         \\    }
         \\  }
         \\}
@@ -135,8 +135,8 @@ pub const Client = struct {
         const a = self.cmd.a;
         const repository = try io.fmt(a, "github.com/{s}", .{self.repo});
         const input = self.invoke(&.{
-            self.gh,                                                                                                                   "pr", "view", try io.fmt(a, "{d}", .{number}), "-R", repository, "--json",
-            "number,headRefOid,baseRefOid,baseRefName,isDraft,state,title,body,author,statusCheckRollup,mergeStateStatus,mergeCommit",
+            self.gh,                                                                                                                                                    "pr", "view", try io.fmt(a, "{d}", .{number}), "-R", repository, "--json",
+            "number,headRefOid,baseRefOid,baseRefName,headRepository,isCrossRepository,isDraft,state,title,body,author,statusCheckRollup,mergeStateStatus,mergeCommit",
         }, "") catch |err| return transportFailure(err, error.GitHubPullFailed);
         const result = try io.parse(a, core.Pull, input);
         if (result.number != number) return error.GitHubTargetMismatch;
@@ -218,7 +218,7 @@ pub const Client = struct {
         const writer = query.writer(a);
         try writer.writeAll("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
         for (numbers) |number| {
-            try writer.print("p{d}:pullRequest(number:{d}){{number headRefOid baseRefOid headRefName baseRefName headRepository{{nameWithOwner}} state isDraft nativeStack:stack{{id number}}}}", .{ number, number });
+            try writer.print("p{d}:pullRequest(number:{d}){{number headRefOid baseRefOid headRefName baseRefName headRepository{{nameWithOwner}} isCrossRepository state isDraft nativeStack:stack{{id number}}}}", .{ number, number });
         }
         try writer.writeAll("}}");
         const args = [_][]const u8{ "-f", try io.fmt(a, "query={s}", .{query.items}) } ++ try self.repoFields();
@@ -243,7 +243,7 @@ pub const Client = struct {
         \\    id number size entries(first:25,after:$cursor){
         \\      totalCount pageInfo{hasNextPage endCursor}
         \\      nodes{position pullRequest{
-        \\        number headRefOid baseRefOid headRefName baseRefName state isDraft
+        \\        number headRefOid baseRefOid headRefName baseRefName isCrossRepository state isDraft
         \\        repository{nameWithOwner} headRepository{nameWithOwner}
         \\      }}
         \\    }
@@ -318,7 +318,7 @@ pub const Client = struct {
         return self.nativeStack(.{ .number = number, .id = response.node_id }, null);
     }
 
-    pub fn nativeGroups(self: Client, pulls: []const core.Pull) ![]stack.NativeGroup {
+    pub fn nativeGroups(self: Client, entry: core.Entry, pulls: []const core.Pull) ![]stack.NativeGroup {
         const a = self.cmd.a;
         var loaded: std.AutoHashMapUnmanaged(u32, stack.NativeRef) = .empty;
         defer loaded.deinit(a);
@@ -327,6 +327,7 @@ pub const Client = struct {
         var groups: std.ArrayList(stack.NativeGroup) = .empty;
         for (pulls) |pull_value| {
             const stack_ref = pull_value.nativeStack orelse continue;
+            if (entry.ignoresPull(pull_value)) continue;
             const slot = try loaded.getOrPut(a, stack_ref.number);
             if (slot.found_existing) {
                 if (!stack.sameRef(slot.value_ptr.*, stack_ref)) return error.GitHubStackChanged;
@@ -342,7 +343,13 @@ pub const Client = struct {
             try groups.append(a, group);
         }
         for (pulls) |pull_value| {
-            if (!stack.sameRef(membership.get(pull_value.number), pull_value.nativeStack))
+            const observed = membership.get(pull_value.number);
+            if (observed == null) {
+                if (pull_value.nativeStack) |ref| {
+                    if (!loaded.contains(ref.number) and entry.ignoresPull(pull_value)) continue;
+                }
+            }
+            if (!stack.sameRef(observed, pull_value.nativeStack))
                 return error.GitHubStackChanged;
         }
         return groups.items;
@@ -698,6 +705,32 @@ test "registry compare requires a complete forward comparison at the exact pins"
     try t.expectError(error.RegistryCompareMismatch, Client.decodeRegistryFiles(a, match, before, before));
     try t.expectError(error.RegistryCompareIncomplete, Client.decodeRegistryFiles(a, truncated, before, after));
     try t.expectError(error.RegistryPinNotFastForward, Client.decodeRegistryFiles(a, diverged, before, after));
+}
+
+test "native discovery skips fetching stacks with only excluded pulls" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = t.tmpDir(.{});
+    defer scratch.cleanup();
+    const env = std.process.EnvMap.init(a);
+    const path = try scratch.dir.realpathAlloc(a, ".");
+    var calls: u32 = 0;
+    const client: Client = .{
+        .cmd = .{ .a = a, .env = &env, .cwd = try a.dupeZ(u8, path), .dir = scratch.dir },
+        .gh = "/usr/bin/false",
+        .repo = "example/repo",
+        .calls = &calls,
+    };
+    const entry: core.Entry = .{ .repo = .{ .name = client.repo, .login = "tester" }, .ignored_pulls = &.{2} };
+    const ref: stack.NativeRef = .{ .id = "stack-id", .number = 1 };
+    const pulls = [_]core.Pull{
+        .{ .number = 1, .headRefOid = "a" ** 40, .isDraft = false, .isCrossRepository = true, .nativeStack = ref },
+        .{ .number = 2, .headRefOid = "b" ** 40, .isDraft = false, .nativeStack = ref },
+    };
+    try t.expectEqual(@as(usize, 0), (try client.nativeGroups(entry, &pulls)).len);
+    try t.expectEqual(@as(u32, 0), calls);
 }
 
 test "a paginated scan rejects partial responses and preserves discovery order" {

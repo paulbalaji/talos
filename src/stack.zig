@@ -18,6 +18,7 @@ pub const Pin = struct {
     headRefName: []const u8,
     baseRefName: []const u8,
     headRepository: ?RepositoryRef,
+    isCrossRepository: bool = false,
     repository: ?RepositoryRef = null,
     nativeStack: ?NativeRef = null,
     state: enum { OPEN, MERGED, CLOSED },
@@ -39,6 +40,7 @@ pub const Pin = struct {
             .headRefName = self.headRefName,
             .baseRefName = self.baseRefName,
             .headRepository = self.headRepository,
+            .isCrossRepository = self.isCrossRepository,
             .nativeStack = self.nativeStack,
             .isDraft = self.isDraft,
             .state = @tagName(self.state),
@@ -55,6 +57,7 @@ pub const Pin = struct {
             .headRefName = pr.headRefName,
             .baseRefName = pr.baseRefName,
             .headRepository = pr.headRepository,
+            .isCrossRepository = pr.isCrossRepository,
             .nativeStack = pr.nativeStack,
             .state = .OPEN,
             .isDraft = pr.isDraft,
@@ -224,7 +227,7 @@ pub fn register(entry: *core.Entry, a: io.A, name: []const u8, pins: []const Pin
         }
     }
     for (pins) |pin| {
-        if (!entry.isIgnored(pin.number)) try entry.queue(a, pin.pull(), null);
+        if (!entry.ignoresPull(pin.pull())) try entry.queue(a, pin.pull(), null);
     }
     entry.stacks = stacks.items;
 }
@@ -515,7 +518,7 @@ pub fn queueActiveNativeMembers(entry: *core.Entry, a: io.A) !void {
     for (entry.stacks) |item| {
         if (item.native == null) continue;
         const active = for (item.members) |member| {
-            if (!member.pin.reviewable() or entry.isIgnored(member.pin.number)) continue;
+            if (!member.pin.reviewable() or entry.ignoresPull(member.pin.pull())) continue;
             const job = matchingJob(entry.jobs, member.pin) orelse continue;
             if (job.schedulable()) break true;
         } else false;
@@ -523,7 +526,7 @@ pub fn queueActiveNativeMembers(entry: *core.Entry, a: io.A) !void {
 
         for (item.members) |member| {
             const pin = member.pin;
-            if (!pin.reviewable() or entry.isIgnored(pin.number) or matchingJob(entry.jobs, pin) != null) continue;
+            if (!pin.reviewable() or entry.ignoresPull(pin.pull()) or matchingJob(entry.jobs, pin) != null) continue;
             // Discovery applies the normal eligibility filters before recording
             // these heads, including exclusions for managed followups.
             for (entry.seen) |pull| {
@@ -539,7 +542,7 @@ pub fn queueActiveNativeMembers(entry: *core.Entry, a: io.A) !void {
 pub fn queueNative(entry: *core.Entry, a: io.A, group: NativeGroup, options: ?core.ReviewOptions, rerun_completed: bool) !usize {
     var count: usize = 0;
     for (group.pins) |pin| {
-        if (pin.reviewable() and !entry.isIgnored(pin.number)) count += 1;
+        if (pin.reviewable() and !entry.ignoresPull(pin.pull())) count += 1;
     }
     if (count == 0) return error.NoOpenStackMembers;
     var groups: std.ArrayList(NativeGroup) = .empty;
@@ -558,7 +561,7 @@ pub fn queueNative(entry: *core.Entry, a: io.A, group: NativeGroup, options: ?co
     }
     try syncNative(entry, a, groups.items);
     for (group.pins) |pin| {
-        if (!pin.reviewable() or entry.isIgnored(pin.number)) continue;
+        if (!pin.reviewable() or entry.ignoresPull(pin.pull())) continue;
         if (options == null and !rerun_completed) {
             if (matchingJob(entry.jobs, pin)) |job| {
                 if (job.phase == .complete or (job.phase == .pending and job.attempts == 0)) continue;
@@ -570,7 +573,7 @@ pub fn queueNative(entry: *core.Entry, a: io.A, group: NativeGroup, options: ?co
 }
 
 fn refreshJob(entry: *core.Entry, a: io.A, pin: Pin, automatic: bool) !void {
-    if (!pin.reviewable() or entry.isIgnored(pin.number)) return;
+    if (!pin.reviewable() or entry.ignoresPull(pin.pull())) return;
     if (matchingJob(entry.jobs, pin)) |job| {
         if (job.phase == .uncertain) return;
     } else if (automatic) return;
@@ -1013,7 +1016,7 @@ pub fn blocker(entry: core.Entry, item: Stack, index: usize) ?Block {
             if (before.state != .MERGED and !linked(entry.repo.name, before, pin))
                 return .{ .number = pin.number, .reason = "base is not the previous PR head" };
         }
-        if (member_index < index and !entry.isIgnored(pin.number)) {
+        if (member_index < index and !entry.ignoresPull(pin.pull())) {
             const complete = if (matchingJob(entry.jobs, pin)) |job| job.phase == .complete else item.automatic;
             if (!complete) return .{ .number = pin.number, .reason = "ancestor review pending or failed" };
         }
@@ -1143,7 +1146,7 @@ pub fn statuses(a: io.A, entry: core.Entry) ![]Status {
         const members = try a.alloc(MemberStatus, item.members.len);
         for (members, item.members, 0..) |*status, member, index| {
             const pin = member.pin;
-            const ignored = entry.isIgnored(pin.number);
+            const ignored = entry.ignoresPull(pin.pull());
             const blocked_by = if (pin.state == .MERGED or ignored) null else blocker(entry, item, index);
             const review = review: {
                 if (ignored) break :review "ignored";

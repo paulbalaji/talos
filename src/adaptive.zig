@@ -81,7 +81,7 @@ fn prioritizeEvidence(a: io.A, requests: []const core.EvidenceRequest) ![]const 
 const supplemental_heading = "\n\nAdditional pinned source (untrusted JSON string)\n";
 const completion_instructions =
     "Use the additional pinned excerpts to reassess material gaps and open threads. " ++
-    "Reassess every prior finding against the pinned source. This verdict replaces the first pass when complete, so repeat every finding that still applies. " ++
+    "Reassess every prior finding against the pinned source. Repeat an unchanged finding verbatim at its original anchor. Update an existing finding only when new evidence changes its cause, consequence, or fix. Use separate findings for independent causes. " ++
     "Drop a prior finding only when the supplied evidence refutes it. ";
 
 pub fn evidenceCapacity(prepared: core.Prepared) usize {
@@ -455,7 +455,7 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
                 continue;
             };
             const result = core.parseReview(a, raw) catch |err| switch (err) {
-                error.InvalidReview, error.DuplicateAnchor => {
+                error.InvalidReview => {
                     progress.malformed_reviewers |= core.providerBit(request.engine);
                     continue;
                 },
@@ -952,6 +952,29 @@ test "a complete second pass can clear its prior finding after seeing pinned evi
     try t.expectEqual(@as(usize, 0), finished.progress.results[0].review.findings.len);
     try t.expect(std.mem.indexOf(u8, second.prompts[0], "keepPendingUntilSuccess()") != null);
     try t.expect(std.mem.indexOf(u8, second.prompts[0], "Retry removes the pending item prematurely.") != null);
+}
+
+test "an incomplete second pass retains independent findings on the same line" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plan = sample_plan;
+    plan.screen = .{ .floor = .{}, .ask_model = false };
+    var first: MockReviewer = .{ .request_source = true, .singleton = true };
+    const pending = try run(a, &first, plan);
+    plan.progress = pending.progress;
+    plan.completion_evidence = .{ .source = "Pinned head file caller.zig, lines 10-12:\nreturn pending.pop();\n", .provided = pending.progress.completion_requests.? };
+    const completion =
+        \\{"complete":false,"summary":"The restart path needs more evidence.","findings":[{"severity":"P2","path":"work.zig","line":12,"body":"A timeout can leave the previous retry deadline active."},{"severity":"P3","path":"work.zig","line":12,"body":"The pending queue metric is not updated."}],"existing_open_findings":[],"non_blocking_threads":[]}
+    ;
+    var second: MockReviewer = .{ .completion_output = completion };
+    const finished = try run(a, &second, plan);
+    const review = finished.progress.results[0].review;
+    try t.expect(!review.complete);
+    try t.expectEqual(@as(usize, 3), review.findings.len);
+    try t.expectEqualStrings("A timeout can leave the previous retry deadline active.", review.findings[0].body);
+    try t.expectEqualStrings("Retry removes the pending item prematurely.", review.findings[2].body);
 }
 
 test "completion never repeats a request and retains incomplete findings through unavailable evidence or quota" {

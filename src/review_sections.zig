@@ -1,18 +1,7 @@
 const std = @import("std");
 
 pub const bytes_per_section = 36 * 1024;
-const max_hunk_bytes = 52 * 1024;
-const max_sections = 10;
-
-pub const Sections = struct {
-    parts: []const Part,
-    total_units: usize,
-    included_units: usize,
-
-    pub fn omitted(self: Sections) bool {
-        return self.included_units != self.total_units;
-    }
-};
+pub const max_sections = 10;
 
 pub const Part = struct { patch: []const u8, units: usize };
 
@@ -49,46 +38,42 @@ pub fn countUnits(patch: []const u8, end: usize) Counts {
 // Preserve whole Git hunks and repeat the file header when they span sections.
 // Sections keep Git's priority order and never depend on another section for
 // the file name or line numbers.
-pub fn split(a: std.mem.Allocator, patch: []const u8) !Sections {
-    var parts: std.ArrayList(Part) = .empty;
-    var section: std.ArrayList(u8) = .empty;
-    var counts: Counts = .{ .total_units = 0, .included_units = 0 };
-    var section_units: usize = 0;
-    var offset: usize = 0;
-    var file_header: []const u8 = "";
-    var included_header = false;
-    while (nextBlock(patch, &offset)) |item| {
-        const block = patch[item.start..item.end];
-        if (item.file) {
-            file_header = block;
-            included_header = false;
-            if (item.header_only) continue;
-        }
-        counts.total_units += 1;
-        if (parts.items.len == max_sections) continue;
-        const standalone_header = if (item.file) "" else file_header;
-        const header = if (included_header) "" else standalone_header;
-        if (standalone_header.len + block.len > max_hunk_bytes or !std.unicode.utf8ValidateSlice(block) or !std.unicode.utf8ValidateSlice(standalone_header)) {
-            continue;
-        }
-        // Give a large hunk its own section. The planner still checks its
-        // encoded prompt against the context budget before a reviewer starts.
-        if (section.items.len != 0 and section.items.len + header.len + block.len > bytes_per_section) {
-            try parts.append(a, .{ .patch = try section.toOwnedSlice(a), .units = section_units });
-            section_units = 0;
-            if (parts.items.len == max_sections) continue;
-            try section.appendSlice(a, standalone_header);
-        } else {
+pub const Splitter = struct {
+    patch: []const u8,
+    standalone_limit: usize,
+    offset: usize = 0,
+    file_header: []const u8 = "",
+    omitted: bool = false,
+
+    pub fn next(self: *Splitter, a: std.mem.Allocator) !?Part {
+        var section: std.ArrayList(u8) = .empty;
+        var units: usize = 0;
+        var included_header = false;
+        while (nextBlock(self.patch, &self.offset)) |item| {
+            const block = self.patch[item.start..item.end];
+            if (item.file) {
+                self.file_header = block;
+                included_header = false;
+                if (item.header_only) continue;
+            }
+            const standalone_header = if (item.file) "" else self.file_header;
+            const header = if (included_header) "" else standalone_header;
+            if (standalone_header.len + block.len > self.standalone_limit or !std.unicode.utf8ValidateSlice(block) or !std.unicode.utf8ValidateSlice(standalone_header)) {
+                self.omitted = true;
+                continue;
+            }
+            if (section.items.len != 0 and section.items.len + header.len + block.len > bytes_per_section) {
+                self.offset = item.start;
+                break;
+            }
             try section.appendSlice(a, header);
+            try section.appendSlice(a, block);
+            units += 1;
+            included_header = true;
         }
-        try section.appendSlice(a, block);
-        section_units += 1;
-        counts.included_units += 1;
-        included_header = true;
+        return if (units == 0) null else .{ .patch = section.items, .units = units };
     }
-    if (section.items.len != 0) try parts.append(a, .{ .patch = section.items, .units = section_units });
-    return .{ .parts = parts.items, .total_units = counts.total_units, .included_units = counts.included_units };
-}
+};
 
 fn lineEnd(patch: []const u8, offset: usize) usize {
     return if (std.mem.indexOfScalarPos(u8, patch, offset, '\n')) |end| end + 1 else patch.len;
@@ -101,12 +86,12 @@ test "sections preserve late hunks and repeat their file headers" {
     const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
     const first = "@@ -100,1 +100,1 @@\n+first" ++ "x" ** 20000 ++ "\n";
     const last = "@@ -300,1 +300,1 @@\n+last" ++ "y" ** 20000 ++ "\n";
-    const sections = try split(arena.allocator(), header ++ first ++ last);
-    try t.expect(!sections.omitted());
-    try t.expectEqual(@as(usize, 2), sections.parts.len);
-    try t.expectEqual(@as(usize, 2), sections.total_units);
-    try t.expectEqualStrings(header ++ first, sections.parts[0].patch);
-    try t.expectEqualStrings(header ++ last, sections.parts[1].patch);
+    var splitter: Splitter = .{ .patch = header ++ first ++ last, .standalone_limit = 60 * 1024 };
+    const a = arena.allocator();
+    try t.expectEqualStrings(header ++ first, (try splitter.next(a)).?.patch);
+    try t.expectEqualStrings(header ++ last, (try splitter.next(a)).?.patch);
+    try t.expectEqual(null, try splitter.next(a));
+    try t.expect(!splitter.omitted);
 }
 
 test "a hunk above the cap is reported without hiding later files" {
@@ -114,12 +99,14 @@ test "a hunk above the cap is reported without hiding later files" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const last = "diff --git a/last b/last\n@@ -1 +1 @@\n-last\n+first\n";
-    const sections = try split(arena.allocator(), "diff --git a/big b/big\n@@ -1 +1 @@\n+" ++ "x" ** max_hunk_bytes ++ "\n" ++ last);
-    try t.expect(sections.omitted());
-    try t.expectEqual(@as(usize, 1), sections.parts.len);
-    try t.expectEqual(@as(usize, 2), sections.total_units);
-    try t.expectEqual(@as(usize, 1), sections.included_units);
-    try t.expectEqualStrings(last, sections.parts[0].patch);
+    const limit = 60 * 1024;
+    var splitter: Splitter = .{ .patch = "diff --git a/big b/big\n@@ -1 +1 @@\n+" ++ "x" ** limit ++ "\n" ++ last, .standalone_limit = limit };
+    const a = arena.allocator();
+    const section = (try splitter.next(a)).?;
+    try t.expectEqualStrings(last, section.patch);
+    try t.expectEqual(@as(usize, 1), section.units);
+    try t.expectEqual(null, try splitter.next(a));
+    try t.expect(splitter.omitted);
 }
 
 test "a large hunk gets its own section with intact line coordinates" {
@@ -130,12 +117,13 @@ test "a large hunk gets its own section with intact line coordinates" {
     const first = "@@ -10 +10 @@\n+first\n";
     const middle = "@@ -70 +70 @@\n+" ++ "x" ** (47 * 1024) ++ "\n";
     const last = "@@ -300 +300 @@\n+last\n";
-    const sections = try split(arena.allocator(), header ++ first ++ middle ++ last);
-    try t.expect(!sections.omitted());
-    try t.expectEqual(@as(usize, 3), sections.parts.len);
-    try t.expectEqualStrings(header ++ first, sections.parts[0].patch);
-    try t.expectEqualStrings(header ++ middle, sections.parts[1].patch);
-    try t.expectEqualStrings(header ++ last, sections.parts[2].patch);
+    var splitter: Splitter = .{ .patch = header ++ first ++ middle ++ last, .standalone_limit = 60 * 1024 };
+    const a = arena.allocator();
+    try t.expectEqualStrings(header ++ first, (try splitter.next(a)).?.patch);
+    try t.expectEqualStrings(header ++ middle, (try splitter.next(a)).?.patch);
+    try t.expectEqualStrings(header ++ last, (try splitter.next(a)).?.patch);
+    try t.expectEqual(null, try splitter.next(a));
+    try t.expect(!splitter.omitted);
 }
 
 test "source plan counts clipped hunks and metadata separately" {
@@ -146,18 +134,4 @@ test "source plan counts clipped hunks and metadata separately" {
     const patch = metadata ++ file ++ hunk;
     try t.expectEqual(Counts{ .total_units = 2, .included_units = 1 }, countUnits(patch, patch.len - 2));
     try t.expectEqual(Counts{ .total_units = 2, .included_units = 2 }, countUnits(patch, patch.len));
-}
-
-test "the section budget records every remaining source unit" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const file = "diff --git a/a b/a\n--- a/a\n+++ b/a\n";
-    const hunk = "@@ -1 +1 @@\n-old\n+" ++ "z" ** 30_000 ++ "\n";
-    const patch = try std.mem.concat(a, u8, &.{ file, hunk ** (max_sections + 2) });
-    const sections = try split(a, patch);
-    try t.expectEqual(max_sections + 2, sections.total_units);
-    try t.expectEqual(max_sections, sections.included_units);
-    try t.expect(sections.omitted());
 }

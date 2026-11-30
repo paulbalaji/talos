@@ -56,6 +56,7 @@ pub const Repo = struct {
     claude_advisor: ClaudeAdvisor = .fable,
     comments: bool = false,
     approvals: bool = false,
+    allow_forks: bool = false,
     git: []const u8 = "git",
     gh: []const u8 = "gh",
     codex: []const u8 = "codex",
@@ -83,6 +84,10 @@ pub const Repo = struct {
         return self.routing_mode != .fixed or self.fallback_engines.len != 0 or self.reviewSize() > 1;
     }
 
+    pub fn allowsPull(self: Repo, pr: Pull) bool {
+        return self.allow_forks or !pr.fromFork(self.name);
+    }
+
     pub fn engines(self: Repo, a: A) ![]const Engine {
         return std.mem.concat(a, Engine, &.{ &.{self.engine}, self.additional_engines });
     }
@@ -103,6 +108,7 @@ pub const Pull = struct {
     headRefName: []const u8 = "",
     baseRefName: []const u8 = "",
     headRepository: ?stack.RepositoryRef = null,
+    isCrossRepository: bool = false,
     nativeStack: ?stack.NativeRef = null,
     isDraft: bool,
     state: []const u8 = "OPEN",
@@ -112,6 +118,12 @@ pub const Pull = struct {
     statusCheckRollup: ?[]const Check = null,
     mergeStateStatus: []const u8 = "",
     mergeCommit: ?struct { oid: []const u8 } = null,
+
+    pub fn fromFork(self: Pull, base_repo: []const u8) bool {
+        if (self.isCrossRepository) return true;
+        const head = self.headRepository orelse return false;
+        return !std.ascii.eqlIgnoreCase(head.nameWithOwner, base_repo);
+    }
 };
 
 const Check = struct {
@@ -592,6 +604,7 @@ const Discovery = struct {
     observed: bool = false,
     was_draft: bool = false,
     queued: bool = false,
+    from_fork: bool = false,
     ready_base: ?ReviewBase = null,
 };
 pub const SeenContext = struct {
@@ -616,9 +629,19 @@ pub const Entry = struct {
     stacks: []stack.Stack = &.{},
     discussion_cursor: usize = 0,
     ignored_pulls: []const u32 = &.{},
+    fork_pulls: []const u32 = &.{},
 
     pub fn isIgnored(self: Entry, number: u32) bool {
+        return self.isManuallyIgnored(number) or
+            (!self.repo.allow_forks and std.mem.indexOfScalar(u32, self.fork_pulls, number) != null);
+    }
+
+    pub fn isManuallyIgnored(self: Entry, number: u32) bool {
         return std.mem.indexOfScalar(u32, self.ignored_pulls, number) != null;
+    }
+
+    pub fn ignoresPull(self: Entry, pr: Pull) bool {
+        return self.isIgnored(pr.number) or !self.repo.allowsPull(pr);
     }
 
     pub fn setIgnored(self: *Entry, a: A, number: u32, ignored: bool) !void {
@@ -648,7 +671,7 @@ pub const Entry = struct {
     }
 
     pub fn queueReview(self: *Entry, a: A, pr: Pull, options: ?ReviewOptions, rerun_completed: bool) !void {
-        if (self.isIgnored(pr.number)) return error.IgnoredPullRequest;
+        if (self.ignoresPull(pr)) return error.IgnoredPullRequest;
         const all_models = if (options) |requested| requested.all_models else false;
         const selects_focus = if (options) |requested| (requested.explicit_mode or requested.all_models) and requested.request == null else false;
         for (self.jobs) |*job| {
@@ -722,14 +745,19 @@ pub const Entry = struct {
 
         var open: std.ArrayList(Seen) = .empty;
         errdefer open.deinit(a);
+        var forks: std.ArrayList(u32) = .empty;
+        errdefer forks.deinit(a);
         for (pulls) |pr| {
             if (!isReviewable(pr)) continue;
             if (!validOid(pr.headRefOid)) return error.InvalidCommit;
+            const from_fork = pr.fromFork(self.repo.name);
+            if (from_fork) try forks.append(a, pr.number);
             const seen: Seen = .{ .number = pr.number, .head = pr.headRefOid, .is_draft = pr.isDraft, .title = pr.title[0..safePrefix(pr.title, 300)] };
             try open.append(a, seen);
             const slot = try index.getOrPut(a, seen);
             if (!slot.found_existing) slot.value_ptr.* = .{};
             slot.value_ptr.ready_base = .fromPull(pr);
+            slot.value_ptr.from_fork = from_fork;
         }
         var retained: std.ArrayList(Job) = .empty;
         errdefer retained.deinit(a);
@@ -763,7 +791,8 @@ pub const Entry = struct {
         if (!baseline) {
             for (open.items) |seen| {
                 const flags = index.getPtr(seen).?;
-                if (self.isIgnored(seen.number) or flags.queued or (seen.is_draft and !self.drafts_baselined)) continue;
+                if (self.isManuallyIgnored(seen.number) or flags.queued or (seen.is_draft and !self.drafts_baselined)) continue;
+                if (flags.from_fork and !self.repo.allow_forks) continue;
                 if (flags.observed and (!flags.was_draft or seen.is_draft)) continue;
                 try retained.append(a, .{
                     .number = seen.number,
@@ -776,8 +805,11 @@ pub const Entry = struct {
         }
         const next_seen = try open.toOwnedSlice(a);
         errdefer a.free(next_seen);
+        const next_forks = try forks.toOwnedSlice(a);
+        errdefer a.free(next_forks);
         self.jobs = try retained.toOwnedSlice(a);
         self.seen = next_seen;
+        self.fork_pulls = next_forks;
         self.drafts_baselined = true;
     }
 
@@ -790,6 +822,37 @@ pub const Entry = struct {
         return candidate;
     }
 };
+
+test "discovery and manual queue exclude forks unless the repository opts in" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entry: Entry = .{ .repo = .{ .name = "example/repo", .login = "tester" } };
+    const internal: Pull = .{
+        .number = 1,
+        .headRefOid = "a" ** 40,
+        .headRepository = .{ .nameWithOwner = "Example/Repo" },
+        .isDraft = false,
+    };
+    const fork: Pull = .{
+        .number = 2,
+        .headRefOid = "b" ** 40,
+        .isCrossRepository = true,
+        .isDraft = false,
+    };
+    try entry.discover(a, &.{ internal, fork }, false);
+    try t.expectEqual(@as(usize, 1), entry.jobs.len);
+    try t.expectEqual(internal.number, entry.jobs[0].number);
+    try t.expect(entry.isIgnored(fork.number));
+    try t.expectError(error.IgnoredPullRequest, entry.queue(a, fork, null));
+    entry.repo.allow_forks = true;
+    try entry.queue(a, fork, null);
+    try t.expect(!entry.isIgnored(fork.number));
+    try entry.setIgnored(a, fork.number, true);
+    try t.expectError(error.IgnoredPullRequest, entry.queue(a, fork, null));
+    try t.expectEqual(@as(usize, 2), entry.jobs.len);
+}
 
 const Issue = struct { at: i64, number: ?u32, detail: []const u8 };
 const max_attempts = 6;
@@ -1028,12 +1091,9 @@ pub fn parseReview(a: A, data: []const u8) !Review {
     for (review.coverage_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
     try validateEvidenceRequests(review.evidence_requests);
     if (review.coverage_gaps.len != 0 or review.evidence_requests.len != 0) review.complete = false;
-    for (review.findings, 0..) |finding, index| {
+    for (review.findings) |finding| {
         if (!validPath(finding.path) or finding.line == 0 or !textValid(finding.body, 4000))
             return error.InvalidReview;
-        for (review.findings[0..index]) |previous| {
-            if (previous.line == finding.line and eq(u8, previous.path, finding.path)) return error.DuplicateAnchor;
-        }
     }
     for (review.existing_open_findings) |id| if (!textValid(id, 250)) return error.InvalidReview;
     for (assessments, 0..) |assessment, index| {
@@ -1097,8 +1157,10 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
     var omitted = false;
     for (results) |result| {
         findings: for (result.review.findings) |finding| {
+            const reason = finding.body[0..safePrefix(finding.body, 240)];
             for (notes.items) |note| {
-                if (note.path != null and note.line == finding.line and eq(u8, note.path.?, finding.path)) continue :findings;
+                if (note.path != null and note.line == finding.line and eq(u8, note.path.?, finding.path) and
+                    eq(u8, note.reason orelse "", reason)) continue :findings;
             }
             if (notes.items.len == limit) {
                 omitted = true;
@@ -1108,7 +1170,7 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
                 .path = try a.dupe(u8, finding.path),
                 .line = finding.line,
                 .disposition = .new,
-                .reason = try a.dupe(u8, finding.body[0..safePrefix(finding.body, 240)]),
+                .reason = try a.dupe(u8, reason),
             });
         }
     }
@@ -1242,6 +1304,10 @@ fn marker(a: A, repo: Repo, job: Job) ![]const u8 {
 const Note = struct {
     severity: Severity,
     body: []const u8,
+
+    fn higherPriority(_: void, left: Note, right: Note) bool {
+        return @intFromEnum(left.severity) < @intFromEnum(right.severity);
+    }
 };
 
 const FindingGroup = struct {
@@ -1349,11 +1415,17 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var omitted: usize = 0;
     var repeated: usize = 0;
     for (groups) |group| {
+        std.mem.sort(Note, group.notes.items, {}, Note.higherPriority);
         var message: std.ArrayList(u8) = .empty;
-        for (group.notes.items, 0..) |note, index| {
-            if (index != 0) try message.appendSlice(a, "\n\n");
+        for (group.notes.items) |note| {
+            const before = message.items.len;
+            if (before != 0) try message.appendSlice(a, "\n\n");
             try message.writer(a).print("**{s}.** ", .{@tagName(note.severity)});
             try reviewProse(a, &message, note.body);
+            if (message.items.len > body_limit) {
+                message.shrinkRetainingCapacity(before);
+                omitted += 1;
+            }
         }
         if (try adapter.anchor(pr, snap, group.path, group.line)) {
             for (threads) |thread| {
@@ -2011,7 +2083,7 @@ pub fn preserveFindings(a: A, first: Review, final: Review) !Review {
     try findings.appendSlice(a, final.findings);
     for (first.findings) |prior| {
         for (final.findings) |current| {
-            if (sameAnchor(prior, current)) break;
+            if (sameAnchor(prior, current) and eq(u8, prior.body, current.body)) break;
         } else try findings.append(a, prior);
     }
     result.findings = findings.items;
@@ -2082,8 +2154,9 @@ pub fn run(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?Resul
 fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const ReviewSection {
     const large = snap.diff orelse return &.{};
     if (large.patch.len == large.end - large.start) return &.{};
-    const split = try review_sections.split(a, large.patch);
-    if (split.parts.len == 0) return &.{};
+    const limit = review_context_limit - 20 * 1024;
+    const standalone_limit = review_context_limit - 12 * 1024;
+    var splitter: review_sections.Splitter = .{ .patch = large.patch, .standalone_limit = standalone_limit };
 
     var scoped = snap.*;
     var reasons: std.ArrayList([]const u8) = .empty;
@@ -2093,49 +2166,53 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     scoped.coverage_reasons = reasons.items;
     scoped.limited = reasons.items.len != 0;
     scoped.optional_evidence_start = null;
-    if (split.omitted()) try scoped.markLimited(a, "Some merge-base diff hunks exceeded the section limits.");
     var sections: std.ArrayList(ReviewSection) = .empty;
-    var section_discussion = discussion;
-    var compacted = false;
+    var compact_discussion: ?Discussion = null;
     var has_thread_section = false;
     const separate_threads = "Assess only source in this section. Thread assessment is handled separately. Report independently verified source defects as findings on changed lines.\n\n";
     const historical: PriorDelta = .{ .coverage_reasons = prior_delta.coverage_reasons };
-    for (split.parts, 1..) |part, ordinal| {
+    const briefing = "Review this diff section. Assess all changed hunks supplied here, and report findings only on those hunks. " ++
+        "Assess an existing thread here if its evidence is present. Other sections are reviewed separately. " ++
+        "Request exact pinned source if a material dependency is missing. Judge completeness for this section.\n\n";
+    var candidate = std.heap.ArenaAllocator.init(a);
+    defer candidate.deinit();
+    const scratch = candidate.allocator();
+    while (true) {
+        _ = candidate.reset(.retain_capacity);
+        const part = (try splitter.next(scratch)) orelse break;
+        if (sections.items.len == review_sections.max_sections) {
+            try scoped.markLimited(a, "The merge-base diff exceeded the number of review sections.");
+            break;
+        }
+        const first = sections.items.len == 0;
         const patch = part.patch;
-        const briefing = try io.fmt(
-            a,
-            "Review diff section {d} of {d}. Assess all changed hunks supplied here, and report findings only on those hunks. " ++
-                "Assess an existing thread here if its evidence is present. Other sections are reviewed separately. " ++
-                "Request exact pinned source if a material dependency is missing. Judge completeness for this section.\n\n",
-            .{ ordinal, split.parts.len },
-        );
-        const diff = try std.mem.concat(a, u8, &.{ "Merge-base diff:\n", patch });
-        scoped.evidence = if (ordinal == 1)
-            try std.mem.concat(a, u8, &.{ snap.evidence[0..large.start], patch, snap.evidence[large.end..] })
+        const diff = try std.mem.concat(scratch, u8, &.{ "Merge-base diff:\n", patch });
+        scoped.evidence = if (first)
+            try std.mem.concat(scratch, u8, &.{ snap.evidence[0..large.start], patch, snap.evidence[large.end..] })
         else
             diff;
-        const limit = review_context_limit - 20 * 1024;
-        var rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
-        if (ordinal == 1 and briefing.len + rendered.len > limit) {
-            scoped.evidence = try std.mem.concat(a, u8, &.{ snap.thread_evidence, diff });
-            rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+        var section_discussion = discussion;
+        var rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+        if (first and briefing.len + rendered.len > limit) {
+            scoped.evidence = try std.mem.concat(scratch, u8, &.{ snap.thread_evidence, diff });
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
-        if (!compacted and briefing.len + rendered.len > limit) {
-            section_discussion = try discussion.compactThreads(a);
-            compacted = true;
-            rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+        if (briefing.len + rendered.len > limit) {
+            if (compact_discussion == null) compact_discussion = try discussion.compactThreads(a);
+            section_discussion = compact_discussion.?;
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
-        if (ordinal == 1 and snap.thread_evidence.len != 0 and briefing.len + rendered.len > limit) {
+        if (first and snap.thread_evidence.len != 0 and briefing.len + rendered.len > limit) {
             scoped.evidence = diff;
-            rendered = try reviewPrompt(a, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
         // A standalone hunk can use some of the supplemental budget. Its
         // actual prompt size still leaves room for a bounded evidence pass.
-        const hard_limit: usize = if (patch.len > review_sections.bytes_per_section) review_context_limit - 12 * 1024 else limit;
+        const hard_limit: usize = if (patch.len > review_sections.bytes_per_section) standalone_limit else limit;
         var section_notice: []const u8 = "";
         if (briefing.len + rendered.len > hard_limit and section_discussion.threads.len != 0) {
             const conversation_only: Discussion = .{ .comments = section_discussion.comments };
-            rendered = try reviewPrompt(a, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
             section_notice = separate_threads;
         }
         if (briefing.len + section_notice.len + rendered.len > hard_limit) {
@@ -2144,18 +2221,69 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
         }
         has_thread_section = has_thread_section or section_notice.len == 0;
         try sections.append(a, .{
-            .evidence = scoped.evidence,
+            .evidence = try a.dupe(u8, scoped.evidence),
             .context = try std.mem.concat(a, u8, &.{ briefing, section_notice, rendered }),
-            .patch = patch,
+            .patch = try a.dupe(u8, patch),
             .units = part.units,
             .source_only = section_notice.len != 0,
         });
     }
     if (sections.items.len == 0) return &.{};
+    if (splitter.omitted) try scoped.markLimited(a, "Some merge-base diff hunks exceeded the section limits.");
     if (!has_thread_section) try scoped.markLimited(a, "No source section could include the review thread context.");
     scoped.evidence = sections.items[0].evidence;
     snap.* = scoped;
     return sections.items;
+}
+
+test "a large hunk that fits the rendered prompt counts toward coverage" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
+    const first = "@@ -1 +1 @@\n-old\n+new\n";
+    const last = "@@ -10,0 +11,1900 @@\n" ++ ("+    covering another input case\n" ** 1900);
+    const evidence = "Merge-base diff:\n" ++ header ++ first;
+    var snap: Snapshot = .{
+        .merge_base = "b" ** 40,
+        .evidence = evidence,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = header ++ first ++ last, .start = evidence.len - header.len - first.len, .end = evidence.len },
+    };
+    const pr: Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    const sections = try prepareSections(arena.allocator(), repo, pr, &snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), sections.len);
+    try t.expectEqualStrings(header ++ last, sections[1].patch);
+    try t.expect(!snap.limited);
+}
+
+test "a section that fails rendering leaves the next section its slot and initial evidence" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
+    const rejected = "@@ -1 +1 @@\n+" ++ "\t" ** (60 * 1024) ++ "\n";
+    const fits = "@@ -3 +3 @@\n+" ++ "x" ** (30 * 1024) ++ "\n";
+    const prefix = "Initial thread source\n\nMerge-base diff:\n";
+    const evidence = prefix ++ header;
+    var snap: Snapshot = .{
+        .merge_base = "b" ** 40,
+        .evidence = evidence,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = header ++ rejected ++ fits ** (review_sections.max_sections + 1), .start = prefix.len, .end = evidence.len },
+    };
+    const pr: Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    const sections = try prepareSections(a, repo, pr, &snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqual(review_sections.max_sections, sections.len);
+    try t.expectEqualStrings(header ++ fits, sections[0].patch);
+    try t.expect(std.mem.startsWith(u8, sections[0].evidence, prefix));
+    try t.expect(snap.limited);
+    try t.expectEqual(@as(usize, 2), snap.coverage_reasons.len);
 }
 
 test "resolved and automated transcripts cannot crowd source sections out of a rereview" {
@@ -2345,6 +2473,16 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
     const dry = mode == .preview;
     const options = if (dry) mode.preview.options orelse job.options else job.options;
     const can_publish = !dry and (repo.comments or repo.approvals);
+    const target = if (job.phase == .uncertain) null else current: {
+        const pr = switch (mode) {
+            .scheduled => try adapter.pull(job.number),
+            .preview => |preview| preview.pull orelse try adapter.pull(job.number),
+        };
+        if (pr.number != job.number or !isReviewable(pr) or !eq(u8, pr.headRefOid, job.head)) return error.TargetChanged;
+        if (!repo.allowsPull(pr)) return error.ForkReviewDisabled;
+        if (!validOid(pr.headRefOid) or !validOid(pr.baseRefOid)) return error.InvalidCommit;
+        break :current pr;
+    };
     const earlier_reviews = if (job.phase == .uncertain or can_publish) earlier: {
         try adapter.checkIdentity();
         const existing = try adapter.reviews(job.number);
@@ -2357,16 +2495,17 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         if (job.phase == .uncertain) return error.PublicationUnconfirmed;
         break :earlier existing;
     } else null;
-    const pr = switch (mode) {
-        .scheduled => try adapter.pull(job.number),
-        .preview => |preview| preview.pull orelse try adapter.pull(job.number),
-    };
-    if (pr.number != job.number or !isReviewable(pr) or !eq(u8, pr.headRefOid, job.head)) return error.TargetChanged;
-    if (!validOid(pr.headRefOid) or !validOid(pr.baseRefOid)) return error.InvalidCommit;
-    const inherited: stack.Context = if (supports_stacks) try adapter.stackContext(pr, dry) else .{};
+    // Uncertain jobs return from receipt reconciliation without another review.
+    const pr = target orelse unreachable;
     var discussion = try adapter.reviewDiscussion(pr.number);
+    const inherited: stack.Context = if (supports_stacks) try adapter.stackContext(pr, dry) else .{};
     // Fingerprint the original transcript so old receipts still match.
     var snap = try adapter.snapshot(pr, discussion.threads);
+    for (inherited.pins) |pin| {
+        if (repo.allowsPull(pin.pull())) continue;
+        try snap.markLimited(a, "Fork review policy excluded stack ancestor context.");
+        break;
+    }
     const review_input = try ReviewInput.init(a, repo, pr, snap.merge_base, discussion);
     discussion.comments = try discussion.materialComments(a);
     if (discussion.comments.len > 6) try snap.markLimited(a, "PR conversation exceeded the excerpt budget");
@@ -2524,10 +2663,11 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, prepared: Prepared,
     const original_discussion: Discussion = .{ .threads = threads, .comments = prepared.comments };
     const sectioned = prepared.sections.len != 0;
     const reused = prepared.reused_results != null;
-    try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
     const latest = try adapter.pull(job.number);
     if (!sameTarget(pr, latest)) return error.TargetChanged;
+    if (!repo.allowsPull(latest)) return error.ForkReviewDisabled;
     if (!eq(u8, pr.title, latest.title) or !eq(u8, pr.body, latest.body)) return error.ThreadsChanged;
+    try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
     if (supports_stacks) try adapter.checkStack(inherited);
     var reviewed = job.*;
     reviewed.review_input = prepared.review_input;
@@ -2607,6 +2747,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, prepared: Prepared,
         try adapter.checkIdentity();
         const final = try adapter.pull(pr.number);
         if (!sameTarget(pr, final)) return error.TargetChanged;
+        if (!repo.allowsPull(final)) return error.ForkReviewDisabled;
         if (!eq(u8, pr.title, final.title) or !eq(u8, pr.body, final.body)) return error.ThreadsChanged;
         if (supports_stacks) try adapter.checkStackBeforePost(inherited, final);
         try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
