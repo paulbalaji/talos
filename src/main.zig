@@ -220,6 +220,7 @@ const Adapter = struct {
                 try provided.appendSlice(a, provided_excerpt.requests);
             } else limited = true;
         }
+        const proof_bytes = excerpts.items.len;
         if (supplement_result.omissions.len != 0) {
             const encoded = try io.json(a, supplement_result.omissions);
             defer a.free(encoded);
@@ -227,6 +228,7 @@ const Adapter = struct {
         }
         return .{
             .source = excerpts.items,
+            .proof_bytes = proof_bytes,
             .provided = provided.items,
             .limited = limited,
         };
@@ -1730,9 +1732,7 @@ const Main = struct {
         }
         if (progress.evidence_requests.len != 0) {
             const pinned = try live.reviewEvidence(plan.prepared.pr, progress.evidence_requests, adaptive.evidenceCapacity(section));
-            plan.evidence = pinned.source;
-            plan.evidence_limited = pinned.limited;
-            plan.evidence_provided = pinned.provided;
+            plan.evidence = pinned;
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(pinned.source);
             hash.update(&.{@intFromBool(pinned.limited)});
@@ -1749,7 +1749,8 @@ const Main = struct {
         }
         if (progress.completion_requests) |requests| {
             if (requests.len != 0) {
-                const capacity = try adaptive.completionCapacity(section, plan.evidence orelse "", progress.onchain_observations orelse &.{}, self.a);
+                const screen_evidence = if (plan.evidence) |evidence| evidence.source else "";
+                const capacity = try adaptive.completionCapacity(section, screen_evidence, progress.onchain_observations orelse &.{}, self.a);
                 const combined = if (progress.prior_completion_requests.len == 0) requests else try std.mem.concat(self.a, core.EvidenceRequest, &.{ progress.prior_completion_requests, requests });
                 plan.completion_evidence = try live.reviewEvidence(plan.prepared.pr, combined, capacity);
             }
@@ -3092,8 +3093,10 @@ test "completion fits encoded excerpts and leaves room for later small requests"
     try t.expectEqual(@as(usize, 2), fitted.provided.len);
     try t.expectEqualStrings("small.zig", fitted.provided[0].path);
 
+    const omission = "Evidence request 2 omitted.\n";
     const clipped = try Adapter.fitEvidence(a, .{
         .evidence = small,
+        .omissions = omission,
         .excerpts = &.{.{
             .requests = &.{.{ .path = "small.zig", .start_line = null, .end_line = null }},
             .start_offset = 0,
@@ -3102,7 +3105,8 @@ test "completion fits encoded excerpts and leaves room for later small requests"
         }},
     }, 100);
     try t.expect(clipped.limited);
-    try t.expectEqualStrings(small, clipped.source);
+    try t.expectEqualStrings(small ++ omission, clipped.source);
+    try t.expectEqual(@as(?usize, small.len), clipped.proof_bytes);
     try t.expectEqual(@as(usize, 0), clipped.provided.len);
 }
 
