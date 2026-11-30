@@ -9,5 +9,8 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(b.addExecutable(.{ .name = "talos", .root_module = module }));
     const tests = b.addTest(.{ .root_module = module });
-    b.step("test", "Run the Talos tests").dependOn(&b.addRunArtifact(tests).step);
+    const run_tests = b.addRunArtifact(tests);
+    // Tests exercise the host's Git, SQLite and subprocess behavior.
+    run_tests.has_side_effects = true;
+    b.step("test", "Run the Talos tests").dependOn(&run_tests.step);
 }

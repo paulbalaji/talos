@@ -57,7 +57,7 @@ jobs:
       - name: Check formatting
         run: zig fmt --check build.zig src
       - name: Run tests
-        run: zig build test --summary all
+        run: zig build test -Doptimize=safe --test-timeout 60s --summary all
       - name: Build
         run: |
           zig build -Doptimize=safe
