@@ -206,6 +206,7 @@ const Adapter = struct {
         var limited = supplement_result.limited;
         var excerpts: std.ArrayList(u8) = .empty;
         var provided: std.ArrayList(core.EvidenceRequest) = .empty;
+        var partial: std.ArrayList(core.EvidenceRequest) = .empty;
         for (supplement_result.excerpts) |provided_excerpt| {
             const excerpt = supplement_result.evidence[provided_excerpt.start_offset..provided_excerpt.end_offset];
             const encoded = try io.json(a, excerpt);
@@ -218,7 +219,12 @@ const Adapter = struct {
             try excerpts.appendSlice(a, excerpt);
             if (provided_excerpt.complete) {
                 try provided.appendSlice(a, provided_excerpt.requests);
-            } else limited = true;
+            } else {
+                limited = true;
+                for (provided_excerpt.requests) |request| {
+                    if (request.directory() != null) try partial.append(a, request);
+                }
+            }
         }
         const proof_bytes = excerpts.items.len;
         if (supplement_result.omissions.len != 0) {
@@ -230,6 +236,7 @@ const Adapter = struct {
             .source = excerpts.items,
             .proof_bytes = proof_bytes,
             .provided = provided.items,
+            .partial = partial.items,
             .limited = limited,
         };
     }
@@ -712,7 +719,8 @@ const ReviewWorker = struct {
             self.route_outcome = try adaptive.run(a, self, plan);
             return undefined;
         }
-        return core.analyze(a, self, self.prepared.engines, self.prepared.context);
+        const prompt = try core.withReviewChecks(a, self.prepared.pr, self.prepared.context);
+        return core.analyze(a, self, self.prepared.engines, prompt);
     }
 
     fn analyzeSectionWorker(self: *ReviewWorker) void {
@@ -2114,7 +2122,8 @@ const Main = struct {
             var context = prepared.context;
             prepared.additional_evidence_limited = try core.appendOnchain(self.a, &context, observations);
             prepared.onchain_observations = observations;
-            const results = try core.analyze(self.a, &live, prepared.engines, context);
+            const prompt = try core.withReviewChecks(self.a, prepared.pr, context);
+            const results = try core.analyze(self.a, &live, prepared.engines, prompt);
             const reviewed = try self.completePreview(&live, &prepared, results[0..prepared.engines.len]);
             const payload = (try core.finish(self.a, &live, entry.repo, &job, prepared, reviewed)).?;
             if (observations.len == 0) {
@@ -3098,7 +3107,10 @@ test "completion fits encoded excerpts and leaves room for later small requests"
         .evidence = small,
         .omissions = omission,
         .excerpts = &.{.{
-            .requests = &.{.{ .path = "small.zig", .start_line = null, .end_line = null }},
+            .requests = &.{
+                .{ .path = "small.zig", .start_line = null, .end_line = null },
+                .{ .path = "src/", .start_line = null, .end_line = null, .line_contains = "keep(" },
+            },
             .start_offset = 0,
             .end_offset = small.len,
             .complete = false,
@@ -3108,6 +3120,8 @@ test "completion fits encoded excerpts and leaves room for later small requests"
     try t.expectEqualStrings(small ++ omission, clipped.source);
     try t.expectEqual(@as(?usize, small.len), clipped.proof_bytes);
     try t.expectEqual(@as(usize, 0), clipped.provided.len);
+    try t.expectEqual(@as(usize, 1), clipped.partial.len);
+    try t.expectEqualStrings("src/", clipped.partial[0].path);
 }
 
 test "an in-flight review binds to the reloaded job and discards a superseded job" {
