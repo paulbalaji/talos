@@ -186,11 +186,12 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
     if (output.len > 128 * 1024) return error.InvalidSynthesis;
     const judgments = std.json.parseFromSliceLeaky(Judgments, a, output, .{ .allocate = .alloc_always }) catch
         return error.InvalidSynthesis;
-    if (!validText(judgments.summary, 300)) return error.InvalidSynthesis;
+    // Replace display text only when the dispositions pass their evidence checks.
+    const use_provider_summary = validText(judgments.summary, 300);
 
     var count: usize = 0;
     for (results) |result| count += result.review.findings.len;
-    if (judgments.assessments.len != count) return error.InvalidSynthesis;
+    if (judgments.assessments.len != count or (count == 0 and !use_provider_summary)) return error.InvalidSynthesis;
     const assessments = try a.alloc(?Assessment, count);
     @memset(assessments, null);
     for (judgments.assessments) |assessment| {
@@ -211,14 +212,22 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
         for (result.review.findings) |finding| {
             const assessment = assessments[claim].?;
             claim += 1;
-            if (assessment.disposition == .unresolved or !sourceBacked(assessment, source, additional)) {
+            if (assessment.disposition == .unresolved) {
+                unresolved += 1;
+                continue;
+            }
+            if (!sourceBacked(assessment, source, additional)) {
+                if (!use_provider_summary) return error.InvalidSynthesis;
                 unresolved += 1;
                 continue;
             }
             if (assessment.same_root_as) |root| {
                 if (root < count) {
                     const primary = assessments[root].?;
-                    if (primary.disposition != .verified or !sourceBacked(primary, source, additional)) unresolved += 1;
+                    if (primary.disposition != .verified or !sourceBacked(primary, source, additional)) {
+                        if (!use_provider_summary) return error.InvalidSynthesis;
+                        unresolved += 1;
+                    }
                 } else if (!canUseRetainedRoot(finding, retained[root - count])) {
                     return error.InvalidSynthesis;
                 }
@@ -231,7 +240,14 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
         result.complete_before_synthesis = result.review.complete;
         result.review.complete = false;
     };
-    const summary = if (unresolved == 0) judgments.summary else try io.fmt(a, "The pinned source could not resolve {d} candidate findings.", .{unresolved});
+    const summary = if (unresolved != 0)
+        try io.fmt(a, "The pinned source could not resolve {d} candidate findings.", .{unresolved})
+    else if (use_provider_summary)
+        judgments.summary
+    else if (hasClaims(checked))
+        "The pinned source supports the verified findings."
+    else
+        "No new findings remained after verification against the pinned source.";
     return .{ .results = checked, .summary = summary };
 }
 
@@ -261,6 +277,73 @@ test "synthesis deduplicates causes, verifies singletons, and treats absent sour
     try t.expect(!checked.results[0].review.complete and !checked.results[1].review.complete);
     try t.expect(std.mem.indexOf(u8, checked.summary, "could not resolve 1") != null);
     try t.expectError(error.InvalidSynthesis, verify(a, "{\"summary\":\"Dropped claims\",\"assessments\":[]}", results, source, "", &.{}));
+}
+
+test "synthesis replaces a bad display summary after checking every disposition" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const finding: Finding = .{ .path = "queue.zig", .line = 2, .severity = .P2, .body = "Retry drops the pending item." };
+    const results: []const core.ReviewerResult = &.{.{
+        .engine = .codex,
+        .review = .{ .complete = true, .summary = "", .findings = &.{finding}, .existing_open_findings = &.{} },
+    }};
+    const source = "diff --git a/queue.zig b/queue.zig\n-worker.notify();\n+return pending.pop();";
+    const assessment: Assessment = .{
+        .claim = 0,
+        .disposition = .verified,
+        .reason = "Retry pops a pending item before notifying the worker.",
+        .source_quote = "return pending.pop()",
+        .same_root_as = null,
+    };
+    const verbose_summary: [301]u8 = @splat('x');
+    var judgments: Judgments = .{ .summary = &verbose_summary, .assessments = &.{assessment} };
+    const raw = try io.json(a, judgments);
+    const checked = try verify(a, raw, results, source, "", &.{});
+    try t.expectEqualStrings("The pinned source supports the verified findings.", checked.summary);
+    try t.expectEqualSlices(Finding, &.{finding}, checked.results[0].review.findings);
+    try t.expect(checked.results[0].review.complete);
+    try t.expectError(error.InvalidSynthesis, verify(a, raw, results, "", "", &.{}));
+    judgments.summary = "Provider display summary.";
+    const normal = try verify(a, try io.json(a, judgments), results, source, "", &.{});
+    try t.expectEqualStrings(judgments.summary, normal.summary);
+
+    var other = assessment;
+    other.disposition = .refuted;
+    judgments.summary = "\x01";
+    judgments.assessments = &.{other};
+    const refuted = try verify(a, try io.json(a, judgments), results, source, "", &.{});
+    try t.expectEqualStrings("No new findings remained after verification against the pinned source.", refuted.summary);
+    try t.expectEqual(@as(usize, 0), refuted.results[0].review.findings.len);
+    try t.expect(refuted.results[0].review.complete);
+
+    other.disposition = .unresolved;
+    other.source_quote = null;
+    judgments.assessments = &.{other};
+    const unresolved = try verify(a, try io.json(a, judgments), results, source, "", &.{});
+    try t.expect(std.mem.indexOf(u8, unresolved.summary, "could not resolve 1") != null);
+    try t.expect(!unresolved.results[0].review.complete);
+
+    other = assessment;
+    other.disposition = .duplicate;
+    other.same_root_as = 0;
+    judgments.assessments = &.{other};
+    try t.expectError(error.InvalidSynthesis, verify(a, try io.json(a, judgments), results, source, "", &.{}));
+    var two_claims = results[0];
+    two_claims.review.findings = &.{ finding, finding };
+    var refuted_root = assessment;
+    refuted_root.disposition = .refuted;
+    other.claim = 1;
+    judgments.assessments = &.{ refuted_root, other };
+    try t.expectError(error.InvalidSynthesis, verify(a, try io.json(a, judgments), &.{two_claims}, source, "", &.{}));
+
+    try t.expectError(error.InvalidSynthesis, verify(a, "{\"summary\":\"\",\"assessments\":[]}", &.{}, source, "", &.{}));
+    const assessments = try io.json(a, &.{assessment});
+    const wrong_type = try io.fmt(a, "{{\"summary\":null,\"assessments\":{s}}}", .{assessments});
+    const missing = try io.fmt(a, "{{\"assessments\":{s}}}", .{assessments});
+    try t.expectError(error.InvalidSynthesis, verify(a, wrong_type, results, source, "", &.{}));
+    try t.expectError(error.InvalidSynthesis, verify(a, missing, results, source, "", &.{}));
 }
 
 test "synthesis only uses current registry lines as current evidence" {
