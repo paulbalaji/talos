@@ -47,6 +47,13 @@ fn unavailable(err: anyerror) bool {
     };
 }
 
+fn providerFailed(err: anyerror) bool {
+    return switch (err) {
+        error.CodexFailed, error.ClaudeFailed, error.KimiFailed, error.ReviewerTimedOut => true,
+        else => false,
+    };
+}
+
 fn appliedDecision(plan: Plan, progress: core.RouteProgress) routing.Decision {
     if (progress.all_models) return routing.all_lenses;
     if (plan.repo.routing_mode != .adaptive or !plan.prepared.options.allowRouting()) return .{};
@@ -423,6 +430,7 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
 fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress, applied: routing.Decision, context: []const u8, required: usize) !?anyerror {
     const parallel = applied.depth == .multi and supportsParallel(@TypeOf(reviewer));
     var tried: u8 = 0;
+    var provider_failure: ?anyerror = null;
     while (progress.results.len < required and reviewer.starts() < plan.start_limit) {
         const remaining = @min(required - progress.results.len, plan.start_limit - reviewer.starts());
         const slots = if (parallel) remaining else 1;
@@ -451,7 +459,11 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
         var failure: ?anyerror = null;
         for (requests[0..count], responses[0..count]) |request, response| {
             const raw = response catch |err| {
-                if (!unavailable(err)) failure = failure orelse err;
+                if (providerFailed(err)) {
+                    provider_failure = provider_failure orelse err;
+                } else if (!unavailable(err)) {
+                    failure = failure orelse err;
+                }
                 continue;
             };
             const result = core.parseReview(a, raw) catch {
@@ -466,7 +478,7 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
         }
         if (failure != null) return failure;
     }
-    return null;
+    return if (progress.results.len < required) provider_failure else null;
 }
 
 fn supportsParallel(comptime T: type) bool {
@@ -592,16 +604,24 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
     }
 
     // Choose an unused provider first when one is authorized and available.
+    var provider_failure: ?anyerror = null;
     for ([_]bool{ false, true }) |already_reviewed| {
         for (plan.providers) |engine| {
             const bit = core.providerBit(engine);
             if (progress.rejected_synthesizers & bit != 0 or hasProvider(progress.results, engine) != already_reviewed or !reviewer.available(engine)) continue;
-            if (reviewer.starts() >= plan.start_limit) return;
+            if (reviewer.starts() >= plan.start_limit) {
+                outcome.failure = provider_failure;
+                return;
+            }
             var timer = try io.Timer.start();
             const response = reviewer.routeReview(engine, null, workflow.synthesis_schema, prompt);
             progress.review_ms +|= timer.read() / std.time.ns_per_ms;
             const raw = response catch |err| {
                 if (unavailable(err)) continue;
+                if (providerFailed(err)) {
+                    provider_failure = provider_failure orelse err;
+                    continue;
+                }
                 outcome.failure = err;
                 return;
             };
@@ -624,7 +644,7 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
         outcome.review_results = limited.results;
         outcome.synthesis_summary = limited.summary;
         outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
-    }
+    } else outcome.failure = provider_failure;
 }
 
 fn screen(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress) !void {
@@ -727,6 +747,8 @@ const MockReviewer = struct {
     completion_output: ?[]const u8 = null,
     repeat_request: bool = false,
     malformed_engine: ?core.Engine = null,
+    failed_engine: ?core.Engine = null,
+    failed_synthesizer: ?core.Engine = null,
     invalid_synthesizers: u8 = 0,
     synthesis_output: []const u8 = verified_singleton,
 
@@ -749,8 +771,11 @@ const MockReviewer = struct {
             return if (self.screen_enabled) self.screen_output orelse light_screen else "malformed";
         }
         try std.testing.expect(!std.mem.containsAtLeast(u8, prompt, 1, "Choose review fidelity"));
-        if (std.mem.eql(u8, schema, workflow.synthesis_schema))
+        if (std.mem.eql(u8, schema, workflow.synthesis_schema)) {
+            if (self.failed_synthesizer == engine) return error.KimiFailed;
             return if (self.invalid_synthesizers & core.providerBit(engine) != 0) "{}" else self.synthesis_output;
+        }
+        if (self.failed_engine == engine) return error.CodexFailed;
         if (self.malformed_engine == engine) return "{}";
         if (std.mem.indexOf(u8, prompt, completion_instructions) != null) {
             if (self.completion_output) |reply| return reply;
@@ -1372,6 +1397,66 @@ test "multi review checkpoints the synthesis start and prefers a distinct provid
     try t.expectEqual(@as(?core.Engine, .kimi), consolidated.report.?.synthesis_provider);
     try t.expectEqual(@as(usize, 1), consolidated.review_results.?[0].review.findings.len);
     try t.expectEqualStrings("Retry can lose the pending item.", consolidated.synthesis_summary.?);
+}
+
+test "an ordinary provider failure tries a configured fallback within the start limit" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plan = sample_plan;
+    plan.providers = &.{ .codex, .claude, .kimi };
+    plan.repo.fallback_engines = &.{ .claude, .kimi };
+    plan.screen = .{ .floor = .{ .depth = .multi, .security = true }, .ask_model = false };
+
+    var enough: MockReviewer = .{ .failed_engine = .codex };
+    const finished = try run(a, &enough, plan);
+    try t.expectEqualSlices(core.Engine, &.{ .codex, .claude, .kimi }, enough.calls[0..enough.count]);
+    try t.expect(finished.failure == null);
+    try t.expectEqualSlices(core.Engine, &.{ .claude, .kimi }, finished.report.?.providers);
+
+    plan.start_limit = 2;
+    var bounded: MockReviewer = .{ .failed_engine = .codex };
+    const failed = try run(a, &bounded, plan);
+    try t.expectEqual(error.CodexFailed, failed.failure.?);
+    try t.expectEqualSlices(core.Engine, &.{ .codex, .claude }, bounded.calls[0..bounded.count]);
+    try t.expectEqual(@as(usize, 1), failed.progress.results.len);
+    try t.expectEqual(core.Engine.claude, failed.progress.results[0].engine);
+
+    plan.progress = failed.progress;
+    var resumed: MockReviewer = .{};
+    const complete = try run(a, &resumed, plan);
+    try t.expectEqualSlices(core.Engine, &.{.codex}, resumed.calls[0..resumed.count]);
+    try t.expect(complete.report != null and complete.failure == null);
+}
+
+test "synthesis can survive an ordinary failure without rerunning completed lenses" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plan = sample_plan;
+    plan.providers = &.{ .codex, .claude, .kimi };
+    plan.repo.fallback_engines = &.{ .claude, .kimi };
+    plan.screen = .{ .floor = .{ .depth = .multi, .security = true }, .ask_model = false };
+    plan.prepared.snap.evidence = "return pending.pop();";
+    plan.start_limit = 4;
+
+    var reviewer: MockReviewer = .{ .singleton = true, .failed_synthesizer = .kimi };
+    const finished = try run(a, &reviewer, plan);
+    try t.expectEqualSlices(core.Engine, &.{ .codex, .claude, .kimi, .codex }, reviewer.calls[0..reviewer.count]);
+    try t.expect(finished.failure == null);
+    try t.expectEqualSlices(core.Engine, &.{ .codex, .claude }, finished.report.?.providers);
+    try t.expectEqual(@as(?core.Engine, .codex), finished.report.?.synthesis_provider);
+    try t.expectEqual(@as(usize, 1), finished.review_results.?[0].review.findings.len);
+
+    plan.start_limit = 3;
+    var bounded: MockReviewer = .{ .singleton = true, .failed_synthesizer = .kimi };
+    const pending = try run(a, &bounded, plan);
+    try t.expectEqualSlices(core.Engine, &.{ .codex, .claude, .kimi }, bounded.calls[0..bounded.count]);
+    try t.expectEqual(error.KimiFailed, pending.failure.?);
+    try t.expect(pending.report == null);
+    try t.expectEqual(@as(usize, 2), pending.progress.results.len);
 }
 
 test "malformed synthesis falls through across ticks without rerunning review passes" {
