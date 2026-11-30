@@ -18,7 +18,7 @@ pub const Decision = struct {
 
     pub fn merge(self: Decision, other: Decision) Decision {
         return .{
-            .depth = @enumFromInt(@max(@intFromEnum(self.depth), @intFromEnum(other.depth))),
+            .depth = @fromBackingInt(@intCast(@max(@backingInt(self.depth), @backingInt(other.depth)))),
             .performance = self.performance or other.performance,
             .reliability = self.reliability or other.reliability,
             .security = self.security or other.security,
@@ -75,7 +75,7 @@ test "production message verification changes escalate but docs and tests do not
 const authority_risk: Decision = .{ .depth = .multi, .security = true, .reliability = true };
 
 fn contains(path: []const u8, part: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(path, part) != null;
+    return std.ascii.findIgnoreCase(path, part) != null;
 }
 
 fn pathRisk(path: []const u8) Decision {

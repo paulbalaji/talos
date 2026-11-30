@@ -16,25 +16,26 @@ jobs:
         include:
           - os: ubuntu-24.04
             zig_target: x86_64-linux
-            zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+            zig_sha256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
           - os: macos-15
             zig_target: aarch64-macos
-            zig_sha256: 3cc2bab367e185cdfb27501c4b30b1b0653c28d9f73df8dc91488e66ece5fa6b
+            zig_sha256: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Zig
         id: zig
         env:
+          ZIG_VERSION: 0.17.1
           ZIG_TARGET: ${{ matrix.zig_target }}
           ZIG_SHA256: ${{ matrix.zig_sha256 }}
         run: |
-          distribution="zig-$ZIG_TARGET-0.15.2"
+          distribution="zig-$ZIG_TARGET-$ZIG_VERSION"
           cd "$RUNNER_TEMP"
           if ! curl --fail --silent --show-error --location --connect-timeout 10 --max-time 40 \
-            "https://ziglang.org/download/0.15.2/$distribution.tar.xz" --output zig.tar.xz; then
+            "https://ziglang.org/download/$ZIG_VERSION/$distribution.tar.xz" --output zig.tar.xz; then
             curl --fail --silent --show-error --location --connect-timeout 10 --max-time 60 \
               "https://zigmirror.com/$distribution.tar.xz" --output zig.tar.xz
           fi
@@ -59,14 +60,14 @@ jobs:
         run: zig build test --summary all
       - name: Build
         run: |
-          zig build -Doptimize=ReleaseSafe
+          zig build -Doptimize=safe
           zig-out/bin/talos --help
 
   conventions:
     name: Commit conventions
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -111,7 +112,7 @@ jobs:
     name: Secret scan
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false

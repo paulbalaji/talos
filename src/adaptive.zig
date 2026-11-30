@@ -426,7 +426,7 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
     while (progress.results.len < required and reviewer.starts() < plan.start_limit) {
         const remaining = @min(required - progress.results.len, plan.start_limit - reviewer.starts());
         const slots = if (parallel) remaining else 1;
-        var occupied: std.StaticBitSet(core.engine_count) = .initEmpty();
+        var occupied: std.StaticBitSet(core.engine_count) = .empty;
         for (progress.results, 0..) |pass, index| occupied.set(pass.lens_index orelse index);
         var requests: [core.engine_count]FullPass = undefined;
         var count: usize = 0;
@@ -444,7 +444,7 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
         }
         if (count == 0) break;
         var responses: [core.engine_count]anyerror![]const u8 = undefined;
-        var timer = try std.time.Timer.start();
+        var timer = try io.Timer.start();
         try runPasses(reviewer, requests[0..count], responses[0..count]);
         progress.review_ms +|= timer.read() / std.time.ns_per_ms;
 
@@ -454,12 +454,9 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
                 if (!unavailable(err)) failure = failure orelse err;
                 continue;
             };
-            const result = core.parseReview(a, raw) catch |err| switch (err) {
-                error.InvalidReview => {
-                    progress.malformed_reviewers |= core.providerBit(request.engine);
-                    continue;
-                },
-                else => return err,
+            const result = core.parseReview(a, raw) catch {
+                progress.malformed_reviewers |= core.providerBit(request.engine);
+                continue;
             };
             progress.results = try std.mem.concat(a, core.ReviewerResult, &.{ progress.results, &.{.{
                 .engine = request.engine,
@@ -542,7 +539,7 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
     }
     if (count != 0) {
         var responses: [core.engine_count]anyerror![]const u8 = undefined;
-        var timer = try std.time.Timer.start();
+        var timer = try io.Timer.start();
         try runPasses(reviewer, requests[0..count], responses[0..count]);
         progress.review_ms +|= timer.read() / std.time.ns_per_ms;
         for (recipients[0..count], responses[0..count]) |recipient, response| {
@@ -600,7 +597,7 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
             const bit = core.providerBit(engine);
             if (progress.rejected_synthesizers & bit != 0 or hasProvider(progress.results, engine) != already_reviewed or !reviewer.available(engine)) continue;
             if (reviewer.starts() >= plan.start_limit) return;
-            var timer = try std.time.Timer.start();
+            var timer = try io.Timer.start();
             const response = reviewer.routeReview(engine, null, workflow.synthesis_schema, prompt);
             progress.review_ms +|= timer.read() / std.time.ns_per_ms;
             const raw = response catch |err| {
@@ -645,7 +642,7 @@ fn screen(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress)
             if (reviewer.starts() >= plan.start_limit) break;
             const model = plan.repo.lightModel(engine) orelse continue;
             if (!reviewer.available(engine)) continue;
-            var timer = try std.time.Timer.start();
+            var timer = try io.Timer.start();
             const raw = reviewer.routeReview(engine, model, core.screen_schema, prompt) catch |err| {
                 progress.screen_ms +|= timer.read() / std.time.ns_per_ms;
                 if (err == error.ReviewerBusy) busy = true;

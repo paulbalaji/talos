@@ -141,10 +141,10 @@ test "authoring an exact replacement changes one file in a bare Git tree" {
     defer arena.deinit();
     const a = arena.allocator();
     const sandbox = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(sandbox) catch {};
-    var directory = try std.fs.openDirAbsolute(sandbox, .{});
-    defer directory.close();
-    var env = std.process.EnvMap.init(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), sandbox) catch {};
+    const directory = try std.Io.Dir.openDirAbsolute(io.system(), sandbox, .{});
+    defer directory.close(io.system());
+    var env = std.process.Environ.Map.init(a);
     try env.put("PATH", "/usr/bin:/bin");
     try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
     try env.put("GIT_CONFIG_SYSTEM", "/dev/null");

@@ -1,12 +1,45 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const c = @cImport({
-    @cInclude("unistd.h");
-    @cInclude("stdlib.h");
-    @cInclude("sys/wait.h");
-    @cInclude("signal.h");
-    @cInclude("errno.h");
-});
+const c = std.c;
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
+
+pub var process_io: std.Io = undefined;
+
+pub fn system() std.Io {
+    return if (builtin.is_test) std.testing.io else process_io;
+}
+
+pub fn timestamp() i64 {
+    return std.Io.Clock.real.now(system()).toSeconds();
+}
+
+pub fn sleep(ns: u64) void {
+    std.Io.sleep(system(), .fromNanoseconds(ns), .awake) catch unreachable;
+}
+
+pub const Timer = struct {
+    pub const clock: std.Io.Clock = if (builtin.os.tag == .linux) .boot else .awake;
+
+    started: std.Io.Timestamp,
+
+    pub fn start() !Timer {
+        return .{ .started = clock.now(system()) };
+    }
+
+    pub fn read(self: *const Timer) u64 {
+        return @intCast(@max(0, self.started.untilNow(system(), clock).nanoseconds));
+    }
+
+    pub fn reset(self: *Timer) void {
+        self.started = clock.now(system());
+    }
+};
+
+pub fn repeat(comptime pattern: []const u8, comptime count: usize) *const [pattern.len * count]u8 {
+    const repeated: [count][pattern.len]u8 = @splat(pattern[0..pattern.len].*);
+    const bytes: [pattern.len * count]u8 = @bitCast(repeated);
+    return &bytes;
+}
 
 pub const A = std.mem.Allocator;
 pub const eq = std.mem.eql;
@@ -14,22 +47,22 @@ pub const trim = std.mem.trim;
 const output_limit = 32 * 1024 * 1024;
 const output_check_ns = 50 * std.time.ns_per_ms;
 
-fn commandInstant() !std.time.Instant {
-    // Remote requests and subprocess leases age while the Mac sleeps.
-    if (builtin.os.tag == .macos) return .{ .timestamp = try std.posix.clock_gettime(.MONOTONIC_RAW) };
-    return std.time.Instant.now();
+fn commandInstant() std.Io.Timestamp {
+    // Remote requests and subprocess leases age while the system sleeps.
+    return std.Io.Clock.boot.now(system());
 }
 
 // Wake on child exit while still checking output growth and the deadline
 // on a timer. Kernels without exit notification use the regular poll loop.
 const ExitWatch = struct {
-    fd: std.posix.fd_t,
+    fd: c.fd_t,
 
     fn open(pid: c_int) ?ExitWatch {
         switch (builtin.os.tag) {
             .macos => {
-                const fd = std.posix.kqueue() catch return null;
-                const event: std.posix.Kevent = .{
+                const fd = c.kqueue();
+                if (fd < 0) return null;
+                const event: c.Kevent = .{
                     .ident = @intCast(pid),
                     .filter = std.c.EVFILT.PROC,
                     .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
@@ -37,15 +70,15 @@ const ExitWatch = struct {
                     .data = 0,
                     .udata = 0,
                 };
-                _ = std.posix.kevent(fd, &.{event}, &.{}, null) catch {
-                    std.posix.close(fd);
+                if (c.kevent(fd, &.{event}, 1, &.{}, 0, null) < 0) {
+                    _ = c.close(fd);
                     return null;
-                };
+                }
                 return .{ .fd = fd };
             },
             .linux => {
                 const result = std.os.linux.pidfd_open(pid, 0);
-                if (std.os.linux.E.init(result) != .SUCCESS) return null;
+                if (std.os.linux.errno(result) != .SUCCESS) return null;
                 return .{ .fd = @intCast(result) };
             },
             else => return null,
@@ -54,16 +87,14 @@ const ExitWatch = struct {
 
     fn wait(self: ExitWatch, ns: u64) void {
         // Both kqueue descriptors and pidfds are readable when the child exits.
-        var fds = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        var fds = [_]c.pollfd{.{ .fd = self.fd, .events = c.POLL.IN, .revents = 0 }};
         const ms = (ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
-        _ = std.posix.poll(&fds, @intCast(ms)) catch {
-            std.Thread.sleep(ns);
-        };
+        if (c.poll(&fds, 1, @intCast(ms)) < 0) sleep(ns);
     }
 };
 
 pub fn fmt(a: A, comptime pattern: []const u8, args: anytype) ![]const u8 {
-    return std.fmt.allocPrint(a, pattern, args);
+    return a.print(pattern, args);
 }
 
 pub fn json(a: A, value: anytype) ![]const u8 {
@@ -75,50 +106,70 @@ pub fn parse(a: A, comptime T: type, input: []const u8) !T {
 }
 
 pub fn out(comptime pattern: []const u8, args: anytype) !void {
-    return print(std.fs.File.stdout(), pattern, args);
+    return print(std.Io.File.stdout(), pattern, args);
 }
 
-pub fn print(file: std.fs.File, comptime pattern: []const u8, args: anytype) !void {
+pub fn print(file: std.Io.File, comptime pattern: []const u8, args: anytype) !void {
     var buffer: [4096]u8 = undefined;
-    var writer = file.writerStreaming(&buffer);
+    var writer = file.writerStreaming(system(), &buffer);
     try writer.interface.print(pattern, args);
     try writer.interface.flush();
 }
 
 pub fn temp(a: A) ![:0]const u8 {
-    const template = try a.dupeZ(u8, "/tmp/talos-XXXXXX");
-    if (c.mkdtemp(template.ptr) == null) return error.TempDirectory;
+    const template = try a.dupeSentinel(u8, "/tmp/talos-XXXXXX", 0);
+    if (mkdtemp(template.ptr) == null) return error.TempDirectory;
     return template;
 }
 
 pub fn tempIn(a: A, path: []const u8) ![:0]const u8 {
     const template = try std.fs.path.joinZ(a, &.{ path, "pass-XXXXXX" });
-    if (c.mkdtemp(template.ptr) == null) return error.TempDirectory;
+    if (mkdtemp(template.ptr) == null) return error.TempDirectory;
     return template;
 }
 
-pub fn write(dir: std.fs.Dir, name: []const u8, data: []const u8) !void {
-    var file = try dir.atomicFile(name, .{ .mode = 0o600, .write_buffer = &.{} });
-    defer file.deinit();
-    try file.file_writer.file.writeAll(data);
+pub fn write(dir: std.Io.Dir, name: []const u8, data: []const u8) !void {
+    const io = system();
+    var file = try dir.createFileAtomic(io, name, .{ .permissions = .fromMode(0o600), .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, data);
     try commitWrite(&file);
 }
 
-pub fn writeJson(dir: std.fs.Dir, name: []const u8, value: anytype) !void {
+pub fn writeJson(dir: std.Io.Dir, name: []const u8, value: anytype) !void {
+    const io = system();
+    var file = try dir.createFileAtomic(io, name, .{ .permissions = .fromMode(0o600), .replace = true });
+    defer file.deinit(io);
     var buffer: [4096]u8 = undefined;
-    var file = try dir.atomicFile(name, .{ .mode = 0o600, .write_buffer = &buffer });
-    defer file.deinit();
-    std.json.Stringify.value(value, .{}, &file.file_writer.interface) catch
-        return file.file_writer.err orelse error.WriteFailed;
+    var writer = file.file.writerStreaming(io, &buffer);
+    std.json.Stringify.value(value, .{}, &writer.interface) catch return writer.err orelse error.WriteFailed;
+    try writer.interface.flush();
     try commitWrite(&file);
 }
 
-fn commitWrite(file: *std.fs.AtomicFile) !void {
-    try file.flush();
-    try file.file_writer.file.sync();
-    try file.renameIntoPlace();
+fn commitWrite(file: *std.Io.File.Atomic) !void {
+    const io = system();
+    try file.file.sync(io);
+    try file.replace(io);
     // macOS filesystems can reject fsync on directory handles.
-    _ = c.fsync(file.dir.fd);
+    _ = c.fsync(file.dir.handle);
+}
+
+pub fn readFile(dir: std.Io.Dir, a: A, name: []const u8, limit: usize) ![]u8 {
+    const file = try dir.openFile(system(), name, .{});
+    defer file.close(system());
+    return readFileOutput(file, a, limit);
+}
+
+pub fn readFileOutput(file: std.Io.File, a: A, limit: usize) ![]u8 {
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(system(), &buffer);
+    const bytes = try reader.interface.allocRemaining(a, .limited(limit +| 1));
+    if (bytes.len > limit) {
+        a.free(bytes);
+        return error.StreamTooLong;
+    }
+    return bytes;
 }
 
 test "streamed JSON preserves bytes and atomically replaces private files" {
@@ -126,27 +177,30 @@ test "streamed JSON preserves bytes and atomically replaces private files" {
     const a = t.allocator;
     var temporary = t.tmpDir(.{});
     defer temporary.cleanup();
-    const payload = .{ .text = "quoted \"value\"\n" ** 768, .complete = true };
+    const payload = .{ .text = repeat("quoted \"value\"\n", 768), .complete = true };
     const expected = try json(a, payload);
     defer a.free(expected);
 
     try write(temporary.dir, "state.json", "previous");
     try writeJson(temporary.dir, "state.json", payload);
-    const written = try temporary.dir.readFileAlloc(a, "state.json", expected.len);
+    const written_file = try temporary.dir.openFile(system(), "state.json", .{});
+    defer written_file.close(system());
+    const written = try readFileOutput(written_file, a, expected.len);
     defer a.free(written);
+    try t.expectError(error.StreamTooLong, readFileOutput(written_file, a, expected.len - 1));
     try t.expectEqualStrings(expected, written);
-    const stat = try temporary.dir.statFile("state.json");
-    try t.expectEqual(@as(std.fs.File.Mode, 0o600), stat.mode & 0o777);
+    const stat = try temporary.dir.statFile(system(), "state.json", .{});
+    try t.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
 
     const Incomplete = struct {
         pub fn jsonStringify(_: @This(), writer: anytype) !void {
             try writer.beginArray();
-            try writer.write("partial" ** 1000);
+            try writer.write(repeat("partial", 1000));
             return error.WriteFailed;
         }
     };
     try t.expectError(error.WriteFailed, writeJson(temporary.dir, "state.json", Incomplete{}));
-    const retained = try temporary.dir.readFileAlloc(a, "state.json", expected.len);
+    const retained = try readFile(temporary.dir, a, "state.json", expected.len);
     defer a.free(retained);
     try t.expectEqualStrings(expected, retained);
 }
@@ -154,14 +208,14 @@ test "streamed JSON preserves bytes and atomically replaces private files" {
 pub fn executable(a: A, path: []const u8, name: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, name, '/') != null) {
         if (!std.fs.path.isAbsolute(name)) return error.ExecutableMustBeAbsolute;
-        if (c.access(try a.dupeZ(u8, name), c.X_OK) != 0) return error.ExecutableNotFound;
+        if (c.access(try a.dupeSentinel(u8, name, 0), c.X_OK) != 0) return error.ExecutableNotFound;
         return name;
     }
     var dirs = std.mem.splitScalar(u8, path, ':');
     while (dirs.next()) |dir| {
         if (!std.fs.path.isAbsolute(dir)) continue;
         const file = try std.fs.path.join(a, &.{ dir, name });
-        if (c.access(try a.dupeZ(u8, file), c.X_OK) == 0) return file;
+        if (c.access(try a.dupeSentinel(u8, file, 0), c.X_OK) == 0) return file;
     }
     std.log.err("executable not found on PATH: {s}", .{name});
     return error.ExecutableNotFound;
@@ -217,22 +271,22 @@ pub fn claudeRateLimit(a: A, output: []const u8) bool {
 
 pub const FailureOutput = struct {
     context: *anyopaque,
-    observe: *const fn (*anyopaque, std.fs.File) void,
+    observe: *const fn (*anyopaque, std.Io.File) void,
 };
 
 pub const Command = struct {
     a: A,
-    env: *const std.process.EnvMap,
+    env: *const std.process.Environ.Map,
     cwd: [:0]const u8,
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
     transport: ?Transport = null,
     failure_stdout: ?FailureOutput = null,
 
     // Unlinked files bound memory usage and avoid stdin/stdout pipe deadlocks.
-    fn stream(self: Command, name: []const u8) !std.fs.File {
-        const file = try self.dir.createFile(name, .{ .read = true, .exclusive = true, .mode = 0o600 });
-        errdefer file.close();
-        try self.dir.deleteFile(name);
+    fn stream(self: Command, name: []const u8) !std.Io.File {
+        const file = try self.dir.createFile(system(), name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+        errdefer file.close(system());
+        try self.dir.deleteFile(system(), name);
         return file;
     }
 
@@ -245,88 +299,83 @@ pub const Command = struct {
             a.free(argv);
         }
         for (args, argv) |arg, *ptr| {
-            ptr.* = try a.dupeZ(u8, arg);
+            ptr.* = try a.dupeSentinel(u8, arg, 0);
             initialized += 1;
         }
-        const envp = try std.process.createNullDelimitedEnvMap(a, self.env);
-        defer {
-            for (envp) |entry| a.free(std.mem.span(entry.?));
-            a.free(envp);
-        }
+        const envp = try self.env.createPosixBlock(a, .{});
+        defer envp.deinit(a);
         const stdin = try self.stream("stdin");
-        defer stdin.close();
+        defer stdin.close(system());
         const stdout = try self.stream("stdout");
-        defer stdout.close();
+        defer stdout.close(system());
         // The subprocess cleanup below runs first, so an observer can safely
         // extract a terminal protocol event from an otherwise failed run.
         errdefer if (self.failure_stdout) |observer| observer.observe(observer.context, stdout);
         const stderr = try self.stream("stderr");
-        defer stderr.close();
-        try stdin.writeAll(input);
-        try stdin.seekTo(0);
+        defer stderr.close(system());
+        try stdin.writePositionalAll(system(), input, 0);
 
-        const started = try commandInstant();
+        const started = commandInstant();
         const pid = c.fork();
         if (pid < 0) return error.SpawnFailed;
         if (pid == 0) {
-            // The parent can establish this group first. On macOS the
-            // child's redundant setpgid can then return EPERM.
-            if ((c.setpgid(0, 0) != 0 and c.getpgrp() != c.getpid()) or c.chdir(self.cwd) != 0 or
+            while (c.setpgid(0, 0) != 0) if (std.posix.errno(-1) != .INTR) c._exit(126);
+            if (c.chdir(self.cwd) != 0 or
                 c.dup2(stdin.handle, 0) < 0 or c.dup2(stdout.handle, 1) < 0 or
                 c.dup2(stderr.handle, 2) < 0) c._exit(126);
-            _ = c.execve(argv[0].?, @ptrCast(argv.ptr), @ptrCast(envp.ptr));
+            _ = c.execve(argv[0].?, argv.ptr, envp.slice.ptr);
             c._exit(127);
         }
-        _ = c.setpgid(pid, pid);
         const watch = ExitWatch.open(pid);
-        defer if (watch) |event| std.posix.close(event.fd);
+        defer if (watch) |event| {
+            _ = c.close(event.fd);
+        };
         var status: c_int = 0;
         var reaped = false;
         defer {
-            _ = c.kill(-pid, c.SIGKILL);
+            // The leader might still be setting up its group on early failure.
+            if (!reaped) _ = c.kill(pid, .KILL);
+            _ = c.kill(-pid, .KILL);
             if (!reaped) {
-                _ = c.kill(pid, c.SIGKILL);
                 while (c.waitpid(pid, &status, 0) < 0 and std.posix.errno(-1) == .INTR) {}
             }
         }
         const deadline = @as(u64, seconds) * std.time.ns_per_s;
         while (true) {
-            const result = c.waitpid(pid, &status, c.WNOHANG);
+            const result = c.waitpid(pid, &status, c.W.NOHANG);
             if (result == pid) {
                 reaped = true;
                 break;
             }
             if (result < 0 and std.posix.errno(-1) != .INTR) return error.WaitFailed;
-            const now = try commandInstant();
-            const elapsed = if (now.order(started) == .lt) 0 else now.since(started);
+            const now = commandInstant();
+            const elapsed = @as(u64, @intCast(@max(0, started.durationTo(now).nanoseconds)));
             if (elapsed >= deadline) return error.SubprocessTimeout;
-            if (try stdout.getEndPos() > output_limit or try stderr.getEndPos() > output_limit)
+            if (try stdout.length(system()) > output_limit or try stderr.length(system()) > output_limit)
                 return error.SubprocessOutputLimit;
             const duration = @min(output_check_ns, deadline - elapsed);
-            if (watch) |event| event.wait(duration) else std.Thread.sleep(duration);
+            if (watch) |event| event.wait(duration) else sleep(duration);
         }
         // The wrappers identify the failed step. Child diagnostics can contain credentials or PR text.
         if (status != 0) {
             if (self.transport) |transport| {
                 // Read only the tail and discard the diagnostic after classification.
                 var tail: [8192]u8 = undefined;
-                const size = stderr.getEndPos() catch 0;
+                const size = stderr.length(system()) catch 0;
                 const offset = size -| tail.len;
-                const count = stderr.preadAll(&tail, offset) catch 0;
+                const count = stderr.readPositionalAll(system(), &tail, offset) catch 0;
                 if (transport.rateLimit(tail[0..count])) |err| return err;
-                if (transport == .claude and (stdout.getEndPos() catch 0) <= 256 * 1024) {
-                    try stdout.seekTo(0);
-                    const output = try stdout.readToEndAlloc(a, 256 * 1024);
+                if (transport == .claude and (stdout.length(system()) catch 0) <= 256 * 1024) {
+                    const output = try readFileOutput(stdout, a, 256 * 1024);
                     defer a.free(output);
                     if (claudeRateLimit(a, output)) return error.ClaudeRateLimited;
                 }
             }
             return error.SubprocessFailed;
         }
-        if (try stdout.getEndPos() > output_limit or try stderr.getEndPos() > output_limit)
+        if (try stdout.length(system()) > output_limit or try stderr.length(system()) > output_limit)
             return error.SubprocessOutputLimit;
-        try stdout.seekTo(0);
-        return stdout.readToEndAlloc(a, output_limit);
+        return readFileOutput(stdout, a, output_limit);
     }
 };
 
@@ -353,8 +402,32 @@ test "only a terminal Claude API error is a provider rate limit" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const cwd = try a.dupeZ(u8, try scratch.dir.realpathAlloc(a, "."));
-    const env = std.process.EnvMap.init(a);
+    const cwd = try scratch.dir.realPathFileAlloc(system(), ".", a);
+    const env = std.process.Environ.Map.init(a);
     const command: Command = .{ .a = a, .env = &env, .cwd = cwd, .dir = scratch.dir, .transport = .claude };
     try t.expectError(error.ClaudeRateLimited, command.run(&.{ "/bin/sh", "-c", "/bin/cat; exit 1" }, limited, 2));
+}
+
+test "command timeout kills descendants in its process group" {
+    const t = std.testing;
+    var scratch = t.tmpDir(.{});
+    defer scratch.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try scratch.dir.realPathFileAlloc(system(), ".", a);
+    const env = std.process.Environ.Map.init(a);
+    const command: Command = .{ .a = a, .env = &env, .cwd = cwd, .dir = scratch.dir };
+    const script =
+        \\(
+        \\    printf started > descendant-started
+        \\    /bin/sleep 1.25
+        \\    printf survived > descendant-survived
+        \\) &
+        \\wait
+    ;
+    try t.expectError(error.SubprocessTimeout, command.run(&.{ "/bin/sh", "-c", script }, "", 1));
+    try scratch.dir.access(system(), "descendant-started", .{});
+    sleep(500 * std.time.ns_per_ms);
+    try t.expectError(error.FileNotFound, scratch.dir.access(system(), "descendant-survived", .{}));
 }

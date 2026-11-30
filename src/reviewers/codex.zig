@@ -7,10 +7,10 @@ pub const auth_env = [_][]const u8{ "CODEX_HOME", "OPENAI_API_KEY" };
 pub const failure = error.CodexFailed;
 pub const default_model = "gpt-6.2-sol";
 
-pub fn configureEnv(_: *std.process.EnvMap, _: shared.Profile) !void {}
+pub fn configureEnv(_: *std.process.Environ.Map, _: shared.Profile) !void {}
 
 pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8) !shared.Invocation {
-    cmd.dir.deleteFile("result.json") catch |err| switch (err) {
+    cmd.dir.deleteFile(io.system(), "result.json") catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
@@ -39,7 +39,7 @@ pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt
 }
 
 pub fn result(cmd: io.Command, _: []const u8) ![]const u8 {
-    return cmd.dir.readFileAlloc(cmd.a, "result.json", 128 * 1024);
+    return io.readFile(cmd.dir, cmd.a, "result.json", 128 * 1024);
 }
 
 pub fn report(a: io.A, output: []const u8) shared.Report {

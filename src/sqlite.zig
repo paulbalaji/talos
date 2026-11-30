@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const io = @import("io.zig");
 
 const c = struct {
     const sqlite3 = opaque {};
@@ -48,12 +49,12 @@ const Api = struct {
     sqlite3_column_bytes: *const fn (*c.sqlite3_stmt, c_int) callconv(.c) c_int,
 };
 
-var api_mutex: std.Thread.Mutex = .{};
+var api_mutex: std.Io.Mutex = .init;
 var loaded_api: ?Api = null;
 
 fn systemApi() !*const Api {
-    api_mutex.lock();
-    defer api_mutex.unlock();
+    api_mutex.lockUncancelable(io.system());
+    defer api_mutex.unlock(io.system());
     if (loaded_api == null) {
         // The macOS SDK's SQLite link stub now requires arm64e. Load the system
         // library at runtime so the normal arm64 build works across SDKs.
@@ -65,8 +66,9 @@ fn systemApi() !*const Api {
         var lib = std.DynLib.open(path) catch return error.SQLiteUnavailable;
         errdefer lib.close();
         var api: Api = undefined;
-        inline for (@typeInfo(Api).@"struct".fields) |field| {
-            @field(api, field.name) = lib.lookup(field.type, field.name) orelse return error.SQLiteUnavailable;
+        const api_type = @typeInfo(Api).@"struct";
+        inline for (api_type.field_names, api_type.field_types) |name, Field| {
+            @field(api, name) = lib.lookup(Field, name) orelse return error.SQLiteUnavailable;
         }
         // Keep the system library open for the lifetime of the process.
         loaded_api = api;
@@ -141,17 +143,17 @@ pub const Db = struct {
     raw: *c.sqlite3,
     api: *const Api,
 
-    pub fn open(a: std.mem.Allocator, dir: std.fs.Dir) !Db {
-        const root = try dir.realpathAlloc(a, ".");
+    pub fn open(a: std.mem.Allocator, dir: std.Io.Dir) !Db {
+        const root = try dir.realPathFileAlloc(io.system(), ".", a);
         defer a.free(root);
         const path = try std.fs.path.joinZ(a, &.{ root, filename });
         defer a.free(path);
 
-        const file = dir.createFile(filename, .{ .mode = 0o600, .exclusive = true }) catch |err| switch (err) {
+        const file = dir.createFile(io.system(), filename, .{ .permissions = .fromMode(0o600), .exclusive = true }) catch |err| switch (err) {
             error.PathAlreadyExists => null,
             else => return err,
         };
-        if (file) |created| created.close();
+        if (file) |created| created.close(io.system());
 
         const api = try systemApi();
         var raw: ?*c.sqlite3 = null;

@@ -1,6 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const io = @import("io.zig");
 const posix = std.posix;
+const c = std.c;
 
 pub const filename = "launchd.log";
 const archive_prefix = filename ++ ".";
@@ -10,54 +12,80 @@ const max_age_ns = 30 * day_ns;
 const max_bytes = 10 * 1024 * 1024;
 const segment_bytes = 1024 * 1024;
 
-fn regularStat(dir: std.fs.Dir, name: []const u8) !?posix.Stat {
-    const stat = posix.fstatat(dir.fd, name, posix.AT.SYMLINK_NOFOLLOW) catch |err| switch (err) {
+fn regularStat(dir: std.Io.Dir, name: []const u8) !?std.Io.File.Stat {
+    const stat = dir.statFile(io.system(), name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
-    return if (stat.mode & posix.S.IFMT == posix.S.IFREG) stat else null;
+    return if (stat.kind == .file) stat else null;
 }
 
-fn writeArchive(dir: std.fs.Dir, name: []const u8, bytes: []const u8) !void {
-    const pending = try dir.createFile(staging_name, .{ .exclusive = true, .mode = 0o600 });
-    defer pending.close();
-    errdefer dir.deleteFile(staging_name) catch {};
-    try pending.writeAll(bytes);
-    try pending.sync();
-    try dir.rename(staging_name, name);
+const LogIdentity = struct {
+    inode: std.Io.File.INode,
+    device: if (builtin.os.tag == .linux) u64 else c.dev_t,
+};
+
+fn descriptorIdentity(file: std.Io.File) !LogIdentity {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var result: linux.Statx = undefined;
+        if (linux.errno(linux.statx(file.handle, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &result)) != .SUCCESS or
+            !result.mask.INO) return error.DiagnosticLogStatFailed;
+        return .{ .inode = result.ino, .device = (@as(u64, result.dev_major) << 32) | result.dev_minor };
+    }
+    var result: c.Stat = undefined;
+    if (c.fstat(file.handle, &result) != 0) return error.DiagnosticLogStatFailed;
+    return .{ .inode = result.ino, .device = result.dev };
 }
 
-fn rotate(a: io.A, dir: std.fs.Dir, now: i128) !void {
+fn seek(file: std.Io.File, offset: u64) !void {
+    if (c.lseek(file.handle, @intCast(offset), c.SEEK.SET) < 0) return error.DiagnosticLogSeekFailed;
+}
+
+fn writeArchive(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !void {
+    const pending = try dir.createFile(io.system(), staging_name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer pending.close(io.system());
+    errdefer dir.deleteFile(io.system(), staging_name) catch {};
+    try pending.writeStreamingAll(io.system(), bytes);
+    try pending.sync(io.system());
+    try dir.rename(staging_name, dir, name, io.system());
+}
+
+fn rotate(a: io.A, dir: std.Io.Dir, now: i128) !void {
     if (try regularStat(dir, filename) == null) return;
-    const fd = try posix.openat(dir.fd, filename, .{
+    const fd = try posix.openat(dir.handle, filename, .{
         .ACCMODE = .RDWR,
         .CLOEXEC = true,
         .NOFOLLOW = true,
         .NONBLOCK = true,
     }, 0);
-    const file: std.fs.File = .{ .handle = fd };
-    defer file.close();
-    const current = try posix.fstat(fd);
-    if (current.mode & posix.S.IFMT != posix.S.IFREG or current.nlink != 1) return;
-    const stat = std.fs.File.Stat.fromPosix(current);
-    const stderr = std.fs.File.stderr();
-    const inherited: ?posix.Stat = posix.fstat(stderr.handle) catch null;
-    const writes_log = if (inherited) |opened| opened.dev == current.dev and opened.ino == current.ino else false;
-    if (writes_log) try stderr.seekTo(stat.size);
-    if (stat.size == 0 or (stat.size < segment_bytes and @divFloor(stat.mtime, day_ns) >= @divFloor(now, day_ns))) return;
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io.system());
+    const stat = try file.stat(io.system());
+    if (stat.kind != .file or stat.nlink != 1) return;
+    const stderr = std.Io.File.stderr();
+    const writes_log = check: {
+        const inherited = descriptorIdentity(stderr) catch break :check false;
+        if (inherited.inode != stat.inode) break :check false;
+        const current = try descriptorIdentity(file);
+        break :check inherited.device == current.device;
+    };
+    if (writes_log) try seek(stderr, stat.size);
+    const mtime = stat.mtime.nanoseconds;
+    if (stat.size == 0 or (stat.size < segment_bytes and @divFloor(mtime, day_ns) >= @divFloor(now, day_ns))) return;
 
     const tail = try readTail(a, file, stat.size, @intCast(@min(stat.size, max_bytes)));
     defer a.free(tail);
     var name_buffer: [96]u8 = undefined;
     const archive = try std.fmt.bufPrint(&name_buffer, archive_prefix ++ "{d}.{x:0>16}", .{
         // Retrying an interrupted archive write uses the same destination.
-        stat.mtime, std.hash.Wyhash.hash(stat.size, tail),
+        mtime, std.hash.Wyhash.hash(stat.size, tail),
     });
     try writeArchive(dir, archive, tail);
     // launchd opens stderr before Talos obtains its lock. Preserve the inode
     // so an inherited descriptor continues writing to the active log.
-    try file.setEndPos(0);
-    if (writes_log) try stderr.seekTo(0);
+    try file.setLength(io.system(), 0);
+    if (writes_log) try seek(stderr, 0);
 }
 
 const Archive = struct {
@@ -90,43 +118,43 @@ fn archiveTime(name: []const u8) ?i128 {
     return std.fmt.parseInt(i128, time, 10) catch null;
 }
 
-fn readTail(a: io.A, file: std.fs.File, size: u64, bytes: usize) ![]u8 {
+fn readTail(a: io.A, file: std.Io.File, size: u64, bytes: usize) ![]u8 {
     const tail = try a.alloc(u8, bytes);
     errdefer a.free(tail);
-    if (try file.preadAll(tail, size - bytes) != bytes) return error.DiagnosticLogChanged;
+    if (try file.readPositionalAll(io.system(), tail, size - bytes) != bytes) return error.DiagnosticLogChanged;
     return tail;
 }
 
-fn keepTail(a: io.A, dir: std.fs.Dir, archive: Archive, bytes: usize) !void {
-    const fd = try posix.openat(dir.fd, archive.name, .{
+fn keepTail(a: io.A, dir: std.Io.Dir, archive: Archive, bytes: usize) !void {
+    const fd = try posix.openat(dir.handle, archive.name, .{
         .ACCMODE = .RDONLY,
         .CLOEXEC = true,
         .NOFOLLOW = true,
         .NONBLOCK = true,
     }, 0);
-    const file: std.fs.File = .{ .handle = fd };
-    defer file.close();
-    const stat = try file.stat();
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io.system());
+    const stat = try file.stat(io.system());
     if (stat.kind != .file or stat.size <= bytes) return;
     const tail = try readTail(a, file, stat.size, bytes);
     defer a.free(tail);
     try writeArchive(dir, archive.name, tail);
 }
 
-fn prune(a: io.A, dir: std.fs.Dir, now: i128, cap: u64) !void {
-    const active_size = if (try regularStat(dir, filename)) |stat| std.fs.File.Stat.fromPosix(stat).size else 0;
+fn prune(a: io.A, dir: std.Io.Dir, now: i128, cap: u64) !void {
+    const active_size = if (try regularStat(dir, filename)) |stat| stat.size else 0;
     var archives: std.ArrayList(Archive) = .empty;
     defer {
         for (archives.items) |archive| a.free(archive.name);
         archives.deinit(a);
     }
     var iter = dir.iterate();
-    while (try iter.next()) |entry| {
+    while (try iter.next(io.system())) |entry| {
         const time = archiveTime(entry.name) orelse continue;
         const stat = (try regularStat(dir, entry.name)) orelse continue;
         const name = try a.dupe(u8, entry.name);
         errdefer a.free(name);
-        try archives.append(a, .{ .name = name, .time = time, .size = std.fs.File.Stat.fromPosix(stat).size });
+        try archives.append(a, .{ .name = name, .time = time, .size = stat.size });
     }
     std.mem.sort(Archive, archives.items, {}, Archive.newestFirst);
     var remaining = cap -| active_size;
@@ -135,7 +163,7 @@ fn prune(a: io.A, dir: std.fs.Dir, now: i128, cap: u64) !void {
     var failure: ?anyerror = null;
     for (archives.items) |archive| {
         if (archive.time <= cutoff or remaining == 0) {
-            dir.deleteFile(archive.name) catch |err| {
+            dir.deleteFile(io.system(), archive.name) catch |err| {
                 if (err != error.FileNotFound and failure == null) failure = err;
             };
         } else if (archive.size > remaining) {
@@ -149,8 +177,8 @@ fn prune(a: io.A, dir: std.fs.Dir, now: i128, cap: u64) !void {
     if (failure) |err| return err;
 }
 
-pub fn maintain(a: io.A, dir: std.fs.Dir, now: i128) !void {
-    if (try regularStat(dir, staging_name) != null) try dir.deleteFile(staging_name);
+pub fn maintain(a: io.A, dir: std.Io.Dir, now: i128) !void {
+    if (try regularStat(dir, staging_name) != null) try dir.deleteFile(io.system(), staging_name);
     const rotation = rotate(a, dir, now);
     const pruning = prune(a, dir, now, max_bytes);
     try rotation;
@@ -161,25 +189,28 @@ test "rotation archives an earlier UTC day and keeps today's log in place" {
     const t = std.testing;
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const now = std.time.nanoTimestamp();
+    const now = std.Io.Clock.real.now(io.system()).nanoseconds;
     const yesterday = now - day_ns;
     try io.write(tmp.dir, filename, "old diagnostic");
     {
-        const file = try tmp.dir.openFile(filename, .{ .mode = .read_write });
-        defer file.close();
-        try file.updateTimes(yesterday, yesterday);
+        const file = try tmp.dir.openFile(io.system(), filename, .{ .mode = .read_write });
+        defer file.close(io.system());
+        try file.setTimestamps(io.system(), .{
+            .access_timestamp = .{ .new = .fromNanoseconds(@intCast(yesterday)) },
+            .modify_timestamp = .{ .new = .fromNanoseconds(@intCast(yesterday)) },
+        });
     }
-    const inode = (try tmp.dir.statFile(filename)).inode;
+    const inode = (try tmp.dir.statFile(io.system(), filename, .{})).inode;
     try rotate(t.allocator, tmp.dir, now);
-    const active = try tmp.dir.statFile(filename);
+    const active = try tmp.dir.statFile(io.system(), filename, .{});
     try t.expectEqual(inode, active.inode);
     try t.expectEqual(@as(u64, 0), active.size);
     var iter = tmp.dir.iterate();
     var archives: usize = 0;
-    while (try iter.next()) |entry| {
+    while (try iter.next(io.system())) |entry| {
         const time = archiveTime(entry.name) orelse continue;
         try t.expectEqual(yesterday, time);
-        const data = try tmp.dir.readFileAlloc(t.allocator, entry.name, 64);
+        const data = try tmp.dir.readFileAlloc(io.system(), entry.name, t.allocator, .limited(65));
         defer t.allocator.free(data);
         try t.expectEqualStrings("old diagnostic", data);
         archives += 1;
@@ -188,8 +219,8 @@ test "rotation archives an earlier UTC day and keeps today's log in place" {
     try io.write(tmp.dir, filename, "new diagnostic");
     try io.write(tmp.dir, staging_name, "interrupted archive");
     try maintain(t.allocator, tmp.dir, now);
-    try t.expectError(error.FileNotFound, tmp.dir.access(staging_name, .{}));
-    try tmp.dir.access(filename, .{});
+    try t.expectError(error.FileNotFound, tmp.dir.access(io.system(), staging_name, .{}));
+    try tmp.dir.access(io.system(), filename, .{});
 }
 
 test "pruning keeps the newest tail within the cap and only touches managed regular logs" {
@@ -211,15 +242,15 @@ test "pruning keeps the newest tail within the cap and only touches managed regu
     try io.write(tmp.dir, "launchd.log.custom", "operator archive");
     try io.write(tmp.dir, "launchd.log.01.0000000000000004", "operator archive");
     try io.write(tmp.dir, "launchd.log.1.000000000000000A", "operator archive");
-    try tmp.dir.symLink("state.json", "launchd.log.1.0000000000000004", .{});
+    try tmp.dir.symLink(io.system(), "state.json", "launchd.log.1.0000000000000004", .{});
     try prune(t.allocator, tmp.dir, now, 11);
-    try t.expectError(error.FileNotFound, tmp.dir.access(old, .{}));
-    const data = try tmp.dir.readFileAlloc(t.allocator, tail, 64);
+    try t.expectError(error.FileNotFound, tmp.dir.access(io.system(), old, .{}));
+    const data = try tmp.dir.readFileAlloc(io.system(), tail, t.allocator, .limited(65));
     defer t.allocator.free(data);
     try t.expectEqualStrings("XYZ", data);
     for ([_][]const u8{
         filename,                          fresh,                            "state.json",                     "launchd.log.custom",
         "launchd.log.01.0000000000000004", "launchd.log.1.000000000000000A", "launchd.log.1.0000000000000004",
     }) |name|
-        try tmp.dir.access(name, .{});
+        try tmp.dir.access(io.system(), name, .{});
 }

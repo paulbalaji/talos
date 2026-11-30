@@ -634,7 +634,7 @@ test "description-only rereview reuses a proven source plan and suppresses repea
             .merge_base = base,
             .evidence = evidence,
             .diff = .{ .patch = patch, .start = evidence.len - patch.len, .end = evidence.len },
-            .source_tree = "d" ** 40,
+            .source_tree = io.repeat("d", 40),
         },
     };
     var job: core.Job = .{ .number = 42, .head = head };
@@ -685,7 +685,7 @@ test "standalone thanks neither invalidates an approval nor wakes a finished rev
     var configured = repo;
     configured.approvals = true;
     const ack: core.Reply = .{ .author = .{ .login = "author" }, .body = "  Thank you!\n", .url = "ack" };
-    const conversation = [_]core.Reply{ack} ** 7;
+    const conversation = @as([7]core.Reply, @splat(ack));
     var fake: Fake = .{ .a = a, .result = clean, .comments = conversation[0..6], .late_comments = &conversation };
     var job: core.Job = .{ .number = fixture_pull.number, .head = head };
     const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
@@ -966,7 +966,7 @@ test "draft findings publish while clean draft approvals wait until ready" {
         .merge_base = base,
         .evidence = patch,
         .diff = .{ .patch = patch, .start = 0, .end = patch.len },
-        .source_tree = "d" ** 40,
+        .source_tree = io.repeat("d", 40),
     };
     var covered: Fake = .{ .a = a, .target = draft, .result = clean, .pinned_snapshot = pinned };
     var job: core.Job = .{ .number = 42, .head = head };
@@ -1030,14 +1030,14 @@ test "overflow source sections retain full diff coverage without claiming to ass
     configured.approvals = true;
     const header = "diff --git a/watch.rs b/watch.rs\n--- a/watch.rs\n+++ b/watch.rs\n";
     const other = "diff --git a/other.rs b/other.rs\n--- a/other.rs\n+++ b/other.rs\n";
-    const first = "@@ -1 +1 @@\n+" ++ "a" ** 22_000 ++ "\n";
-    const last = "@@ -20 +20 @@\n+" ++ "b" ** 50_000 ++ "\n";
+    const first = "@@ -1 +1 @@\n+" ++ io.repeat("a", 22_000) ++ "\n";
+    const last = "@@ -20 +20 @@\n+" ++ io.repeat("b", 50_000) ++ "\n";
     const prefix = "Merge-base diff:\n";
-    const replies = [_]core.Reply{.{
+    const replies: [17]core.Reply = @splat(.{
         .author = .{ .login = "reviewer" },
-        .body = "Complete thread context. " ++ "c" ** 2_270,
+        .body = "Complete thread context. " ++ io.repeat("c", 2_270),
         .url = "replies",
-    }} ** 17;
+    });
     const thread: core.Thread = .{ .id = "open-thread", .isResolved = false, .isOutdated = false, .path = "watch.rs", .line = 1, .replies = &replies };
     const ignored =
         \\{"complete":true,"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[{"id":"open-thread","reason":"An unsupported conclusion from a source-only pass."}]}
@@ -1190,7 +1190,7 @@ test "a bounded inline comment keeps the highest severity findings" {
             .severity = if (index == findings.len - 1) .P1 else .P3,
             .path = "src/watch.rs",
             .line = 20,
-            .body = try io.fmt(a, "Confirmed distinct defect {d}. " ++ "x" ** 3850, .{index}),
+            .body = try io.fmt(a, "Confirmed distinct defect {d}. " ++ io.repeat("x", 3850), .{index}),
         };
     }
     var first: core.Review = .{
@@ -1280,9 +1280,9 @@ test "restart reconciles an ambiguous post or failed readback without sending a 
     defer allocator.deinit();
     const a = allocator.allocator();
     const dir_path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(dir_path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), dir_path) catch {};
     var db = try store.Store.open(a, dir_path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
 
     for ([_]bool{ true, false }) |lose_response| {
         var entry = core.Entry{ .repo = repo };
@@ -1397,14 +1397,14 @@ test "a second process cannot acquire the watcher lock" {
     defer allocator.deinit();
     const a = allocator.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     const lock = try db.lock();
     try t.expectError(error.AlreadyRunning, db.lock());
-    lock.close();
+    lock.close(io.system());
     const reclaimed = try db.lock();
-    reclaimed.close();
+    reclaimed.close(io.system());
 }
 
 test "subprocesses return bounded output and time out" {
@@ -1412,10 +1412,10 @@ test "subprocesses return bounded output and time out" {
     defer allocator.deinit();
     const a = allocator.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
-    var dir = try std.fs.openDirAbsolute(path, .{});
-    defer dir.close();
-    var env = std.process.EnvMap.init(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), path, .{});
+    defer dir.close(io.system());
+    var env = std.process.Environ.Map.init(a);
     const command: io.Command = .{ .a = a, .env = &env, .cwd = path, .dir = dir };
     try t.expectEqualStrings("prompt", try command.run(&.{"/bin/cat"}, "prompt", 2));
     _ = try command.run(&.{ "/bin/sh", "-c", "test \"$$\" -eq \"$(/bin/ps -o pgid= -p \"$$\")\"" }, "", 2);
@@ -1427,16 +1427,16 @@ test "v0 registration upgrades without its checkout and preserves publication in
     defer allocator.deinit();
     const a = allocator.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     {
-        var legacy = try std.fs.openDirAbsolute(path, .{});
-        defer legacy.close();
+        var legacy = try std.Io.Dir.openDirAbsolute(io.system(), path, .{});
+        defer legacy.close(io.system());
         try io.write(legacy, "state.json",
             \\{"version":1,"entries":[{"repo":{"name":"example/repo","checkout":"/missing/v0/checkout","login":"reviewer","comments":true,"approvals":true},"jobs":[{"number":42,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","phase":"uncertain","event":"COMMENT","receipt":55}]}]}
         );
     }
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     const state = try db.load();
     try t.expectEqual(@as(u32, 128), state.entries[0].repo.cache_mib);
     try t.expectEqual(@as(u16, 7), state.entries[0].repo.cache_idle_days);
@@ -1495,9 +1495,9 @@ test "a saved analysis survives restart and requires the same prompt and reviewe
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
 
     var fake: Fake = .{ .a = a };
     var jobs = [_]core.Job{.{ .number = fixture_pull.number, .head = head }};
@@ -1652,9 +1652,9 @@ test "a queued focused review survives restart and publishes only with explicit 
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
 
     var configured = repo;
     configured.approvals = true;
@@ -1715,9 +1715,9 @@ test "ignored PRs stay out of the review queue across restarts and head changes"
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
     var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer db.dir.close(io.system());
     var state = try db.load();
     var entry: core.Entry = .{ .repo = repo };
     try entry.queue(a, fixture_pull, null);

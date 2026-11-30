@@ -1,7 +1,8 @@
 const std = @import("std");
 const io = @import("io.zig");
 const http = std.http;
-const posix = std.posix;
+const c = std.c;
+const net = std.Io.net;
 const eq = std.ascii.eqlIgnoreCase;
 
 pub const default_port: u16 = 8749;
@@ -39,28 +40,38 @@ const Hosts = struct {
     }
 };
 
-fn listen(port: u16) !std.net.Server {
-    const address = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
-    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
-    errdefer posix.close(fd);
+fn listen(port: u16) !net.Server {
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, c.IPPROTO.TCP);
+    if (fd < 0) return error.SocketCreateFailed;
+    errdefer _ = c.close(fd);
+    if (c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.SocketOptionFailed;
     // Permit restart with sockets in TIME_WAIT without allowing a second listener.
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
-    var address_len = address.getOsSockLen();
-    try posix.bind(fd, &address.any, address_len);
-    try posix.listen(fd, 16);
-    var bound: std.net.Address = undefined;
-    try posix.getsockname(fd, &bound.any, &address_len);
-    return .{ .listen_address = bound, .stream = .{ .handle = fd } };
+    const reuse: c_int = 1;
+    if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &reuse, @sizeOf(c_int)) != 0) return error.SocketOptionFailed;
+    const address: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    var address_len: c.socklen_t = @sizeOf(c.sockaddr.in);
+    switch (c.errno(c.bind(fd, @ptrCast(&address), address_len))) {
+        .SUCCESS => {},
+        .ADDRINUSE => return error.AddressInUse,
+        else => return error.SocketBindFailed,
+    }
+    if (c.listen(fd, 16) != 0) return error.SocketListenFailed;
+    var bound: c.sockaddr.in = undefined;
+    if (c.getsockname(fd, @ptrCast(&bound), &address_len) != 0) return error.SocketNameFailed;
+    return .{
+        .socket = .{ .address = .{ .ip4 = .loopback(std.mem.bigToNative(u16, bound.port)) }, .handle = fd },
+        .options = {},
+    };
 }
 
 /// `context.api` receives a request allocator and may run on any worker.
 /// Keep the shared context immutable and store request-owned data in the arena.
 pub fn serve(port: u16, context: anytype) !void {
     var listener = try listen(port);
-    defer listener.deinit();
+    defer listener.deinit(io.system());
     var ip_buffer: [32]u8 = undefined;
     var localhost_buffer: [32]u8 = undefined;
-    const hosts = try Hosts.init(listener.listen_address.getPort(), &ip_buffer, &localhost_buffer);
+    const hosts = try Hosts.init(listener.socket.address.getPort(), &ip_buffer, &localhost_buffer);
     try io.out("Talos dashboard at http://{s}\n", .{hosts.ip});
     var stack_lookups: LookupCount = .init(0);
     for (1..workers) |_| {
@@ -70,14 +81,14 @@ pub fn serve(port: u16, context: anytype) !void {
     acceptLoop(&listener, hosts, &stack_lookups, context);
 }
 
-fn acceptLoop(listener: *std.net.Server, hosts: Hosts, stack_lookups: *LookupCount, context: anytype) noreturn {
+fn acceptLoop(listener: *net.Server, hosts: Hosts, stack_lookups: *LookupCount, context: anytype) noreturn {
     while (true) {
-        const conn = listener.accept() catch {
-            std.Thread.sleep(250 * std.time.ns_per_ms);
+        const conn = listener.accept(io.system()) catch {
+            io.sleep(250 * std.time.ns_per_ms);
             continue;
         };
-        defer conn.stream.close();
-        handle(conn.stream.handle, hosts, stack_lookups, context) catch {};
+        defer conn.close(io.system());
+        handle(conn.socket.handle, hosts, stack_lookups, context) catch {};
     }
 }
 
@@ -203,37 +214,51 @@ fn parseHead(raw: []const u8, hosts: Hosts) HeadError!Parsed {
     return .{ .destination = destination, .method = head.method, .query = query, .body_len = 0 };
 }
 
-fn ready(fd: posix.socket_t, events: i16, timer: *std.time.Timer) !void {
-    const remaining = socket_deadline -| timer.read();
-    if (remaining == 0) return error.SocketTimeout;
-    const ms = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
-    var poll_fds = [_]posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-    if (try posix.poll(&poll_fds, @intCast(ms)) == 0) return error.SocketTimeout;
-    if (poll_fds[0].revents & events == 0) return error.EndOfStream;
-}
-
-fn receive(fd: posix.socket_t, output: []u8, timer: *std.time.Timer) !usize {
+fn ready(fd: net.Socket.Handle, events: i16, timer: *io.Timer) !void {
+    var poll_fds = [_]c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
     while (true) {
-        try ready(fd, posix.POLL.IN, timer);
-        const n = posix.recv(fd, output, posix.MSG.DONTWAIT) catch |err| switch (err) {
-            error.WouldBlock => continue,
-            else => return err,
-        };
-        if (n == 0) return error.EndOfStream;
-        return n;
+        const remaining = socket_deadline -| timer.read();
+        if (remaining == 0) return error.SocketTimeout;
+        const ms = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+        const result = c.poll(&poll_fds, poll_fds.len, @intCast(ms));
+        if (result == 0) return error.SocketTimeout;
+        switch (c.errno(result)) {
+            .SUCCESS => {
+                if (poll_fds[0].revents & events == 0) return error.EndOfStream;
+                return;
+            },
+            .INTR => continue,
+            else => return error.SocketPollFailed,
+        }
     }
 }
 
-fn sendAll(fd: posix.socket_t, bytes: []const u8, timer: *std.time.Timer) !void {
+fn receive(fd: net.Socket.Handle, output: []u8, timer: *io.Timer) !usize {
+    while (true) {
+        try ready(fd, c.POLL.IN, timer);
+        const n = c.recv(fd, output.ptr, output.len, c.MSG.DONTWAIT);
+        switch (c.errno(n)) {
+            .SUCCESS => return if (n == 0) error.EndOfStream else @intCast(n),
+            .AGAIN, .INTR => continue,
+            else => return error.SocketReadFailed,
+        }
+    }
+}
+
+fn sendAll(fd: net.Socket.Handle, bytes: []const u8, timer: *io.Timer) !void {
     var sent: usize = 0;
     while (sent < bytes.len) {
-        try ready(fd, posix.POLL.OUT, timer);
-        const n = posix.send(fd, bytes[sent..], posix.MSG.DONTWAIT | posix.MSG.NOSIGNAL) catch |err| switch (err) {
-            error.WouldBlock => continue,
-            else => return err,
-        };
-        if (n == 0) return error.EndOfStream;
-        sent += n;
+        try ready(fd, c.POLL.OUT, timer);
+        const remaining = bytes[sent..];
+        const n = c.send(fd, remaining.ptr, remaining.len, c.MSG.DONTWAIT | c.MSG.NOSIGNAL);
+        switch (c.errno(n)) {
+            .SUCCESS => {
+                if (n == 0) return error.EndOfStream;
+                sent += @intCast(n);
+            },
+            .AGAIN, .INTR => continue,
+            else => return error.SocketWriteFailed,
+        }
     }
 }
 
@@ -247,24 +272,24 @@ const security_headers =
     "X-Content-Type-Options: nosniff\r\n" ++
     "X-Frame-Options: DENY\r\n";
 
-fn respond(fd: posix.socket_t, status: http.Status, content_type: []const u8, body: []const u8, head_only: bool) !void {
+fn respond(fd: net.Socket.Handle, status: http.Status, content_type: []const u8, body: []const u8, head_only: bool) !void {
     var buffer: [1024]u8 = undefined;
     const response_head = try std.fmt.bufPrint(
         &buffer,
         "HTTP/1.1 {d} {s}\r\nConnection: close\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n{s}\r\n",
-        .{ @intFromEnum(status), status.phrase() orelse "Unknown", content_type, body.len, security_headers },
+        .{ @backingInt(status), status.phrase() orelse "Unknown", content_type, body.len, security_headers },
     );
-    var timer = try std.time.Timer.start();
+    var timer = try io.Timer.start();
     try sendAll(fd, response_head, &timer);
     if (!head_only) try sendAll(fd, body, &timer);
 }
 
-fn reject(fd: posix.socket_t, status: http.Status, comptime message: []const u8, head_only: bool) !void {
+fn reject(fd: net.Socket.Handle, status: http.Status, comptime message: []const u8, head_only: bool) !void {
     return respond(fd, status, json_type, "{\"error\":\"" ++ message ++ "\"}", head_only);
 }
 
-fn handle(fd: posix.socket_t, hosts: Hosts, stack_lookups: *LookupCount, context: anytype) !void {
-    var timer = try std.time.Timer.start();
+fn handle(fd: net.Socket.Handle, hosts: Hosts, stack_lookups: *LookupCount, context: anytype) !void {
+    var timer = try io.Timer.start();
     var header_buffer: [max_head]u8 = undefined;
     var used: usize = 0;
     var header_end: usize = 0;
@@ -377,10 +402,11 @@ test "dashboard accepts only bounded unencoded request bodies" {
 test "dashboard loopback transport applies security headers and reads the declared JSON body" {
     const t = std.testing;
     var listener = try listen(0);
-    defer listener.deinit();
-    const port = listener.listen_address.getPort();
-    const expected = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
-    try t.expect(std.net.Address.eql(expected, listener.listen_address));
+    defer listener.deinit(io.system());
+    const port = listener.socket.address.getPort();
+    const expected: net.IpAddress = .{ .ip4 = .loopback(port) };
+    try t.expect(expected.eql(&listener.socket.address));
+    try t.expectError(error.AddressInUse, listen(port));
 
     const Mock = struct {
         calls: *usize,
@@ -397,24 +423,24 @@ test "dashboard loopback transport applies security headers and reads the declar
     var ip_buffer: [32]u8 = undefined;
     var localhost_buffer: [32]u8 = undefined;
     const hosts = try Hosts.init(port, &ip_buffer, &localhost_buffer);
-    const client = try std.net.tcpConnectToAddress(listener.listen_address);
-    defer client.close();
+    const client = try listener.socket.address.connect(io.system(), .{ .mode = .stream });
+    defer client.close(io.system());
     {
-        const conn = try listener.accept();
-        defer conn.stream.close();
+        const conn = try listener.accept(io.system());
+        defer conn.close(io.system());
         var request: [512]u8 = undefined;
         const bytes = try std.fmt.bufPrint(
             &request,
             "POST /api/queue HTTP/1.1\r\nHost: {s}\r\nOrigin: http://{s}\r\nX-Talos-Request: 1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
             .{ hosts.ip, hosts.ip },
         );
-        var timer = try std.time.Timer.start();
-        try sendAll(client.handle, bytes, &timer);
-        try handle(conn.stream.handle, hosts, &stack_lookups, Mock{ .calls = &calls });
+        var timer = try io.Timer.start();
+        try sendAll(client.socket.handle, bytes, &timer);
+        try handle(conn.socket.handle, hosts, &stack_lookups, Mock{ .calls = &calls });
     }
     var buffer: [1024]u8 = undefined;
-    var reader = client.reader(&.{});
-    const size = try reader.interface().readSliceShort(&buffer);
+    var reader = client.reader(io.system(), &.{});
+    const size = try reader.interface.readSliceShort(&buffer);
     const response = buffer[0..size];
     try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 202 Accepted\r\n"));
     try t.expect(std.mem.indexOf(u8, response, "Cache-Control: no-store\r\n") != null);

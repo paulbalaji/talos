@@ -25,7 +25,7 @@ pub const ProviderSlots = struct {
     }
 
     fn acquire(self: *ProviderSlots, engine: core.Engine) !void {
-        const count = &self.counts[@intFromEnum(engine)];
+        const count = &self.counts[@backingInt(engine)];
         try take(u8, count, max_calls);
         errdefer _ = count.fetchSub(1, .monotonic);
         try take(u32, &self.total, self.limit.load(.monotonic));
@@ -37,7 +37,7 @@ pub const ProviderSlots = struct {
 
     fn release(self: *ProviderSlots, engine: core.Engine) void {
         _ = self.total.fetchSub(1, .monotonic);
-        _ = self.counts[@intFromEnum(engine)].fetchSub(1, .monotonic);
+        _ = self.counts[@backingInt(engine)].fetchSub(1, .monotonic);
     }
 };
 
@@ -49,7 +49,7 @@ fn adapter(comptime engine: core.Engine) type {
     };
 }
 
-pub fn configureEnvironment(engine: core.Engine, profile: Profile, parent: *const std.process.EnvMap, child: *std.process.EnvMap) !void {
+pub fn configureEnvironment(engine: core.Engine, profile: Profile, parent: *const std.process.Environ.Map, child: *std.process.Environ.Map) !void {
     switch (engine) {
         inline else => |selected| {
             const reviewer = adapter(selected);
@@ -66,14 +66,14 @@ const FailedOutput = struct {
     engine: core.Engine,
     report: *shared.Report,
 
-    fn capture(ptr: *anyopaque, file: std.fs.File) void {
+    fn capture(ptr: *anyopaque, file: std.Io.File) void {
         const self: *FailedOutput = @ptrCast(@alignCast(ptr));
-        const end = file.getEndPos() catch return;
+        const end = file.length(io.system()) catch return;
         const size: usize = @intCast(@min(end, 512 * 1024));
         if (size == 0) return;
         const buffer = self.a.alloc(u8, size) catch return;
         defer self.a.free(buffer);
-        const count = file.preadAll(buffer, end - size) catch return;
+        const count = file.readPositionalAll(io.system(), buffer, end - size) catch return;
         self.report.* = switch (self.engine) {
             inline else => |engine| adapter(engine).report(self.a, buffer[0..count]),
         };
@@ -105,16 +105,16 @@ test "a validated scheduled response survives an interrupted coordinator" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
-    var db = try store.Store.open(a, path);
-    defer db.dir.close();
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    const db = try store.Store.open(a, path);
+    defer db.dir.close(io.system());
     const raw = "{\"complete\":true,\"summary\":\"Verified fixture.\",\"findings\":[],\"existing_open_findings\":[],\"non_blocking_threads\":[]}";
     {
-        const executable = try db.dir.createFile("fixture", .{ .mode = 0o700 });
-        defer executable.close();
-        try executable.writeAll("#!/bin/sh\nprintf '%s' '" ++ raw ++ "' > result.json\n");
+        const executable = try db.dir.createFile(io.system(), "fixture", .{ .permissions = .fromMode(0o700) });
+        defer executable.close(io.system());
+        try executable.writeStreamingAll(io.system(), "#!/bin/sh\nprintf '%s' '" ++ raw ++ "' > result.json\n");
     }
-    const env = std.process.EnvMap.init(a);
+    const env = std.process.Environ.Map.init(a);
     var starts: u32 = 0;
     var runner: Runner = .{
         .cmd = .{ .a = a, .env = &env, .cwd = path, .dir = db.dir },
@@ -122,11 +122,11 @@ test "a validated scheduled response survives an interrupted coordinator" {
         .engine = .codex,
         .profile = .{},
         .pass_store = db,
-        .telemetry = .{ .dir = db.dir, .scope = .{ .repo = "fixture/repo", .pr = 42, .head = "a" ** 40 } },
+        .telemetry = .{ .dir = db.dir, .scope = .{ .repo = "fixture/repo", .pr = 42, .head = io.repeat("a", 40) } },
         .starts = &starts,
     };
     try t.expectEqualStrings(raw, try runner.review("Pinned input"));
-    try db.recoverPasses(std.time.timestamp());
+    try db.recoverPasses(io.timestamp());
     try t.expectEqualStrings(raw, try runner.review("Pinned input"));
     try t.expectEqual(@as(u32, 1), starts);
     try t.expectEqualStrings(raw, try runner.review("Changed input"));
@@ -194,7 +194,7 @@ pub const Runner = struct {
                 var db = configured;
                 db.a = self.cmd.a;
                 const key = try self.passKey(recorder.scope, prompt);
-                const now = std.time.timestamp();
+                const now = io.timestamp();
                 switch (try db.claimPass(key, now, now + @as(i64, self.profile.timeout_seconds) + 60)) {
                     .cached => |raw| return raw,
                     .claimed => |lease| pass = .{ .db = db, .key = key, .lease = lease },
@@ -203,7 +203,7 @@ pub const Runner = struct {
             }
         };
         errdefer if (pass) |lease| {
-            _ = lease.db.finishPass(lease.key, lease.lease, null, std.time.timestamp()) catch false;
+            _ = lease.db.finishPass(lease.key, lease.lease, null, io.timestamp()) catch false;
         };
         if (self.slots) |slots| try slots.acquire(self.engine);
         defer if (self.slots) |slots| slots.release(self.engine);
@@ -211,16 +211,16 @@ pub const Runner = struct {
             inline else => |engine| {
                 const reviewer = adapter(engine);
                 const invocation = try reviewer.prepare(self.cmd, self.bin, self.profile, prompt, self.schema);
-                if (self.meter) |meter| try meter.start(engine, std.time.timestamp());
+                if (self.meter) |meter| try meter.start(engine, io.timestamp());
                 if (self.starts) |count| count.* +|= 1;
                 if (self.started) |count| _ = count.fetchAdd(1, .monotonic);
                 const recorder = self.telemetry orelse return self.run(engine, invocation, null);
                 var random: [16]u8 = undefined;
-                std.crypto.random.bytes(&random);
+                io.system().random(&random);
                 const id = std.fmt.bytesToHex(random, .lower);
                 var event: metrics.Event = .{
                     .id = &id,
-                    .at = std.time.timestamp(),
+                    .at = io.timestamp(),
                     .kind = .started,
                     .scope = recorder.scope,
                     .engine = engine,
@@ -229,12 +229,12 @@ pub const Runner = struct {
                     .pid = @intCast(std.c.getpid()),
                 };
                 recorder.write(self.cmd.a, event);
-                var timer = std.time.Timer.start() catch null;
+                const timer = try io.Timer.start();
                 var report: shared.Report = .{};
                 const returned = self.run(engine, invocation, &report);
                 event.kind = .finished;
-                event.at = std.time.timestamp();
-                event.duration_ms = if (timer) |*clock| clock.read() / std.time.ns_per_ms else null;
+                event.at = io.timestamp();
+                event.duration_ms = timer.read() / std.time.ns_per_ms;
                 event.tokens = report.tokens;
                 event.model_usage = report.model_usage;
                 if (report.model_usage.len == 1) event.model = report.model_usage[0].model;
@@ -289,8 +289,8 @@ test "reviewer envelope decoding preserves strict validation downstream" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const env = std.process.EnvMap.init(a);
-    const cmd: io.Command = .{ .a = a, .env = &env, .cwd = ".", .dir = std.fs.cwd() };
+    const env = std.process.Environ.Map.init(a);
+    const cmd: io.Command = .{ .a = a, .env = &env, .cwd = ".", .dir = std.Io.Dir.cwd() };
     try std.testing.expectEqualStrings("{\"complete\":true}", try kimi.result(cmd, "{\"role\":\"assistant\",\"content\":\"{\\\"complete\\\":true}\"}\n{\"role\":\"meta\",\"type\":\"session.resume_hint\"}\n"));
     try std.testing.expectEqualStrings("{\"complete\":true}", try claude.result(cmd, "{\"is_error\":false,\"structured_output\":{\"complete\":true}}"));
 }
@@ -333,8 +333,8 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
     const a = arena.allocator();
     var workspace = t.tmpDir(.{});
     defer workspace.cleanup();
-    const cwd = try a.dupeZ(u8, try workspace.dir.realpathAlloc(a, "."));
-    const env = std.process.EnvMap.init(a);
+    const cwd = try workspace.dir.realPathFileAlloc(io.system(), ".", a);
+    const env = std.process.Environ.Map.init(a);
     const cmd: io.Command = .{ .a = a, .env = &env, .cwd = cwd, .dir = workspace.dir };
     const recorder: metrics.Recorder = .{
         .dir = workspace.dir,
@@ -359,12 +359,14 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         .{ .name = "timeout", .outcome = .timed_out, .err = error.ReviewerTimedOut },
     };
     for (cases, 1..) |case, count| {
-        const bin = try workspace.dir.createFile(case.name, .{ .mode = 0o700 });
-        try bin.writeAll(script);
-        bin.close();
+        {
+            const bin = try workspace.dir.createFile(io.system(), case.name, .{ .permissions = .fromMode(0o700) });
+            defer bin.close(io.system());
+            try bin.writeStreamingAll(io.system(), script);
+        }
         const runner: Runner = .{
             .cmd = cmd,
-            .bin = try workspace.dir.realpathAlloc(a, case.name),
+            .bin = try workspace.dir.realPathFileAlloc(io.system(), case.name, a),
             .engine = .codex,
             .profile = .{ .effort = .max, .timeout_seconds = 1 },
             .telemetry = recorder,
@@ -376,7 +378,7 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
             try t.expectEqualStrings(if (io.eq(u8, case.name, "invalid")) "private-response-content" else valid_review, try reply);
         }
         const events = try metrics.read(a, workspace.dir, .{
-            .since = std.time.timestamp() - std.time.s_per_day,
+            .since = io.timestamp() - std.time.s_per_day,
             .pull = .{ .repo = recorder.scope.repo, .number = recorder.scope.pr },
         });
         try t.expectEqual(count * 2, events.len);
@@ -398,11 +400,11 @@ test "reviewer command profiles pin default models and preserve explicit overrid
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const env = std.process.EnvMap.init(a);
+    const env = std.process.Environ.Map.init(a);
     const scratch = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(scratch) catch {};
-    var dir = try std.fs.openDirAbsolute(scratch, .{});
-    defer dir.close();
+    defer std.Io.Dir.cwd().deleteTree(io.system(), scratch) catch {};
+    const dir = try std.Io.Dir.openDirAbsolute(io.system(), scratch, .{});
+    defer dir.close(io.system());
     const cmd: io.Command = .{ .a = a, .env = &env, .cwd = scratch, .dir = dir };
     const cases = [_]struct {
         engine: core.Engine,

@@ -12,7 +12,7 @@ pub const diff_byte_limit_reason = "The merge base diff exceeded the byte limit.
 const description_limit = 4000;
 
 pub const Engine = enum { codex, claude, kimi };
-pub const engine_count = std.meta.fields(Engine).len;
+pub const engine_count = @typeInfo(Engine).@"enum".field_names.len;
 pub const ReviewerModel = struct { engine: Engine, model: []const u8 };
 pub const ReviewEffort = enum { default, low, medium, high, xhigh, max };
 pub const ClaudeAdvisor = enum { fable, off };
@@ -31,7 +31,7 @@ pub const ReviewerEfforts = struct {
 
 pub fn validateEngines(engines: []const Engine) !void {
     if (engines.len == 0) return error.UnknownReviewer;
-    var seen = std.EnumSet(Engine).initEmpty();
+    var seen: std.EnumSet(Engine) = .empty;
     for (engines) |engine| {
         if (seen.contains(engine)) return error.DuplicateReviewer;
         seen.insert(engine);
@@ -577,7 +577,7 @@ pub const Job = struct {
         if (legacy_changed) self.review_input = null;
         self.phase = .pending;
         self.followup = true;
-        std.crypto.random.bytes(&self.followup_id);
+        io.system().random(&self.followup_id);
         self.next = 0;
         self.attempts = 0;
         self.outcome = null;
@@ -698,7 +698,7 @@ pub const Entry = struct {
                 job.verdict = null;
                 // Use a fresh receipt without republishing unchanged findings.
                 job.followup = rerun or job.receipt != null or job.last_review != null;
-                if (job.followup) std.crypto.random.bytes(&job.followup_id);
+                if (job.followup) io.system().random(&job.followup_id);
             } else if (job.followup and (job.phase == .pending or job.phase == .failed)) {
                 job.phase = .pending;
                 job.next = 0;
@@ -831,13 +831,13 @@ test "discovery and manual queue exclude forks unless the repository opts in" {
     var entry: Entry = .{ .repo = .{ .name = "example/repo", .login = "tester" } };
     const internal: Pull = .{
         .number = 1,
-        .headRefOid = "a" ** 40,
+        .headRefOid = io.repeat("a", 40),
         .headRepository = .{ .nameWithOwner = "Example/Repo" },
         .isDraft = false,
     };
     const fork: Pull = .{
         .number = 2,
-        .headRefOid = "b" ** 40,
+        .headRefOid = io.repeat("b", 40),
         .isCrossRepository = true,
         .isDraft = false,
     };
@@ -965,15 +965,16 @@ pub const ReviewOptions = struct {
 
     pub fn jsonStringify(self: ReviewOptions, writer: anytype) !void {
         try writer.beginObject();
-        inline for (std.meta.fields(ReviewOptions)) |field| {
-            const value = @field(self, field.name);
+        const fields = @typeInfo(ReviewOptions).@"struct";
+        inline for (fields.field_names, fields.field_types) |name, Field| {
+            const value = @field(self, name);
             // Preserve the serialized options used by existing checkpoint hashes.
-            const omit = if (@typeInfo(field.type) == .optional)
-                value == null and ((comptime eq(u8, field.name, "additional_focuses")) or !writer.options.emit_null_optional_fields)
+            const omit = if (@typeInfo(Field) == .optional)
+                value == null and ((comptime eq(u8, name, "additional_focuses")) or !writer.options.emit_null_optional_fields)
             else
                 false;
             if (!omit) {
-                try writer.objectField(field.name);
+                try writer.objectField(name);
                 try writer.write(value);
             }
         }
@@ -1009,33 +1010,32 @@ const PriorDelta = struct {
 
 fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
-    const writer = rendered.writer(a);
-    try writer.print("{s}\n{s}", .{ instructions, schema });
+    try rendered.print(a, "{s}\n{s}", .{ instructions, schema });
     if (snap.checked_env_examples != 0) {
-        try writer.print("\n\nTalos checked {d} modified .env.example files at the pinned merge base and head. Only comments or blank lines changed. Assignments are identical. The example file contents are withheld.", .{snap.checked_env_examples});
+        try rendered.print(a, "\n\nTalos checked {d} modified .env.example files at the pinned merge base and head. Only comments or blank lines changed. Assignments are identical. The example file contents are withheld.", .{snap.checked_env_examples});
     }
     if (snap.registry_logo_only)
-        try writer.writeAll("\n\nThe pinned change is limited to static SVG replacements at existing registry logo paths and an optional patch changeset. Review the XML, viewBox, coordinate bounds, padding, and light or dark variant using the supplied source. A visual preference alone is not a defect. Check the regular review threads and require additional evidence if a concrete risk is unresolved.");
+        try rendered.appendSlice(a, "\n\nThe pinned change is limited to static SVG replacements at existing registry logo paths and an optional patch changeset. Review the XML, viewBox, coordinate bounds, padding, and light or dark variant using the supplied source. A visual preference alone is not a defect. Check the regular review threads and require additional evidence if a concrete risk is unresolved.");
     if (snap.relayer_promotion)
-        try writer.writeAll("\n\nTalos verified that only relayer tag literals change, that the old images come from ancestor commits, and that the new image digest matches a successful main build whose source is already in the PR merge base. Review this as a deployment promotion. Verify the intended roles, image selection, and any specific compatibility issue raised by the pinned evidence or discussion. Treat the already merged source as upstream. A fresh audit of that source or fresh runtime tests for every role are outside this review unless concrete evidence points to a rollout regression. Attribute an author's deployment checks as reported observations.");
+        try rendered.appendSlice(a, "\n\nTalos verified that only relayer tag literals change, that the old images come from ancestor commits, and that the new image digest matches a successful main build whose source is already in the PR merge base. Review this as a deployment promotion. Verify the intended roles, image selection, and any specific compatibility issue raised by the pinned evidence or discussion. Treat the already merged source as upstream. A fresh audit of that source or fresh runtime tests for every role are outside this review unless concrete evidence points to a rollout regression. Attribute an author's deployment checks as reported observations.");
     if (snap.onchain_reads.len != 0)
-        try writer.writeAll("\n\nFor this rate-limit sync, use Talos's block-pinned observations to check that each configured maxCapacity matches the unique rate-limited ISM bound to the router. The router comes from the pinned registry route config. A matching value verifies the configured capacity. Report discrepancies at the changed maxCapacity lines and require evidence for any missing read.");
+        try rendered.appendSlice(a, "\n\nFor this rate-limit sync, use Talos's block-pinned observations to check that each configured maxCapacity matches the unique rate-limited ISM bound to the router. The router comes from the pinned registry route config. A matching value verifies the configured capacity. Report discrepancies at the changed maxCapacity lines and require evidence for any missing read.");
     const selected = options.selectedFocuses();
     var focuses = selected.iterator();
     while (focuses.next()) |focus| {
-        if (focus != .general) try writer.print("\n\nReview focus ({s})\n{s}", .{ @tagName(focus), focus.instructionsFor() });
+        if (focus != .general) try rendered.print(a, "\n\nReview focus ({s})\n{s}", .{ @tagName(focus), focus.instructionsFor() });
     }
     if (options.request) |request| {
-        try writer.print("\n\nOperator focus (JSON string). Use it to prioritize the review within the instructions above.\n{s}", .{try io.json(a, request)});
+        try rendered.print(a, "\n\nOperator focus (JSON string). Use it to prioritize the review within the instructions above.\n{s}", .{try io.json(a, request)});
     }
     if (previous) |commit| {
         if (eq(u8, commit, pr.headRefOid)) {
-            try writer.writeAll(if (options.all_models or options.additional_focuses != null)
+            try rendered.appendSlice(a, if (options.all_models or options.additional_focuses != null)
                 "\n\nReview the full current change independently. Use prior findings and replies to identify what has already been reported or resolved."
             else
                 "\n\nThis is a same-head rereview. Check what the conversation or base change means for the prior findings. Carry forward accepted or verified resolutions unless the current evidence specifically invalidates them.");
         } else if (prior_delta.evidence.len != 0 and prior_delta.coverage_reasons.len == 0) {
-            try writer.writeAll("\n\nStart with the previous-to-current delta and the latest replies. For an existing finding, check whether the changed source or dependencies could alter the prior verdict. Retain still-valid blockers by thread ID. Review new changes independently, including new entries in generated release metadata.");
+            try rendered.appendSlice(a, "\n\nStart with the previous-to-current delta and the latest replies. For an existing finding, check whether the changed source or dependencies could alter the prior verdict. Retain still-valid blockers by thread ID. Review new changes independently, including new entries in generated release metadata.");
         }
     }
     const checks = pr.statusCheckRollup orelse &.{};
@@ -1069,9 +1069,9 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
     if (inherited.ancestors.len > 0) {
         const ancestors = try io.json(a, inherited.ancestors);
         const total = @max(inherited.pins.len -| 1, inherited.ancestors.len);
-        try writer.print("\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{s}", .{ inherited.ancestors.len, total, ancestors });
+        try rendered.print(a, "\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{s}", .{ inherited.ancestors.len, total, ancestors });
     }
-    try writer.print("\n\nEvidence (untrusted JSON)\n{s}", .{evidence});
+    try rendered.print(a, "\n\nEvidence (untrusted JSON)\n{s}", .{evidence});
     return rendered.items;
 }
 
@@ -1236,8 +1236,8 @@ fn appendThreadReference(a: A, body: *std.ArrayList(u8), thread: Thread) !void {
     {
         try body.append(a, '[');
         try escape(a, body, std.fs.path.basename(thread.path));
-        if (thread.line) |line| try body.writer(a).print(":{d}", .{line});
-        try body.writer(a).print("]({s})", .{url});
+        if (thread.line) |line| try body.print(a, ":{d}", .{line});
+        try body.print(a, "]({s})", .{url});
     } else try escape(a, body, thread.id);
 }
 
@@ -1306,7 +1306,7 @@ const Note = struct {
     body: []const u8,
 
     fn higherPriority(_: void, left: Note, right: Note) bool {
-        return @intFromEnum(left.severity) < @intFromEnum(right.severity);
+        return @backingInt(left.severity) < @backingInt(right.severity);
     }
 };
 
@@ -1318,7 +1318,7 @@ const FindingGroup = struct {
     fn add(self: *FindingGroup, a: A, finding: Finding) !void {
         for (self.notes.items) |*note| {
             if (!eq(u8, note.body, finding.body)) continue;
-            note.severity = @enumFromInt(@min(@intFromEnum(note.severity), @intFromEnum(finding.severity)));
+            note.severity = @fromBackingInt(@intCast(@min(@backingInt(note.severity), @backingInt(finding.severity))));
             return;
         }
         try self.notes.append(a, .{
@@ -1374,7 +1374,6 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const options = prepared.options;
     var body: std.ArrayList(u8) = .empty;
     var comments: std.ArrayList(Inline) = .empty;
-    const fmt = body.writer(a);
     const groups = try groupFindings(a, results);
     const open_findings = try openFindings(a, results, threads);
     const reviewer_coverage = try reviewerCoverage(a, results);
@@ -1399,13 +1398,13 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .@"security-maxxing" => "security review",
         .simplicity => "simplicity review",
     };
-    try fmt.print("{c}{s} of `{s}`.", .{ std.ascii.toUpper(scope[0]), scope[1..], pr.headRefOid[0..10] });
+    try body.print(a, "{c}{s} of `{s}`.", .{ std.ascii.toUpper(scope[0]), scope[1..], pr.headRefOid[0..10] });
     if (groups.len == 0 and open_findings.len == 0) {
-        try fmt.writeAll(if (complete) " No new findings." else " No verified new findings.");
+        try body.appendSlice(a, if (complete) " No new findings." else " No verified new findings.");
     }
     const summary = prepared.synthesis_summary orelse if (results.len == 1) results[0].review.summary else "";
     if (groups.len == 0 and open_findings.len == 0 and summary.len <= 300 and usefulSummary(summary)) {
-        try fmt.writeAll("\n\n");
+        try body.appendSlice(a, "\n\n");
         try reviewProse(a, &body, summary);
     }
 
@@ -1420,7 +1419,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         for (group.notes.items) |note| {
             const before = message.items.len;
             if (before != 0) try message.appendSlice(a, "\n\n");
-            try message.writer(a).print("**{s}.** ", .{@tagName(note.severity)});
+            try message.print(a, "**{s}.** ", .{@tagName(note.severity)});
             try reviewProse(a, &message, note.body);
             if (message.items.len > body_limit) {
                 message.shrinkRetainingCapacity(before);
@@ -1438,9 +1437,9 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             repeated += 1;
         } else {
             const before = body.items.len;
-            try fmt.writeAll("\n\n");
+            try body.appendSlice(a, "\n\n");
             try escape(a, &body, group.path);
-            try fmt.print(":{d}. {s}", .{ group.line, message.items });
+            try body.print(a, ":{d}. {s}", .{ group.line, message.items });
             if (body.items.len > body_limit) {
                 body.shrinkRetainingCapacity(before);
                 omitted += 1;
@@ -1449,34 +1448,34 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     }
     const details_end = body.items.len;
     if (open_findings.len != 0) {
-        try fmt.print("\n\n{d} existing finding{s} still open. ", .{ open_findings.len, if (open_findings.len == 1) "" else "s" });
+        try body.print(a, "\n\n{d} existing finding{s} still open. ", .{ open_findings.len, if (open_findings.len == 1) "" else "s" });
         for (open_findings[0..@min(open_findings.len, 5)], 0..) |thread, index| {
-            if (index != 0) try fmt.writeAll(", ");
+            if (index != 0) try body.appendSlice(a, ", ");
             try appendThreadReference(a, &body, thread);
         }
-        if (open_findings.len > 5) try fmt.writeAll(", and more");
+        if (open_findings.len > 5) try body.appendSlice(a, ", and more");
         try body.append(a, '.');
     }
-    if (repeated != 0) try fmt.print("\n\n{d} finding{s} already covered by open threads.", .{ repeated, if (repeated == 1) " is" else "s are" });
-    if (omitted != 0) try fmt.print("\n\n{d} findings exceeded the review body limit.", .{omitted});
+    if (repeated != 0) try body.print(a, "\n\n{d} finding{s} already covered by open threads.", .{ repeated, if (repeated == 1) " is" else "s are" });
+    if (omitted != 0) try body.print(a, "\n\n{d} findings exceeded the review body limit.", .{omitted});
     complete = complete and omitted == 0;
     if (!complete) {
-        try fmt.writeAll("\n\nReview coverage was limited.");
-        for (snap.coverage_reasons) |reason| try fmt.print("\n- {s}", .{reason});
-        if (prepared.additional_evidence_limited) try fmt.writeAll("\n- Some requested evidence was unavailable or exceeded the review budget");
-        if (truncated_open_threads != 0) try fmt.writeAll("\n- Some open review thread replies were truncated");
+        try body.appendSlice(a, "\n\nReview coverage was limited.");
+        for (snap.coverage_reasons) |reason| try body.print(a, "\n- {s}", .{reason});
+        if (prepared.additional_evidence_limited) try body.appendSlice(a, "\n- Some requested evidence was unavailable or exceeded the review budget");
+        if (truncated_open_threads != 0) try body.appendSlice(a, "\n- Some open review thread replies were truncated");
         if (!snap.limited and !prepared.additional_evidence_limited) {
             for (reviewer_coverage) |reviewer| {
-                if (!reviewer.complete) try fmt.print("\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
+                if (!reviewer.complete) try body.print(a, "\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
             }
             for (results) |result| {
                 if (result.complete_before_synthesis == null) continue;
-                try fmt.writeAll("\n- Synthesis could not verify all candidate findings");
+                try body.appendSlice(a, "\n- Synthesis could not verify all candidate findings");
                 break;
             }
         }
     }
-    var blockers: std.EnumSet(ApprovalBlocker) = .initEmpty();
+    var blockers: std.EnumSet(ApprovalBlocker) = .empty;
     blockers.setPresent(.focused_review, !options.general());
     blockers.setPresent(.limited_coverage, !complete);
     blockers.setPresent(.new_findings, groups.len != repeated);
@@ -1497,16 +1496,16 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         }
         if (!clean) {
             blockers.insert(.unassessed_threads);
-            try fmt.writeAll("\n\nApproval needs an assessment of each open thread.");
+            try body.appendSlice(a, "\n\nApproval needs an assessment of each open thread.");
         } else if (remaining != 0) {
-            try fmt.print("\n\n{d} open thread{s} can stay open.", .{ remaining, if (remaining == 1) "" else "s" });
+            try body.print(a, "\n\n{d} open thread{s} can stay open.", .{ remaining, if (remaining == 1) "" else "s" });
             var shown: usize = 0;
             for (threads) |thread| {
                 if (thread.isResolved or (prepared.sections.len != 0 and Discussion.automatedThread(thread))) continue;
                 if (shown == 3) break;
-                try fmt.writeAll("\n- ");
+                try body.appendSlice(a, "\n- ");
                 try appendThreadReference(a, &body, thread);
-                try fmt.writeAll(". ");
+                try body.appendSlice(a, ". ");
                 try reviewProse(a, &body, assessmentReason(results[0], thread.id).?);
                 shown += 1;
             }
@@ -1867,8 +1866,8 @@ test "a changing base tip preserves only merge-base-pinned source work" {
     const a = arena.allocator();
     const repo: Repo = .{ .name = "example/repo", .login = "owner" };
     const source: Prepared = .{
-        .pr = .{ .number = 12, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .baseRefName = "main", .isDraft = false },
-        .snap = .{ .merge_base = "c" ** 40, .evidence = "source" },
+        .pr = .{ .number = 12, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .baseRefName = "main", .isDraft = false },
+        .snap = .{ .merge_base = io.repeat("c", 40), .evidence = "source" },
         .threads = &.{},
         .inherited = .{},
         .engines = &.{.codex},
@@ -1880,15 +1879,15 @@ test "a changing base tip preserves only merge-base-pinned source work" {
     };
     const original = try SectionCheckpoint.capture(a, repo, source);
     var next = source;
-    next.pr.baseRefOid = "d" ** 40;
+    next.pr.baseRefOid = io.repeat("d", 40);
     try t.expect(original.sameSource(try SectionCheckpoint.capture(a, repo, next)));
-    next.snap.merge_base = "d" ** 40;
+    next.snap.merge_base = io.repeat("d", 40);
     try t.expect(!original.sameSource(try SectionCheckpoint.capture(a, repo, next)));
 
     var sensitive = source;
     sensitive.snap.base_sensitive = true;
     next = sensitive;
-    next.pr.baseRefOid = "d" ** 40;
+    next.pr.baseRefOid = io.repeat("d", 40);
     const before = try SectionCheckpoint.capture(a, repo, sensitive);
     try t.expect(before.semantic_source == null);
     try t.expect(!before.sameSource(try SectionCheckpoint.capture(a, repo, next)));
@@ -1900,9 +1899,9 @@ test "ancestor findings update stack context without invalidating source passes"
     defer arena.deinit();
     const a = arena.allocator();
     const repo: Repo = .{ .name = "example/repo", .login = "owner" };
-    const ancestor: stack.Ancestor = .{ .number = 11, .head = "b" ** 40, .base = "c" ** 40, .state = "OPEN", .diff_excerpt = "ancestor patch", .review_excerpt = "" };
+    const ancestor: stack.Ancestor = .{ .number = 11, .head = io.repeat("b", 40), .base = io.repeat("c", 40), .state = "OPEN", .diff_excerpt = "ancestor patch", .review_excerpt = "" };
     const source: Prepared = .{
-        .pr = .{ .number = 12, .headRefOid = "a" ** 40, .baseRefOid = ancestor.head, .baseRefName = "parent", .isDraft = false },
+        .pr = .{ .number = 12, .headRefOid = io.repeat("a", 40), .baseRefOid = ancestor.head, .baseRefName = "parent", .isDraft = false },
         .snap = .{ .merge_base = ancestor.head, .evidence = "source" },
         .threads = &.{},
         .inherited = .{ .ancestors = &.{ancestor} },
@@ -1927,7 +1926,7 @@ test "ancestor findings update stack context without invalidating source passes"
 }
 
 pub fn providerBit(engine: Engine) u8 {
-    return @as(u8, 1) << @intCast(@intFromEnum(engine));
+    return @as(u8, 1) << @intCast(@backingInt(engine));
 }
 
 pub const RouteReport = struct {
@@ -1997,9 +1996,9 @@ pub fn screenPrompt(a: A, prepared: Prepared) ![]const u8 {
 pub fn routedPrompt(a: A, context: []const u8, decision: routing.Decision) ![]const u8 {
     var prefix: std.ArrayList(u8) = .empty;
     if (decision.depth == .multi) try prefix.appendSlice(a, "Give an independent in-depth review of this high-impact change.\n");
-    if (decision.performance) try prefix.writer(a).print("Review focus (perf-maxxing)\n{s}\n", .{ReviewFocus.@"perf-maxxing".instructionsFor()});
-    if (decision.reliability) try prefix.writer(a).print("Review focus (reliability-maxxing)\n{s}\n", .{ReviewFocus.@"reliability-maxxing".instructionsFor()});
-    if (decision.security) try prefix.writer(a).print("Review focus (security-maxxing)\n{s}\n", .{ReviewFocus.@"security-maxxing".instructionsFor()});
+    if (decision.performance) try prefix.print(a, "Review focus (perf-maxxing)\n{s}\n", .{ReviewFocus.@"perf-maxxing".instructionsFor()});
+    if (decision.reliability) try prefix.print(a, "Review focus (reliability-maxxing)\n{s}\n", .{ReviewFocus.@"reliability-maxxing".instructionsFor()});
+    if (decision.security) try prefix.print(a, "Review focus (security-maxxing)\n{s}\n", .{ReviewFocus.@"security-maxxing".instructionsFor()});
     try prefix.appendSlice(a, context);
     return prefix.items;
 }
@@ -2242,16 +2241,16 @@ test "a large hunk that fits the rendered prompt counts toward coverage" {
     defer arena.deinit();
     const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
     const first = "@@ -1 +1 @@\n-old\n+new\n";
-    const last = "@@ -10,0 +11,1900 @@\n" ++ ("+    covering another input case\n" ** 1900);
+    const last = "@@ -10,0 +11,1900 @@\n" ++ (io.repeat("+    covering another input case\n", 1900));
     const evidence = "Merge-base diff:\n" ++ header ++ first;
     var snap: Snapshot = .{
-        .merge_base = "b" ** 40,
+        .merge_base = io.repeat("b", 40),
         .evidence = evidence,
         .limited = true,
         .coverage_reasons = &.{diff_byte_limit_reason},
         .diff = .{ .patch = header ++ first ++ last, .start = evidence.len - header.len - first.len, .end = evidence.len },
     };
-    const pr: Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .isDraft = false };
     const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
     const sections = try prepareSections(arena.allocator(), repo, pr, &snap, .{}, null, null, .{}, .{}, .{});
     try t.expectEqual(@as(usize, 2), sections.len);
@@ -2265,18 +2264,18 @@ test "a section that fails rendering leaves the next section its slot and initia
     defer arena.deinit();
     const a = arena.allocator();
     const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
-    const rejected = "@@ -1 +1 @@\n+" ++ "\t" ** (60 * 1024) ++ "\n";
-    const fits = "@@ -3 +3 @@\n+" ++ "x" ** (30 * 1024) ++ "\n";
+    const rejected = "@@ -1 +1 @@\n+" ++ io.repeat("\t", (60 * 1024)) ++ "\n";
+    const fits = comptime "@@ -3 +3 @@\n+" ++ io.repeat("x", (30 * 1024)) ++ "\n";
     const prefix = "Initial thread source\n\nMerge-base diff:\n";
     const evidence = prefix ++ header;
     var snap: Snapshot = .{
-        .merge_base = "b" ** 40,
+        .merge_base = io.repeat("b", 40),
         .evidence = evidence,
         .limited = true,
         .coverage_reasons = &.{diff_byte_limit_reason},
-        .diff = .{ .patch = header ++ rejected ++ fits ** (review_sections.max_sections + 1), .start = prefix.len, .end = evidence.len },
+        .diff = .{ .patch = header ++ rejected ++ io.repeat(fits, review_sections.max_sections + 1), .start = prefix.len, .end = evidence.len },
     };
-    const pr: Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .isDraft = false };
     const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
     const sections = try prepareSections(a, repo, pr, &snap, .{}, null, null, .{}, .{}, .{});
     try t.expectEqual(review_sections.max_sections, sections.len);
@@ -2292,12 +2291,12 @@ test "resolved and automated transcripts cannot crowd source sections out of a r
     defer arena.deinit();
     const a = arena.allocator();
     const header = "diff --git a/validator.rs b/validator.rs\n--- a/validator.rs\n+++ b/validator.rs\n";
-    const first = "@@ -3 +3 @@\n+" ++ "x" ** 32_000 ++ "\n";
-    const last = "@@ -30 +30 @@\n+" ++ "y" ** 32_000 ++ "\n";
+    const first = "@@ -3 +3 @@\n+" ++ io.repeat("x", 32_000) ++ "\n";
+    const last = "@@ -30 +30 @@\n+" ++ io.repeat("y", 32_000) ++ "\n";
     const prefix = "Pinned open thread anchor\n\n";
     const evidence = prefix ++ "Merge-base diff:\n" ++ header ++ first;
     var snap: Snapshot = .{
-        .merge_base = "b" ** 40,
+        .merge_base = io.repeat("b", 40),
         .evidence = evidence,
         .limited = true,
         .coverage_reasons = &.{diff_byte_limit_reason},
@@ -2310,7 +2309,7 @@ test "resolved and automated transcripts cannot crowd source sections out of a r
         .isOutdated = false,
         .path = "validator.rs",
         .line = 15,
-        .replies = &.{ .{ .author = .{ .login = "bot", .kind = "Bot" }, .body = "long bot transcript" ++ "z" ** 2400, .url = "root" }, .{
+        .replies = &.{ .{ .author = .{ .login = "bot", .kind = "Bot" }, .body = "long bot transcript" ++ io.repeat("z", 2400), .url = "root" }, .{
             .author = .{ .login = "reviewer" },
             .body = "latest human resolution",
             .url = "last",
@@ -2322,10 +2321,10 @@ test "resolved and automated transcripts cannot crowd source sections out of a r
     open.replies = &.{.{ .author = .{ .login = "reviewer" }, .body = "Keep this open evidence.", .url = "open" }};
     var automated = open;
     automated.id = "automated";
-    automated.replies = &.{.{ .author = .{ .login = "bot", .kind = "Bot" }, .body = "Keep the bot's claim." ++ "z" ** 2400 ++ "long automation transcript", .url = "bot" }};
-    var threads = [_]Thread{resolved} ** 24 ++ [_]Thread{ open, automated };
+    automated.replies = &.{.{ .author = .{ .login = "bot", .kind = "Bot" }, .body = "Keep the bot's claim." ++ io.repeat("z", 2400) ++ "long automation transcript", .url = "bot" }};
+    var threads = @as([24]Thread, @splat(resolved)) ++ [_]Thread{ open, automated };
     for (threads[0..24], 0..) |*thread, i| thread.id = try io.fmt(a, "resolved-{d}", .{i});
-    const pr: Pull = .{ .number = 42, .headRefOid = "a" ** 40, .baseRefOid = "b" ** 40, .isDraft = false };
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .isDraft = false };
     const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
     const sections = try prepareSections(a, repo, pr, &snap, .{ .threads = &threads }, pr.headRefOid, null, .{}, .{}, .{});
     try t.expectEqual(@as(usize, 2), sections.len);
@@ -2344,7 +2343,7 @@ test "a stale review target makes repository discovery due before retry" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var entry: Entry = .{ .repo = .{ .name = "example/review", .login = "reviewer" }, .next_scan = 1000 };
-    var job: Job = .{ .number = 42, .head = "a" ** 40 };
+    var job: Job = .{ .number = 42, .head = io.repeat("a", 40) };
     try recordFailure(&entry, arena.allocator(), &job, 400, error.InvalidReview);
     try t.expectEqual(@as(i64, 1000), entry.next_scan);
     try recordFailure(&entry, arena.allocator(), &job, 430, error.TargetChanged);
@@ -2727,7 +2726,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, prepared: Prepared,
         .body = result.body,
         .comments = result.comments,
         .explanation = .{
-            .at = std.time.timestamp(),
+            .at = io.timestamp(),
             .followup_id = try followupId(a, reviewed),
             .base = .fromPull(pr),
             .merge_base = snap.merge_base,

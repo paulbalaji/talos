@@ -86,7 +86,7 @@ pub const Pin = struct { metadata: Metadata, url: []const u8, block: []const u8,
 pub const Client = struct {
     cmd: io.Command,
     curl: []const u8,
-    timer: *std.time.Timer,
+    timer: *io.Timer,
 
     fn rpc(self: Client, url: []const u8, method: []const u8, params: anytype) ![]const u8 {
         const remaining = rpc_budget_seconds * std.time.ns_per_s -| self.timer.read();
@@ -103,7 +103,7 @@ pub const Client = struct {
         }, output);
         if (response.id != 1) return error.InvalidRpcReply;
         if (response.@"error") |failure| {
-            if (failure.code == 3 or std.ascii.indexOfIgnoreCase(failure.message, "execution reverted") != null) return error.RpcCallReverted;
+            if (failure.code == 3 or std.ascii.findIgnoreCase(failure.message, "execution reverted") != null) return error.RpcCallReverted;
             return error.InvalidRpcReply;
         }
         return response.result orelse error.InvalidRpcReply;
@@ -153,7 +153,7 @@ pub const Client = struct {
         // Resolve the router's configured ISM and the static aggregation members
         // at the same block. A RateLimitedIsm is bound to this recipient.
         const ism = try decode(a, .owner, try self.call(url, block, router, "0xde523cf3"));
-        const members = try aggregationMembers(try self.call(url, block, ism, "0x6f72df75" ++ "0" ** 62 ++ "20" ++ "0" ** 64));
+        const members = try aggregationMembers(try self.call(url, block, ism, "0x6f72df75" ++ io.repeat("0", 62) ++ "20" ++ io.repeat("0", 64)));
         var match: ?Reading = null;
         for (0..members.len / 64) |index| {
             const module = try addressWord(a, members[index * 64 ..][0..64]);
@@ -185,7 +185,7 @@ fn quantity(raw: []const u8) ?u64 {
 }
 
 fn addressWord(a: io.A, word: []const u8) ![]const u8 {
-    if (word.len != 64 or !io.eq(u8, word[0..24], "0" ** 24)) return error.InvalidRpcReply;
+    if (word.len != 64 or !io.eq(u8, word[0..24], io.repeat("0", 24))) return error.InvalidRpcReply;
     return io.fmt(a, "0x{s}", .{word[24..]});
 }
 
@@ -243,11 +243,11 @@ test "on-chain reads validate requests and decode standard ABI return values" {
     const request: Request = .{ .chain = "bsc", .address = "0x" ++ address, .operation = .owner };
     try t.expect(request.valid());
     try t.expect(!(Request{ .chain = "../bsc", .address = request.address, .operation = .owner }).valid());
-    try t.expectEqualStrings(request.address, try decode(arena.allocator(), .owner, "0x" ++ "0" ** 24 ++ address));
-    try t.expectEqualStrings("3", try decode(arena.allocator(), .safe_threshold, "0x" ++ "0" ** 63 ++ "3"));
-    try t.expectEqualStrings("18446744073709551616", try decode(arena.allocator(), .max_capacity, "0x" ++ "0" ** 47 ++ "10000000000000000"));
-    try t.expectEqualStrings(request.address, try decode(arena.allocator(), .safe_owners, "0x" ++ "0" ** 62 ++ "20" ++ "0" ** 63 ++ "1" ++ "0" ** 24 ++ address));
-    try t.expectError(error.InvalidRpcReply, decode(arena.allocator(), .paused, "0x" ++ "0" ** 63 ++ "2"));
+    try t.expectEqualStrings(request.address, try decode(arena.allocator(), .owner, "0x" ++ io.repeat("0", 24) ++ address));
+    try t.expectEqualStrings("3", try decode(arena.allocator(), .safe_threshold, "0x" ++ io.repeat("0", 63) ++ "3"));
+    try t.expectEqualStrings("18446744073709551616", try decode(arena.allocator(), .max_capacity, "0x" ++ io.repeat("0", 47) ++ "10000000000000000"));
+    try t.expectEqualStrings(request.address, try decode(arena.allocator(), .safe_owners, "0x" ++ io.repeat("0", 62) ++ "20" ++ io.repeat("0", 63) ++ "1" ++ io.repeat("0", 24) ++ address));
+    try t.expectError(error.InvalidRpcReply, decode(arena.allocator(), .paused, "0x" ++ io.repeat("0", 63) ++ "2"));
     const metadata = parseMetadata("chainId: 56\nprotocol: ethereum\nrpcUrls:\n  - http: http://example.com\n  - http: https://example.com\n").?;
     try t.expectEqual(@as(u64, 56), metadata.chain_id);
     try t.expectEqualStrings("https://example.com", metadata.urls[0].?);

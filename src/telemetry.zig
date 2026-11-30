@@ -74,7 +74,7 @@ pub const Verdict = struct {
 };
 
 pub const Recorder = struct {
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
     scope: Scope,
 
     pub fn write(self: Recorder, a: io.A, event: Event) void {
@@ -98,20 +98,20 @@ const max_event_bytes = 8 * 1024;
 
 const migration_key = "legacy_telemetry_imported";
 
-pub fn append(a: io.A, root: std.fs.Dir, event: Event) !void {
+pub fn append(a: io.A, root: std.Io.Dir, event: Event) !void {
     const db = try open(a, root);
     defer db.close();
     try putEvent(db, a, event);
 }
 
-pub fn recordVerdict(root: std.fs.Dir, verdict: Verdict) !void {
+pub fn recordVerdict(root: std.Io.Dir, verdict: Verdict) !void {
     const a = std.heap.page_allocator;
     const db = try open(a, root);
     defer db.close();
     try putVerdict(db, a, verdict);
 }
 
-fn open(a: io.A, root: std.fs.Dir) !sqlite.Db {
+fn open(a: io.A, root: std.Io.Dir) !sqlite.Db {
     const db = try sqlite.Db.open(a, root);
     errdefer db.close();
     if (!try db.hasSetting(migration_key)) {
@@ -145,32 +145,32 @@ pub fn putVerdict(db: sqlite.Db, a: io.A, verdict: Verdict) !void {
 }
 
 /// Run under the caller's write transaction. Files remain as a pre-cutover snapshot.
-pub fn migrate(db: sqlite.Db, root: std.fs.Dir) !void {
+pub fn migrate(db: sqlite.Db, root: std.Io.Dir) !void {
     if (try db.hasSetting(migration_key)) return;
     try importSegments(db, root, attempt_directory, Event);
     try importSegments(db, root, verdict_directory, Verdict);
     try db.setSetting(migration_key, "1");
 }
 
-fn importSegments(db: sqlite.Db, root: std.fs.Dir, directory: []const u8, comptime Record: type) !void {
-    var dir = root.openDir(directory, .{ .iterate = true, .no_follow = true }) catch |err| switch (err) {
+fn importSegments(db: sqlite.Db, root: std.Io.Dir, directory: []const u8, comptime Record: type) !void {
+    var dir = root.openDir(io.system(), directory, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
-    defer dir.close();
+    defer dir.close(io.system());
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
     var segment = dir.iterate();
-    while (try segment.next()) |entry| {
+    while (try segment.next(io.system())) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, suffix)) continue;
         _ = std.fmt.parseInt(i64, entry.name[0 .. entry.name.len - suffix.len], 10) catch continue;
-        const fd = try posix.openat(dir.fd, entry.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
-        const file: std.fs.File = .{ .handle = fd };
-        defer file.close();
-        const stat = try posix.fstat(fd);
-        if (stat.mode & posix.S.IFMT != posix.S.IFREG or stat.nlink != 1) return error.InvalidTelemetryFile;
-        const raw = try file.readToEndAlloc(std.heap.page_allocator, max_day_bytes);
+        const fd = try posix.openat(dir.handle, entry.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
+        const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        defer file.close(io.system());
+        const stat = try file.stat(io.system());
+        if (stat.kind != .file or stat.nlink != 1) return error.InvalidTelemetryFile;
+        const raw = try io.readFileOutput(file, std.heap.page_allocator, max_day_bytes);
         defer std.heap.page_allocator.free(raw);
         const end = std.mem.lastIndexOfScalar(u8, raw, '\n') orelse continue;
         var records = std.mem.splitScalar(u8, raw[0..end], '\n');
@@ -190,22 +190,22 @@ fn importSegments(db: sqlite.Db, root: std.fs.Dir, directory: []const u8, compti
     }
 }
 
-pub fn read(a: io.A, root: std.fs.Dir, query: Query) ![]const Event {
+pub fn read(a: io.A, root: std.Io.Dir, query: Query) ![]const Event {
     return readRecords(a, root, "telemetry_event", Event, query);
 }
 
-pub fn readVerdicts(a: io.A, root: std.fs.Dir, query: Query) ![]const Verdict {
+pub fn readVerdicts(a: io.A, root: std.Io.Dir, query: Query) ![]const Verdict {
     return readRecords(a, root, "review_verdict", Verdict, query);
 }
 
-fn readRecords(a: io.A, root: std.fs.Dir, comptime table: []const u8, comptime Record: type, query: Query) ![]const Record {
+fn readRecords(a: io.A, root: std.Io.Dir, comptime table: []const u8, comptime Record: type, query: Query) ![]const Record {
     const limit = @min(query.limit, max_query_events);
     if (limit == 0) return &.{};
     const db = try open(a, root);
     defer db.close();
     const select = "SELECT payload FROM " ++ table ++ " WHERE at>=? AND at<=?";
     const order = " ORDER BY at DESC, rowid DESC LIMIT ?";
-    const until = query.now orelse std.time.timestamp();
+    const until = query.now orelse io.timestamp();
     const rows = if (query.pull != null)
         try db.prepare(select ++ " AND repo=? AND number=?" ++ order)
     else
@@ -242,15 +242,15 @@ test "legacy complete records import once and later writes leave older days read
     var earlier = sample;
     earlier.at = 30 * std.time.s_per_day;
     earlier.id = "earlier attempt";
-    try root.makePath(attempt_directory);
-    var dir = try root.openDir(attempt_directory, .{});
-    defer dir.close();
-    const early_file = try dir.createFile("30.jsonl", .{});
-    try early_file.writeAll(try io.fmt(a, "{s}\n", .{try io.json(a, earlier)}));
-    early_file.close();
-    const file = try dir.createFile("120.jsonl", .{});
-    try file.writeAll(try io.fmt(a, "{s}\n{{\"id\":\"partial", .{try io.json(a, sample)}));
-    file.close();
+    try root.createDirPath(io.system(), attempt_directory);
+    var dir = try root.openDir(io.system(), attempt_directory, .{});
+    defer dir.close(io.system());
+    const early_file = try dir.createFile(io.system(), "30.jsonl", .{});
+    try early_file.writeStreamingAll(io.system(), try io.fmt(a, "{s}\n", .{try io.json(a, earlier)}));
+    early_file.close(io.system());
+    const file = try dir.createFile(io.system(), "120.jsonl", .{});
+    try file.writeStreamingAll(io.system(), try io.fmt(a, "{s}\n{{\"id\":\"partial", .{try io.json(a, sample)}));
+    file.close(io.system());
     try t.expectEqual(@as(usize, 1), (try read(a, root, .{ .since = sample.at, .now = sample.at })).len);
 
     var finish = sample;
@@ -282,7 +282,7 @@ test "parallel telemetry writers keep every record readable" {
     var scratch = t.tmpDir(.{});
     defer scratch.cleanup();
     const Writer = struct {
-        fn run(dir: std.fs.Dir, pr: u32, sink: *?anyerror) void {
+        fn run(dir: std.Io.Dir, pr: u32, sink: *?anyerror) void {
             const a = std.heap.page_allocator;
             var event = sample;
             event.scope.pr = pr;
@@ -311,7 +311,7 @@ test "parallel telemetry writers keep every record readable" {
     for (1..workers.len + 1) |pr| {
         const filtered = try read(a, scratch.dir, .{ .since = sample.at, .now = sample.at, .pull = .{ .repo = sample.scope.repo, .number = @intCast(pr) } });
         try t.expectEqual(@as(usize, 24), filtered.len);
-        const last_id = try std.fmt.allocPrint(a, "{d}-23", .{pr});
+        const last_id = try a.print("{d}-23", .{pr});
         try t.expectEqualStrings(last_id, filtered[0].id);
     }
 }

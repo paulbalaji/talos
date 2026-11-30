@@ -88,7 +88,7 @@ pub const SynthesisInput = struct { prompt: []const u8, retained: []const Findin
 
 fn canUseRetainedRoot(finding: Finding, retained: Finding) bool {
     return finding.line == retained.line and io.eq(u8, finding.path, retained.path) and
-        @intFromEnum(finding.severity) >= @intFromEnum(retained.severity);
+        @backingInt(finding.severity) >= @backingInt(retained.severity);
 }
 
 pub fn synthesisInput(a: io.A, context: []const u8, results: []const core.ReviewerResult, earlier: []const core.ReviewerResult) !SynthesisInput {

@@ -190,7 +190,7 @@ fn prioritizeFiles(a: A, files: []const github.File, paths: []const []const u8) 
     }
     std.mem.sort(PrioritizedFile, ordered.items, {}, struct {
         fn lessThan(_: void, left: PrioritizedFile, right: PrioritizedFile) bool {
-            if (left.priority != right.priority) return @intFromEnum(left.priority) < @intFromEnum(right.priority);
+            if (left.priority != right.priority) return @backingInt(left.priority) < @backingInt(right.priority);
             return std.mem.lessThan(u8, left.file.filename, right.file.filename);
         }
     }.lessThan);
@@ -242,11 +242,11 @@ pub const Git = struct {
         return self.cmd.run(argv.items, input, seconds);
     }
 
-    fn prepare(self: Git, repo_dir: std.fs.Dir, path: []const u8) !void {
+    fn prepare(self: Git, repo_dir: std.Io.Dir, path: []const u8) !void {
         if (try cache.openCache(repo_dir)) |existing| {
             var dir = existing;
-            defer dir.close();
-            try cache.touch(self.cmd.a, dir, std.time.timestamp());
+            defer dir.close(io.system());
+            try cache.touch(self.cmd.a, dir, io.timestamp());
             return;
         }
         _ = self.cmd.run(&.{ self.bin, "init", "--bare", "--template=", path }, "", 20) catch
@@ -256,26 +256,26 @@ pub const Git = struct {
         _ = try self.git(path, &.{ "config", "--local", "remote.origin.promisor", "true" }, "");
         _ = try self.git(path, &.{ "config", "--local", "remote.origin.partialclonefilter", "blob:none" }, "");
         var dir = (try cache.openCache(repo_dir)) orelse return error.GitCacheInitFailed;
-        defer dir.close();
-        try cache.touch(self.cmd.a, dir, std.time.timestamp());
+        defer dir.close(io.system());
+        try cache.touch(self.cmd.a, dir, io.timestamp());
     }
 
     pub fn snapshot(self: Git, pr: core.Pull, files: []const github.File, threads: []const core.Thread) !core.Snapshot {
         var repo_dir = (try self.object_cache.repoDir(true)) orelse return error.GitCacheInitFailed;
-        defer repo_dir.close();
-        const parent = try repo_dir.realpathAlloc(self.cmd.a, ".");
+        defer repo_dir.close(io.system());
+        const parent = try repo_dir.realPathFileAlloc(io.system(), ".", self.cmd.a);
         const path = try std.fs.path.join(self.cmd.a, &.{ parent, cache.directory });
-        try self.object_cache.evict(repo_dir, std.time.timestamp());
+        try self.object_cache.evict(repo_dir, io.timestamp());
         const result = self.readSnapshot(repo_dir, path, pr, files, threads) catch |err| {
-            self.object_cache.evict(repo_dir, std.time.timestamp()) catch |cache_err|
+            self.object_cache.evict(repo_dir, io.timestamp()) catch |cache_err|
                 std.log.warn("Git cache eviction failed for {s} ({s})", .{ self.object_cache.repo.name, @errorName(cache_err) });
             return err;
         };
-        try self.object_cache.evict(repo_dir, std.time.timestamp());
+        try self.object_cache.evict(repo_dir, io.timestamp());
         return result;
     }
 
-    fn readSnapshot(self: Git, repo_dir: std.fs.Dir, path: []const u8, pr: core.Pull, files: []const github.File, threads: []const core.Thread) !core.Snapshot {
+    fn readSnapshot(self: Git, repo_dir: std.Io.Dir, path: []const u8, pr: core.Pull, files: []const github.File, threads: []const core.Thread) !core.Snapshot {
         const a = self.cmd.a;
         try self.pin(repo_dir, path, pr);
         const merge_base = io.trim(u8, try self.git(path, &.{ "merge-base", pr.baseRefOid, pr.headRefOid }, ""), "\r\n");
@@ -298,11 +298,10 @@ pub const Git = struct {
         var evidence: std.ArrayList(u8) = .empty;
         var remaining: usize = context_limit;
         const missing_threads = try self.appendThreadExcerpts(path, pr.headRefOid, files, threads, prefix.len == patch.len, &evidence, &remaining);
-        const writer = evidence.writer(a);
-        if (evidence.items.len != 0) try writer.writeAll("\n\n");
-        try writer.writeAll("Merge-base diff:\n");
+        if (evidence.items.len != 0) try evidence.appendSlice(a, "\n\n");
+        try evidence.appendSlice(a, "Merge-base diff:\n");
         const diff_start = evidence.items.len;
-        try writer.writeAll(prefix);
+        try evidence.appendSlice(a, prefix);
         const diff_end = evidence.items.len;
         var coverage: std.ArrayList([]const u8) = .empty;
         if (prefix.len != patch.len) try coverage.append(a, core.diff_byte_limit_reason);
@@ -375,7 +374,7 @@ pub const Git = struct {
                 const blob = self.pinnedBlob(path, oid) catch continue;
                 const excerpt = blob[0..core.safePrefix(blob, @min(blob.len, route_bytes -| (config.len + 64)))];
                 if (excerpt.len == 0) continue;
-                try writer.print("\nPinned base Warp route config {s}{s}:\n{s}\n", .{ config, if (excerpt.len == blob.len) "" else " (excerpt)", excerpt });
+                try evidence.print(a, "\nPinned base Warp route config {s}{s}:\n{s}\n", .{ config, if (excerpt.len == blob.len) "" else " (excerpt)", excerpt });
                 route_bytes -= config.len + excerpt.len + 64;
             }
             onchain_reads = try self.warpCapacityRequests(path, pr, merge_base, files);
@@ -468,15 +467,14 @@ pub const Git = struct {
         const a = self.cmd.a;
         var logos: std.ArrayList(u8) = .empty;
         defer logos.deinit(a);
-        const writer = logos.writer(a);
         for (files) |file| {
             const new = try self.logoBlob(path, head, file.filename) orelse return false;
             if (registry_logo.isLogo(file.filename)) {
                 const old = try self.logoBlob(path, base, file.filename) orelse return false;
                 if (!registry_logo.staticSvg(old) or !registry_logo.staticSvg(new)) return false;
-                try writer.print("\n\nMerge-base file {s}:\n{s}", .{ file.filename, old });
+                try logos.print(a, "\n\nMerge-base file {s}:\n{s}", .{ file.filename, old });
             } else if (!registry_logo.patchChangeset(new)) return false;
-            try writer.print("\n\nHead file {s}:\n{s}", .{ file.filename, new });
+            try logos.print(a, "\n\nHead file {s}:\n{s}", .{ file.filename, new });
             if (logos.items.len > remaining) return false;
         }
         try evidence.appendSlice(a, logos.items);
@@ -540,7 +538,7 @@ pub const Git = struct {
             try coverage.append(a, reason);
             return;
         };
-        try evidence.writer(a).print("\n\nPinned {s} dependency diff, {s} to {s} ({d} paths returned):\n", .{ onchain.registry_repo, pins.before, pins.after, files.len });
+        try evidence.print(a, "\n\nPinned {s} dependency diff, {s} to {s} ({d} paths returned):\n", .{ onchain.registry_repo, pins.before, pins.after, files.len });
         try appendRegistryFiles(a, evidence, coverage, files);
     }
 
@@ -575,16 +573,15 @@ pub const Git = struct {
             }
         }
         if (tags.items.len == 0) return .{};
-        const writer = evidence.writer(a);
-        try writer.writeAll("\n\nHyperlane Rust agent image evidence. GHCR observations describe the tags at review time. Successful main workflow logs corroborate the published manifest digests. Image layers were not opened.\n");
+        try evidence.appendSlice(a, "\n\nHyperlane Rust agent image evidence. GHCR observations describe the tags at review time. Successful main workflow logs corroborate the published manifest digests. Image layers were not opened.\n");
         try self.appendAgentSelectors(path, pr.headRefOid, before, after, evidence, coverage);
         if (tags.items.len > agent_image.max_tags) {
             try coverage.append(a, "Relayer image tags exceeded the verification budget.");
             return .{};
         }
-        var timer = try std.time.Timer.start();
+        var timer = try io.Timer.start();
         const client: github.Client = .{ .cmd = self.cmd, .gh = self.gh, .repo = self.object_cache.repo.name, .calls = self.github_calls };
-        var network_env = std.process.EnvMap.init(a);
+        var network_env = std.process.Environ.Map.init(a);
         defer network_env.deinit();
         var command = self.cmd;
         command.env = &network_env;
@@ -617,14 +614,14 @@ pub const Git = struct {
                     error.OutOfMemory, error.GitHubRateLimited => return err,
                     else => break :check false,
                 };
-                try writer.print("ghcr.io/" ++ agent_image.registry_image ++ ":{s}@{s} was pushed by main workflow run {d} at source {s}.\n", .{ tag, digest, run, commit });
+                try evidence.print(a, "ghcr.io/" ++ agent_image.registry_image ++ ":{s}@{s} was pushed by main workflow run {d} at source {s}.\n", .{ tag, digest, run, commit });
                 break :check true;
             } else false;
             if (!verified) try coverage.append(a, try io.fmt(a, "Could not verify the published digest against a main build log for agent image {s}.", .{tag}));
         }
         if (promotion) |rollout| {
             if (coverage.items.len != 0) return .{};
-            try writer.print("The PR merge base {s} already includes the promoted image source {s}. The changed slots previously used ancestor builds.\n", .{ base, rollout.commit });
+            try evidence.print(a, "The PR merge base {s} already includes the promoted image source {s}. The changed slots previously used ancestor builds.\n", .{ base, rollout.commit });
             return .{ .promotion = true, .optional_start = try self.appendPromotionConfig(path, rollout.previous, rollout.commit, evidence) };
         }
         return .{ .optional_start = try self.appendAgentDiff(path, before, after, commits, evidence, coverage) };
@@ -646,8 +643,7 @@ pub const Git = struct {
         };
         if (!any_changed) return;
         const a = self.cmd.a;
-        const writer = evidence.writer(a);
-        try writer.writeAll("\nPinned scraper and scraper-proxy rollout evidence:\n");
+        try evidence.appendSlice(a, "\nPinned scraper and scraper-proxy rollout evidence:\n");
         var excerpt_bytes: usize = 6 * 1024;
         const deployment_sources = [_]core.EvidenceRequest{
             .{ .path = "typescript/infra/config/environments/mainnet3/agent.ts", .start_line = null, .end_line = null, .line_contains = "tag: mainnetDockerTags.scraper," },
@@ -661,8 +657,8 @@ pub const Git = struct {
                 else => continue,
             };
         }
-        var timer = try std.time.Timer.start();
-        var network_env = std.process.EnvMap.init(a);
+        var timer = try io.Timer.start();
+        var network_env = std.process.Environ.Map.init(a);
         defer network_env.deinit();
         var command = self.cmd;
         command.env = &network_env;
@@ -703,11 +699,11 @@ pub const Git = struct {
                     const run = client.agentImageBuild(image, commit, tag, digest, &timer, registry.limit) catch |err| switch (err) {
                         error.OutOfMemory, error.GitHubRateLimited => return err,
                         else => {
-                            try writer.print("Observed ghcr.io/{s}:{s}@{s}. The tag names source {s}. Talos could not corroborate the digest from the main build.\n", .{ image.repository(), tag, digest, commit });
+                            try evidence.print(a, "Observed ghcr.io/{s}:{s}@{s}. The tag names source {s}. Talos could not corroborate the digest from the main build.\n", .{ image.repository(), tag, digest, commit });
                             break :check false;
                         },
                     };
-                    try writer.print("Verified ghcr.io/{s}:{s}@{s} against main workflow run {d} at source {s}.\n", .{ image.repository(), tag, digest, run, commit });
+                    try evidence.print(a, "Verified ghcr.io/{s}:{s}@{s} against main workflow run {d} at source {s}.\n", .{ image.repository(), tag, digest, run, commit });
                     break :check true;
                 };
                 if (!verified) try coverage.append(a, try io.fmt(a, "Could not verify the published digest against a main build for {s}:{s}.", .{ image.repository(), tag }));
@@ -770,7 +766,7 @@ pub const Git = struct {
         const prefix = patch[0..core.safePrefix(patch, 8 * 1024)];
         if (!std.unicode.utf8ValidateSlice(prefix)) return null;
         const start = evidence.items.len;
-        try evidence.writer(self.cmd.a).print("\nBundled chain configuration diff from the first changed slot's previous image source{s}:\n{s}\n", .{
+        try evidence.print(self.cmd.a, "\nBundled chain configuration diff from the first changed slot's previous image source{s}:\n{s}\n", .{
             if (prefix.len < patch.len) " (excerpt)" else "", prefix,
         });
         return start;
@@ -815,7 +811,7 @@ pub const Git = struct {
                 for (fields, 0..) |field, j| {
                     if (seen[j] or eq(u8, before[offset + j], after[offset + j]) or !eq(u8, io.trim(u8, line, " \t\r"), field)) continue;
                     seen[j] = true;
-                    try evidence.writer(a).print("Pinned deployment selector {s}:{d}-{d}:\n{s}\n{s}\n", .{ filename, number - 1, number, preceding, line });
+                    try evidence.print(a, "Pinned deployment selector {s}:{d}-{d}:\n{s}\n{s}\n", .{ filename, number - 1, number, preceding, line });
                 }
             }
             for (agent_image.roles, 0..) |role, j| {
@@ -845,8 +841,7 @@ pub const Git = struct {
         if (missing_pair) try coverage.append(a, "Some relayer image changes lacked comparable pinned build source.");
         if (pairs.items.len == 0) return null;
 
-        var timer = try std.time.Timer.start();
-        const writer = evidence.writer(a);
+        var timer = try io.Timer.start();
         var inventory_left: usize = agent_image_inventory_limit;
         for (pairs.items) |pair| {
             const seconds = agent_image.remainingSeconds(&timer, 20) catch {
@@ -861,7 +856,7 @@ pub const Git = struct {
                     continue;
                 },
             };
-            try writer.print("\nChanged agent build inputs {s} to {s} ({s} to {s}), in additions/deletions/path format:\n", .{ pair.old, pair.new, pair.base, pair.head });
+            try evidence.print(a, "\nChanged agent build inputs {s} to {s} ({s} to {s}), in additions/deletions/path format:\n", .{ pair.old, pair.new, pair.base, pair.head });
             if (!try appendAgentInventory(a, evidence, inventory, &inventory_left))
                 try coverage.append(a, try io.fmt(a, "The changed build input inventory from {s} to {s} could not include every path.", .{ pair.old, pair.new }));
         }
@@ -869,7 +864,7 @@ pub const Git = struct {
         const excerpt_start = evidence.items.len;
         const order_file = "agent-build-order";
         try io.write(self.cmd.dir, order_file, agent_image_diff_order);
-        defer self.cmd.dir.deleteFile(order_file) catch {};
+        defer self.cmd.dir.deleteFile(io.system(), order_file) catch {};
         const order = try io.fmt(a, "-O{s}/{s}", .{ self.cmd.cwd, order_file });
         const patch_limit = agent_image_diff_limit / pairs.items.len;
         for (pairs.items) |pair| {
@@ -883,14 +878,14 @@ pub const Git = struct {
             if (!std.unicode.utf8ValidateSlice(prefix)) continue;
             const clipped = prefix.len != patch.len;
             const excerpt = if (clipped) prefix[0..(std.mem.lastIndexOfScalar(u8, prefix, '\n') orelse 0)] else prefix;
-            try writer.print("\nPinned agent build-source diff {s} to {s}{s}:\n{s}\n", .{
+            try evidence.print(a, "\nPinned agent build-source diff {s} to {s}{s}:\n{s}\n", .{
                 pair.old, pair.new, if (clipped) " (excerpt)" else "", excerpt,
             });
         }
         return if (excerpt_start < evidence.items.len) excerpt_start else null;
     }
 
-    fn pin(self: Git, repo_dir: std.fs.Dir, path: []const u8, pr: core.Pull) !void {
+    fn pin(self: Git, repo_dir: std.Io.Dir, path: []const u8, pr: core.Pull) !void {
         const a = self.cmd.a;
         if (!core.validOid(pr.headRefOid) or !core.validOid(pr.baseRefOid)) return error.InvalidCommit;
         try self.prepare(repo_dir, path);
@@ -934,7 +929,7 @@ pub const Git = struct {
             try patterns.append(a, '\n');
         }
         try io.write(self.cmd.dir, order_file, patterns.items);
-        defer self.cmd.dir.deleteFile(order_file) catch {};
+        defer self.cmd.dir.deleteFile(io.system(), order_file) catch {};
         const option = try io.fmt(a, "-O{s}/{s}", .{ self.cmd.cwd, order_file });
         const args = diff_flags ++ [_][]const u8{ option, base, head, "--" } ++ excluded_paths;
         return self.git(cache_path, &args, "") catch return error.GitDiffFailed;
@@ -998,15 +993,15 @@ pub const Git = struct {
         if (previous == null and requests.len == 0) return .{};
         if (!core.validOid(pr.headRefOid) or !core.validOid(pr.baseRefOid)) return error.InvalidCommit;
         var repo_dir = (try self.object_cache.repoDir(true)) orelse return error.GitCacheInitFailed;
-        defer repo_dir.close();
-        const parent = try repo_dir.realpathAlloc(a, ".");
+        defer repo_dir.close(io.system());
+        const parent = try repo_dir.realPathFileAlloc(io.system(), ".", a);
         const cache_path = try std.fs.path.join(a, &.{ parent, cache.directory });
-        try self.object_cache.evict(repo_dir, std.time.timestamp());
-        errdefer self.object_cache.evict(repo_dir, std.time.timestamp()) catch |err|
+        try self.object_cache.evict(repo_dir, io.timestamp());
+        errdefer self.object_cache.evict(repo_dir, io.timestamp()) catch |err|
             std.log.warn("Git cache eviction failed for {s} ({s})", .{ self.object_cache.repo.name, @errorName(err) });
         if (!try self.cachedPinsMatch(cache_path, pr)) try self.pin(repo_dir, cache_path, pr);
         const result = try self.readSupplement(cache_path, pr.headRefOid, previous, requests);
-        try self.object_cache.evict(repo_dir, std.time.timestamp());
+        try self.object_cache.evict(repo_dir, io.timestamp());
         return result;
     }
 
@@ -1021,17 +1016,17 @@ pub const Git = struct {
         }
         const curl = io.executable(a, search_path, "curl") catch return results;
         var repo_dir = (try self.object_cache.repoDir(true)) orelse return error.GitCacheInitFailed;
-        defer repo_dir.close();
-        const cache_path = try std.fs.path.join(a, &.{ try repo_dir.realpathAlloc(a, "."), cache.directory });
-        defer self.object_cache.evict(repo_dir, std.time.timestamp()) catch |err|
+        defer repo_dir.close(io.system());
+        const cache_path = try std.fs.path.join(a, &.{ try repo_dir.realPathFileAlloc(io.system(), ".", a), cache.directory });
+        defer self.object_cache.evict(repo_dir, io.timestamp()) catch |err|
             std.log.warn("Git cache eviction failed for {s} ({s})", .{ self.object_cache.repo.name, @errorName(err) });
         if (!try self.cachedPinsMatch(cache_path, pr)) try self.pin(repo_dir, cache_path, pr);
 
-        var env = std.process.EnvMap.init(a);
+        var env = std.process.Environ.Map.init(a);
         defer env.deinit();
         var command = self.cmd;
         command.env = &env;
-        var timer = try std.time.Timer.start();
+        var timer = try io.Timer.start();
         const client: onchain.Client = .{ .cmd = command, .curl = curl, .timer = &timer };
         var pins = std.StringHashMap(?onchain.Pin).init(a);
         defer pins.deinit();
@@ -1067,7 +1062,6 @@ pub const Git = struct {
     fn readSupplement(self: Git, cache_path: []const u8, head: []const u8, previous: ?[]const u8, requests: []const core.EvidenceRequest) !Supplement {
         const a = self.cmd.a;
         var evidence: std.ArrayList(u8) = .empty;
-        const writer = evidence.writer(a);
         var coverage: std.ArrayList([]const u8) = .empty;
         if (previous) |oid| {
             const delta = self.previousDiff(cache_path, oid, head) catch |err| switch (err) {
@@ -1077,17 +1071,17 @@ pub const Git = struct {
             if (delta) |raw| {
                 const prefix = raw[0..core.safePrefix(raw, delta_limit)];
                 if (std.unicode.utf8ValidateSlice(prefix)) {
-                    try writer.print("Previous reviewed head {s} to current head {s}:\n{s}\n", .{ oid, head, prefix });
+                    try evidence.print(a, "Previous reviewed head {s} to current head {s}:\n{s}\n", .{ oid, head, prefix });
                     if (prefix.len != raw.len) {
-                        try writer.writeAll("Previous-head diff was truncated.\n");
+                        try evidence.appendSlice(a, "Previous-head diff was truncated.\n");
                         try coverage.append(a, "The previous diff exceeded the byte limit.");
                     }
                 } else {
-                    try writer.writeAll("The previous diff could not be read as UTF-8.\n");
+                    try evidence.appendSlice(a, "The previous diff could not be read as UTF-8.\n");
                     try coverage.append(a, "The previous diff could not be read as UTF-8.");
                 }
             } else {
-                try writer.writeAll("The previous diff was unavailable.\n");
+                try evidence.appendSlice(a, "The previous diff was unavailable.\n");
                 try coverage.append(a, "The previous diff was unavailable.");
             }
         }
@@ -1096,12 +1090,12 @@ pub const Git = struct {
         var excerpts: std.ArrayList(EvidenceExcerpt) = .empty;
         var omissions: std.ArrayList(u8) = .empty;
         const bounded = requests[0..@min(requests.len, max_requests)];
-        var served: std.StaticBitSet(max_requests) = .initEmpty();
-        var tried_whole: std.StaticBitSet(max_requests) = .initEmpty();
+        var served: std.StaticBitSet(max_requests) = .empty;
+        var tried_whole: std.StaticBitSet(max_requests) = .empty;
         for (bounded, 0..) |request, index| {
             if (served.isSet(index)) continue;
             const start_offset = evidence.items.len;
-            var group: std.StaticBitSet(max_requests) = .initEmpty();
+            var group: std.StaticBitSet(max_requests) = .empty;
             for (bounded[index..], index..) |candidate, position| {
                 if (eq(u8, candidate.path, request.path)) group.set(position);
             }
@@ -1132,14 +1126,14 @@ pub const Git = struct {
                     served.setUnion(group);
                     continue;
                 }
-                try omissions.writer(a).print("Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(err) });
+                try omissions.print(a, "Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(err) });
                 requests_incomplete = true;
             }
         }
         if (requests.len > max_requests) {
             try omissions.appendSlice(a, "Remaining evidence requests omitted (request budget).\n");
         }
-        try writer.writeAll(omissions.items);
+        try evidence.appendSlice(a, omissions.items);
         if (requests_incomplete) try coverage.append(a, "Some requested pinned source excerpts were omitted or clipped.");
         return .{
             .evidence = evidence.items,
@@ -1164,7 +1158,7 @@ pub const Git = struct {
         const lines = std.mem.count(u8, blob, "\n") +
             @intFromBool(blob.len != 0 and blob[blob.len - 1] != '\n');
         const start = evidence.items.len;
-        try evidence.writer(self.cmd.a).print("\nComplete pinned head file {s} ({d} lines):\n{s}\n", .{ name, lines, blob });
+        try evidence.print(self.cmd.a, "\nComplete pinned head file {s} ({d} lines):\n{s}\n", .{ name, lines, blob });
         remaining.* -= evidence.items.len - start;
         return true;
     }
@@ -1218,7 +1212,7 @@ pub const Git = struct {
         }
         const complete = !(excerpt.more and lines.clipped) and prefix.len == excerpt.text.len;
         const start = evidence.items.len;
-        try evidence.writer(a).print("\nPinned head file {s}, lines {d}-{d}{s}:\n{s}\n", .{
+        try evidence.print(a, "\nPinned head file {s}, lines {d}-{d}{s}:\n{s}\n", .{
             name, lines.start, end, if (complete) "" else " (excerpt clipped by budget)", prefix,
         });
         remaining.* -= evidence.items.len - start;
@@ -1256,7 +1250,7 @@ pub const Git = struct {
     fn readBlobs(self: Git, path: []const u8, head: []const u8, names: []const []const u8, remaining: usize) ![batch_size]?[]const u8 {
         const a = self.cmd.a;
         var input: std.ArrayList(u8) = .empty;
-        for (names) |name| try input.writer(a).print("{s}:{s}\n", .{ head, name });
+        for (names) |name| try input.print(a, "{s}:{s}\n", .{ head, name });
         var info = try self.git(path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items);
         input.clearRetainingCapacity();
         var requests: [batch_size]?BlobHeader = @splat(null);
@@ -1266,7 +1260,7 @@ pub const Git = struct {
             const header = try blobHeader(line);
             if (!header.is_blob or header.size > @min(remaining, max_blob_size)) continue;
             request.* = header;
-            try input.writer(a).print("{s}\n", .{header.oid});
+            try input.print(a, "{s}\n", .{header.oid});
         }
         if (info.len != 0) return error.InvalidGitBatch;
         var blobs: [batch_size]?[]const u8 = @splat(null);
@@ -1393,7 +1387,7 @@ fn appendAgentInventory(a: A, evidence: *std.ArrayList(u8), inventory: []const u
             continue;
         }
         if (record.len + 1 > remaining.*) return false;
-        try evidence.writer(a).print("{s}\n", .{record});
+        try evidence.print(a, "{s}\n", .{record});
         remaining.* -= record.len + 1;
     }
     return complete;
@@ -1421,8 +1415,7 @@ fn appendRegistryFiles(a: A, evidence: *std.ArrayList(u8), coverage: *std.ArrayL
             omitted += 1;
             continue;
         }
-        const writer = evidence.writer(a);
-        try writer.print(heading, .{ original, file.filename });
+        try evidence.print(a, heading, .{ original, file.filename });
         if (!registryPatchComplete(file)) {
             unavailable += 1;
             continue;
@@ -1432,7 +1425,7 @@ fn appendRegistryFiles(a: A, evidence: *std.ArrayList(u8), coverage: *std.ArrayL
                 omitted += 1;
                 continue;
             }
-            try writer.print("{s}\n", .{patch});
+            try evidence.print(a, "{s}\n", .{patch});
         }
     }
     if (unavailable != 0) try coverage.append(a, try io.fmt(a, "Registry changes unavailable, partial, or excluded for {d} path{s}.", .{ unavailable, if (unavailable == 1) "" else "s" }));
@@ -1599,7 +1592,7 @@ fn appendBlob(evidence: *std.ArrayList(u8), a: A, name: []const u8, blob: []cons
     const overhead = name.len + 40;
     if (blob.len > max_blob_size or blob.len + overhead > remaining.* or !std.unicode.utf8ValidateSlice(blob) or
         std.mem.indexOfScalar(u8, blob, 0) != null) return;
-    try evidence.writer(a).print("\n\nHead file {s}:\n{s}", .{ name, blob });
+    try evidence.print(a, "\n\nHead file {s}:\n{s}", .{ name, blob });
     remaining.* -= blob.len + overhead;
 }
 
@@ -1728,7 +1721,7 @@ test "registry evidence retains exact text patches and withholds approval on omi
     try t.expectEqualStrings("Registry changes unavailable, partial, or excluded for 4 paths.", coverage.items[0]);
     const oversized = [_]github.File{.{
         .filename = "big.yaml",
-        .patch = "@@ -0,0 +1 @@\n+" ++ "x" ** registry_diff_limit,
+        .patch = "@@ -0,0 +1 @@\n+" ++ io.repeat("x", registry_diff_limit),
         .additions = 1,
         .deletions = 0,
     }};
@@ -1772,15 +1765,15 @@ test "batch blobs use size framing and reject mismatched responses" {
 test "pinned source reads exact trees and prioritizes active review anchors in a large diff" {
     const t = std.testing;
     const bin = "/usr/bin/git";
-    std.fs.accessAbsolute(bin, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.accessAbsolute(io.system(), bin, .{}) catch return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const path = try io.temp(a);
-    defer std.fs.deleteTreeAbsolute(path) catch {};
-    var dir = try std.fs.openDirAbsolute(path, .{});
-    defer dir.close();
-    var env = std.process.EnvMap.init(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), path, .{});
+    defer dir.close(io.system());
+    var env = std.process.Environ.Map.init(a);
     try env.put("PATH", "/usr/bin:/bin");
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
     try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -1816,7 +1809,7 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
         .{ .path = "../caller.zig", .start_line = null, .end_line = null },
         .{ .path = "untracked.zig", .start_line = 1, .end_line = null },
         .{ .path = "caller.zig", .start_line = 20, .end_line = null },
-    } ++ [_]core.EvidenceRequest{.{ .path = ".env.local", .start_line = null, .end_line = null }} ** (max_requests - 6) ++
+    } ++ @as([max_requests - 6]core.EvidenceRequest, @splat(.{ .path = ".env.local", .start_line = null, .end_line = null })) ++
         [_]core.EvidenceRequest{.{ .path = "over-budget.zig", .start_line = 1, .end_line = null }};
     const result = try git.readSupplement(path, commits[1], commits[0], &requests);
     try t.expect(result.limited);
@@ -1870,7 +1863,7 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
     missing.line = 9;
     const threads: []const core.Thread = &.{ current, duplicate, stale, left, missing };
 
-    const docs_blob = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, "large docs\n" ** 20000), "\n");
+    const docs_blob = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, io.repeat("large docs\n", 20000)), "\n");
     const risk_blob = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, "owner: new\n"), "\n");
     const active_blob = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, "start\nactive anchor\nend\n"), "\n");
     const new_tree = try io.fmt(a, "100644 blob {s}\t{s}\n100644 blob {s}\t{s}\n100644 blob {s}\t{s}\n", .{
@@ -1961,7 +1954,7 @@ test "source excerpts cap requested lines and preserve the last line without a n
 
 test "an exact source anchor fetches a declaration beyond the first excerpt" {
     const t = std.testing;
-    const source = "// prefix\n" ** 180 ++ "function parseId(value: unknown) {\n  return value;\n}\n" ++ "// suffix\n" ** 100;
+    const source = io.repeat("// prefix\n", 180) ++ "function parseId(value: unknown) {\n  return value;\n}\n" ++ io.repeat("// suffix\n", 100);
     const matches = try anchorMatches(source, "function parseId(");
     try t.expectEqualSlices(u32, &.{181}, matches.lines[0..matches.len]);
     const excerpt = try excerptLines(source, try excerptRange(matches.lines[0] - 6, matches.lines[0] + 80));

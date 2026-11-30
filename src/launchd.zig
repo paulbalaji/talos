@@ -43,16 +43,17 @@ fn manageService(cmd: io.Command, home: []const u8, path_env: []const u8, root: 
     }
     const a = cmd.a;
     const agents = try std.fs.path.join(a, &.{ home, "Library", "LaunchAgents" });
-    try std.fs.cwd().makePath(agents);
-    var dir = try std.fs.openDirAbsolute(agents, .{});
-    defer dir.close();
+    try std.Io.Dir.cwd().createDirPath(io.system(), agents);
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), agents, .{});
+    defer dir.close(io.system());
     const name = try io.fmt(a, "{s}.plist", .{label});
     const full_path = try std.fs.path.join(a, &.{ agents, name });
-    const domain = try io.fmt(a, "gui/{d}", .{std.posix.getuid()});
+    const domain = try io.fmt(a, "gui/{d}", .{std.c.getuid()});
     const service = try io.fmt(a, "{s}/{s}", .{ domain, label });
     const owner = try io.fmt(a, "<key>WorkingDirectory</key><string>{s}</string>", .{try xml(a, root)});
-    const existing = dir.readFileAlloc(a, name, 128 * 1024) catch |err| switch (err) {
+    const existing = io.readFile(dir, a, name, 128 * 1024) catch |err| switch (err) {
         error.FileNotFound => null,
+        error.StreamTooLong => return error.FileTooBig,
         else => return err,
     };
     if (existing) |data| {
@@ -60,7 +61,7 @@ fn manageService(cmd: io.Command, home: []const u8, path_env: []const u8, root: 
     }
     if (install) {
         if (existing != null) return error.SchedulerAlreadyInstalled;
-        const self = try std.fs.selfExePathAlloc(a);
+        const self = try std.process.executablePathAlloc(io.system(), a);
         const args = if (dashboard_port) |port|
             try io.fmt(a, "<string>dashboard</string><string>--port</string><string>{d}</string>", .{port})
         else
@@ -84,7 +85,7 @@ fn manageService(cmd: io.Command, home: []const u8, path_env: []const u8, root: 
             \\
         , .{ label, try xml(a, self), try xml(a, root), args, owner, schedule, try xml(a, path_env), try xml(a, root), log_retention.filename });
         try io.write(dir, name, body);
-        errdefer dir.deleteFile(name) catch {};
+        errdefer dir.deleteFile(io.system(), name) catch {};
         _ = cmd.run(&.{ "/bin/launchctl", "bootstrap", domain, full_path }, "", 15) catch
             return error.SchedulerBootstrapFailed;
         // An explicitly disabled label stays disabled across removal on macOS.
@@ -98,7 +99,7 @@ fn manageService(cmd: io.Command, home: []const u8, path_env: []const u8, root: 
         } else |err| {
             if (err != error.SubprocessFailed) return err;
         }
-        try dir.deleteFile(name);
+        try dir.deleteFile(io.system(), name);
         try io.out("Removed {s}\n", .{service});
     }
 }
