@@ -287,16 +287,15 @@ fn buildJobRow(a: A, entry: core.Entry, job: ?core.Job, seen_: ?core.Seen, attem
     }
     const stack_wait = if (job) |current| !ignored and current.phase == .pending and stack.analysisBlocked(entry, current) else false;
     const blocked = if (stack_wait) publication_blocked else null;
-    var last_error: ?[]const u8 = null;
-    var last_error_at: ?i64 = null;
-    var errors = std.mem.reverseIterator(entry.errors);
-    while (errors.next()) |entry_error| {
-        if (entry_error.number == seen.number) {
-            last_error = entry_error.detail;
-            last_error_at = entry_error.at;
-            break;
-        }
-    }
+    // Repository issues have no head and cannot diagnose a legacy job.
+    const failure = if (job) |current| failure: {
+        if (ignored or active.items.len != 0 or !io.eq(u8, current.head, seen.head)) break :failure null;
+        break :failure switch (current.phase) {
+            .failed => current.last_failure,
+            .pending, .uncertain => if (current.attempts != 0) current.last_failure else null,
+            .complete => null,
+        };
+    } else null;
     const phase = if (ignored) "ignored" else if (job) |current| @tagName(current.phase) else "baseline";
     const eligible_at: ?i64 = if (job) |current|
         if (!availability.paused and active.items.len == 0) availability.budget.eligibleAt(entry, current, now, 0, availability.usage) else null
@@ -361,8 +360,8 @@ fn buildJobRow(a: A, entry: core.Entry, job: ?core.Job, seen_: ?core.Seen, attem
         .eligible_at = eligible_at,
         .wait = wait,
         .attempts = if (job) |current| current.attempts else 0,
-        .last_error = last_error,
-        .last_error_at = last_error_at,
+        .last_error = if (failure) |detail| detail.code else null,
+        .last_error_at = if (failure) |detail| detail.at else null,
         .outcome = if (job) |current| current.outcome else null,
         .verdict = verdict,
         .coverage_plan = plan,
@@ -373,6 +372,47 @@ fn buildJobRow(a: A, entry: core.Entry, job: ?core.Job, seen_: ?core.Seen, attem
         .stack = stack_number,
         .all_models = if (job) |current| current.options.all_models or (progress != null and progress.?.all_models) else false,
     };
+}
+
+test "queue diagnostics belong to the exact failed job" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = io.repeat("a", 40);
+    const replacement = io.repeat("b", 40);
+    var jobs = [_]core.Job{ .{ .number = 7, .head = head }, .{ .number = 7, .head = replacement } };
+    var seen = [_]core.Seen{.{ .number = 7, .head = head }};
+    var entry: core.Entry = .{ .repo = .{ .name = "example/repo", .login = "reviewer" }, .jobs = jobs[0..1], .seen = &seen };
+    const availability: Availability = .{ .now = 1000, .paused = false };
+    try core.recordFailure(&entry, a, &jobs[0], 990, error.GitHubThreadsFailed);
+    const retry = (try jobRow(a, entry, 7, &.{}, availability, null)).?;
+    try t.expectEqualStrings("GitHubThreadsFailed", retry.last_error.?);
+    try t.expectEqual(@as(?i64, 990), retry.last_error_at);
+    try t.expectEqual(@as(?JobWait, .retry), retry.wait);
+
+    const legacy = try io.parse(a, core.Job, "{\"number\":7,\"head\":\"" ++ head ++ "\",\"attempts\":1,\"next\":1020}");
+    try t.expectEqual(@as(?[]const u8, null), (try buildJobRow(a, entry, legacy, null, &.{}, availability)).last_error);
+
+    for (0..5) |_| try core.recordFailure(&entry, a, &jobs[0], 990, error.GitHubThreadsFailed);
+    const terminal = (try jobRow(a, entry, 7, &.{}, availability, null)).?;
+    try t.expectEqualStrings("failed", terminal.phase);
+    try t.expectEqualStrings("GitHubThreadsFailed", terminal.last_error.?);
+
+    seen[0].head = replacement;
+    const superseded = (try jobRow(a, entry, 7, &.{}, availability, null)).?;
+    try t.expectEqual(@as(?[]const u8, null), superseded.last_error);
+    entry.jobs = &jobs;
+    const fresh = (try jobRow(a, entry, 7, &.{}, availability, null)).?;
+    try t.expectEqualStrings(replacement, fresh.head);
+    try t.expectEqual(@as(?[]const u8, null), fresh.last_error);
+
+    seen[0].head = head;
+    jobs[0].phase = .complete;
+    try t.expectEqual(@as(?[]const u8, null), (try jobRow(a, entry, 7, &.{}, availability, null)).?.last_error);
+    try entry.queueReview(a, .{ .number = 7, .headRefOid = head, .isDraft = false }, null, true);
+    try t.expectEqual(@as(u8, 0), jobs[0].attempts);
+    try t.expect(jobs[0].last_failure == null);
 }
 
 test "queue rows distinguish durable publication, limited coverage and cooldown" {
