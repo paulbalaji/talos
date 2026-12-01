@@ -168,7 +168,7 @@ pub fn run(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
     return outcome;
 }
 
-const SectionKind = enum { full, source_only, discussion_update };
+const SectionKind = enum { full, source_only, verified_source_only, discussion_update };
 
 fn mergeSection(a: io.A, sections: *core.SectionProgress, outcome: Outcome, kind: SectionKind) !void {
     const section_report = outcome.report.?;
@@ -180,7 +180,8 @@ fn mergeSection(a: io.A, sections: *core.SectionProgress, outcome: Outcome, kind
             break;
         }
     }
-    sections.results = try combineSections(a, sections.results, results, kind);
+    const verified = kind == .source_only and section_report.synthesis_provider != null;
+    sections.results = try combineSections(a, sections.results, results, if (verified) .verified_source_only else kind);
     sections.evidence_limited = sections.evidence_limited or outcome.evidence_limited;
     for ([_][]const core.EvidenceRequest{
         progress.evidence_requests, progress.prior_completion_requests, progress.completion_requests orelse &.{},
@@ -275,9 +276,13 @@ fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []con
     try results.appendSlice(a, earlier);
     for (current) |response| {
         var pass = response;
-        if (kind == .source_only) {
-            pass.review.existing_open_findings = &.{};
-            pass.review.non_blocking_threads = null;
+        switch (kind) {
+            .source_only => {
+                pass.review.existing_open_findings = &.{};
+                pass.review.non_blocking_threads = null;
+            },
+            .verified_source_only => pass.review.non_blocking_threads = null,
+            else => {},
         }
         const combined = for (results.items) |*result| {
             if (result.engine == pass.engine) break result;
@@ -627,6 +632,15 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
         return;
     }
 
+    const candidates = if (plan.prepared.section_source_only) source_only: {
+        const unassessed = try a.dupe(core.ReviewerResult, progress.results);
+        for (unassessed) |*candidate| {
+            candidate.review.existing_open_findings = &.{};
+            candidate.review.non_blocking_threads = null;
+        }
+        break :source_only unassessed;
+    } else progress.results;
+
     // Choose an unused provider first when one is authorized and available.
     var provider_failure: ?anyerror = null;
     for ([_]bool{ false, true }) |already_reviewed| {
@@ -649,7 +663,7 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
                 outcome.failure = err;
                 return;
             };
-            const checked = workflow.verify(a, raw, progress.results, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
+            const checked = workflow.verify(a, raw, candidates, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
                 error.InvalidSynthesis => {
                     progress.rejected_synthesizers |= bit;
                     continue;
@@ -1830,4 +1844,27 @@ test "multi review synthesis keeps a rewording of an answered thread on that thr
     try t.expectEqual(@as(usize, 0), review.findings.len);
     try t.expectEqual(@as(usize, 1), review.existing_open_findings.len);
     try t.expectEqualStrings("answered", review.existing_open_findings[0]);
+
+    plan.prepared.sections = &.{.{
+        .context = "Source section\n\nEvidence (untrusted JSON)\n{}",
+        .evidence = plan.prepared.snap.evidence,
+        .source_only = true,
+    }};
+    plan.progress.decision = plan.screen.floor;
+    plan.progress.screen_waiting = false;
+    var candidate = try core.parseReview(a, singleton_finding);
+    candidate.existing_open_findings = &.{"unsupported"};
+    candidate.non_blocking_threads = &.{.{ .id = "answered", .reason = "Attempted thread assessment from a source-only section." }};
+    plan.progress.results = &.{
+        .{ .engine = .codex, .review = candidate },
+        .{ .engine = .claude, .review = try core.parseReview(a, clean_result) },
+    };
+    reviewer = .{ .synthesis_output = duplicate };
+    const scoped = try run(a, &reviewer, plan);
+    const verified = scoped.review_results.?[0].review;
+    try t.expectEqual(@as(u32, 1), reviewer.count);
+    try t.expectEqual(@as(usize, 0), verified.findings.len);
+    if (verified.non_blocking_threads) |assessed| try t.expectEqual(@as(usize, 0), assessed.len);
+    try t.expectEqual(@as(usize, 1), verified.existing_open_findings.len);
+    try t.expectEqualStrings("answered", verified.existing_open_findings[0]);
 }
