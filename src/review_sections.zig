@@ -24,6 +24,20 @@ fn nextBlock(patch: []const u8, offset: *usize) ?Block {
 
 pub const Counts = struct { total_units: usize, included_units: usize };
 
+pub fn includesHeadPath(patch: []const u8, path: []const u8) bool {
+    var offset: usize = 0;
+    while (nextBlock(patch, &offset)) |block| {
+        if (!block.file) continue;
+        var lines = std.mem.splitScalar(u8, patch[block.start..block.end], '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "+++ b/")) continue;
+            const name = std.mem.trimEnd(u8, line["+++ b/".len..], "\t\r");
+            if (std.mem.eql(u8, name, path)) return true;
+        }
+    }
+    return false;
+}
+
 // A unit is one hunk or a file change with metadata and no hunks.
 pub fn countUnits(patch: []const u8, end: usize) Counts {
     var counts: Counts = .{ .total_units = 0, .included_units = 0 };

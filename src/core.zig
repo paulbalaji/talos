@@ -303,6 +303,50 @@ pub const Discussion = struct {
         return .{ .threads = threads, .comments = self.comments };
     }
 
+    fn repliedInSection(self: Discussion, a: A, patch: []const u8, author: []const u8, budget: usize) ![]const Thread {
+        var remaining = budget;
+        var selected: std.ArrayList(Thread) = .empty;
+        var index = self.threads.len;
+        while (index != 0) {
+            index -= 1;
+            const thread = self.threads[index];
+            // A resolved thread is settled history. Telling a section not to repeat it could hide a regressed fix.
+            if (thread.isResolved or thread.replies.len < 2 or !review_sections.includesHeadPath(patch, thread.path)) continue;
+            const root = thread.replies[0];
+            const reviewer = root.author orelse continue;
+            if (std.ascii.eqlIgnoreCase(reviewer.login, author)) continue;
+            const response = authorReply(thread, author, true) orelse continue;
+            var excerpts = [_]Reply{ root, response };
+            for (&excerpts) |*reply| {
+                const end = safePrefix(reply.body, 480);
+                reply.truncated = reply.truncated or end < reply.body.len;
+                reply.body = reply.body[0..end];
+            }
+            var compact = thread;
+            compact.replies = &excerpts;
+            compact.truncated = compact.truncated or thread.replies.len != 2 or excerpts[0].truncated or excerpts[1].truncated;
+            const encoded = try io.json(a, compact);
+            defer a.free(encoded);
+            if (encoded.len + 1 > remaining) continue;
+            remaining -= encoded.len + 1;
+            compact.replies = try a.dupe(Reply, &excerpts);
+            try selected.append(a, compact);
+        }
+        return selected.items;
+    }
+
+    fn authorReply(thread: Thread, author: []const u8, allow_truncated: bool) ?Reply {
+        var index = thread.replies.len;
+        while (index > 1) {
+            index -= 1;
+            const reply = thread.replies[index];
+            if (human(reply, null) and std.ascii.eqlIgnoreCase(reply.author.?.login, author) and
+                (allow_truncated or !reply.truncated) and !courtesy(reply) and
+                io.trim(u8, reply.body, " \t\r\n").len != 0) return reply;
+        }
+        return null;
+    }
+
     fn hashPart(a: A, hash: *Sha256, part: anytype) !void {
         const encoded = try io.json(a, part);
         defer a.free(encoded);
@@ -1373,29 +1417,33 @@ fn threadAssessment(result: ReviewerResult, id: []const u8) ?ThreadAssessment {
     return null;
 }
 
+pub const RepliedFinding = struct { finding: Finding, reply: Reply };
+
+pub fn repliedFinding(thread: Thread, login: []const u8, author: []const u8) ?RepliedFinding {
+    if (thread.isResolved or thread.isOutdated or thread.diffSide != .RIGHT or thread.replies.len < 2) return null;
+    const line = thread.line orelse return null;
+    const root = thread.replies[0];
+    const reviewer = root.author orelse return null;
+    if (!std.ascii.eqlIgnoreCase(reviewer.login, login) or root.truncated) return null;
+    const prefix = "**P3.** ";
+    if (root.body.len <= prefix.len or !std.mem.startsWith(u8, root.body, "**") or
+        !eq(u8, root.body[4..prefix.len], prefix[4..])) return null;
+    const severity = std.meta.stringToEnum(Severity, root.body[2..4]) orelse return null;
+    const original = root.body[prefix.len..];
+    if (std.mem.indexOf(u8, original, "\n\n**P") != null) return null;
+    const reply = Discussion.authorReply(thread, author, false) orelse return null;
+    return .{ .finding = .{ .severity = severity, .path = thread.path, .line = line, .body = original }, .reply = reply };
+}
+
 fn repliedThread(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding) !?[]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(a);
     for (threads) |thread| {
-        if (thread.isResolved or thread.isOutdated or thread.diffSide != .RIGHT or thread.line != finding.line or
-            !eq(u8, thread.path, finding.path) or thread.replies.len < 2) continue;
-        const root = thread.replies[0];
-        const reviewer = root.author orelse continue;
-        if (!std.ascii.eqlIgnoreCase(reviewer.login, login) or root.truncated) continue;
-        const prefix = "**P3.** ";
-        if (root.body.len <= prefix.len or !std.mem.startsWith(u8, root.body, "**") or
-            !eq(u8, root.body[4..prefix.len], prefix[4..])) continue;
-        const severity = std.meta.stringToEnum(Severity, root.body[2..4]) orelse continue;
-        if (@backingInt(finding.severity) < @backingInt(severity)) continue;
-        const original = root.body[prefix.len..];
-        if (std.mem.indexOf(u8, original, "\n\n**P") != null) continue;
-        for (thread.replies[1..]) |reply| {
-            if (!Discussion.human(reply, null) or !std.ascii.eqlIgnoreCase(reply.author.?.login, author) or
-                reply.truncated or Discussion.courtesy(reply) or io.trim(u8, reply.body, " \t\r\n").len == 0) continue;
-            if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
-            if (repeat_review.paraphrase(original, rendered.items)) return thread.id;
-            break;
-        }
+        if (thread.line != finding.line or !eq(u8, thread.path, finding.path)) continue;
+        const prior = (repliedFinding(thread, login, author) orelse continue).finding;
+        if (@backingInt(finding.severity) < @backingInt(prior.severity)) continue;
+        if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
+        if (repeat_review.paraphrase(prior.body, rendered.items)) return thread.id;
     }
     return null;
 }
@@ -2570,6 +2618,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     var compact_discussion: ?Discussion = null;
     var has_thread_section = false;
     const separate_threads = "Assess only source in this section. Thread assessment is handled separately. Report independently verified source defects as findings on changed lines.\n\n";
+    const prior_threads = "Use the included prior findings and author replies to avoid repeating the same issue. Full thread assessment is handled separately. Report independently verified new source defects on changed lines.\n\n";
     const historical: PriorDelta = .{ .coverage_reasons = prior_delta.coverage_reasons };
     const briefing = "Review this diff section. Assess all changed hunks supplied here, and report findings only on those hunks. " ++
         "Assess an existing thread here if its evidence is present. Other sections are reviewed separately. " ++
@@ -2614,6 +2663,19 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
             const conversation_only: Discussion = .{ .comments = section_discussion.comments };
             rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
             section_notice = separate_threads;
+            if (pr.author) |author| {
+                const budget = @min(8 * 1024, hard_limit -| briefing.len -| prior_threads.len -| rendered.len);
+                const replies = try discussion.repliedInSection(scratch, patch, author.login, budget);
+                if (replies.len != 0) {
+                    const with_replies: Discussion = .{ .threads = replies, .comments = conversation_only.comments };
+                    const candidate_render = try reviewPrompt(scratch, repo, pr, scoped, with_replies, null, null, historical, inherited, options);
+                    // Optional history must never cost the section its place.
+                    if (briefing.len + prior_threads.len + candidate_render.len <= hard_limit) {
+                        rendered = candidate_render;
+                        section_notice = prior_threads;
+                    }
+                }
+            }
         }
         if (briefing.len + section_notice.len + rendered.len > hard_limit) {
             try scoped.markLimited(a, "Some merge-base diff sections did not fit alongside the review context.");
@@ -2737,6 +2799,111 @@ test "resolved and automated transcripts cannot crowd source sections out of a r
     try t.expect(std.mem.indexOf(u8, sections[0].context, "long bot transcript") == null);
     try t.expect(std.mem.indexOf(u8, sections[0].context, "Keep the bot's claim.") != null);
     try t.expect(std.mem.indexOf(u8, sections[0].context, "long automation transcript") == null);
+}
+
+test "source-only sections retain the author replies for their own paths" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "diff --git a/first.zig b/first.zig\n--- a/first.zig\n+++ b/first.zig\n@@ -3 +3 @@\n+" ++ io.repeat("x", 32_000) ++ "\n";
+    const second = "diff --git a/second.zig b/second.zig\n--- a/second.zig\n+++ b/second.zig\n@@ -3 +3 @@\n+" ++ io.repeat("y", 32_000) ++ "\n";
+    const evidence = "Merge-base diff:\n" ++ first;
+    var snap: Snapshot = .{
+        .merge_base = io.repeat("b", 40),
+        .evidence = evidence,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = first ++ second, .start = evidence.len - first.len, .end = evidence.len },
+    };
+    const unrelated: Thread = .{
+        .id = "unrelated",
+        .isResolved = false,
+        .isOutdated = false,
+        .path = "elsewhere.zig",
+        .line = 3,
+        .replies = &.{.{ .author = .{ .login = "reviewer" }, .body = "Unrelated transcript." ++ io.repeat("z", 2400), .url = "other" }},
+    };
+    var first_thread = unrelated;
+    first_thread.id = "first";
+    first_thread.path = "first.zig";
+    first_thread.replies = &.{
+        .{ .author = .{ .login = "reviewer" }, .body = "Wait for both deployments.", .url = "first finding" },
+        .{ .author = .{ .login = "author" }, .body = "Keep the existing test setup.", .url = "first reply" },
+    };
+    var second_thread = first_thread;
+    second_thread.id = "second";
+    second_thread.path = "second.zig";
+    second_thread.replies = &.{
+        first_thread.replies[0],
+        .{ .author = .{ .login = "author" }, .body = "The alternate caller is out of scope.", .url = "second reply" },
+    };
+    const threads = @as([32]Thread, @splat(unrelated)) ++ [_]Thread{ first_thread, second_thread };
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .isDraft = false, .author = .{ .login = "author" } };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    const sections = try prepareSections(a, repo, pr, &snap, .{ .threads = &threads }, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), sections.len);
+    try t.expect(sections[0].source_only and sections[1].source_only);
+    try t.expect(snap.limited);
+    try t.expect(std.mem.indexOf(u8, sections[0].context, "Keep the existing test setup.") != null);
+    try t.expect(std.mem.indexOf(u8, sections[0].context, "alternate caller") == null);
+    try t.expect(std.mem.indexOf(u8, sections[1].context, "alternate caller") != null);
+    try t.expect(std.mem.indexOf(u8, sections[1].context, "Unrelated transcript.") == null);
+
+    var resolved = first_thread;
+    resolved.id = "resolved";
+    resolved.isResolved = true;
+    resolved.replies = &.{ first_thread.replies[0], .{ .author = .{ .login = "author" }, .body = "Fixed in the last push.", .url = "resolved reply" } };
+    const with_resolved = threads ++ [_]Thread{resolved};
+    const settled = try prepareSections(a, repo, pr, &snap, .{ .threads = &with_resolved }, null, null, .{}, .{}, .{});
+    try t.expect(std.mem.indexOf(u8, settled[0].context, "Keep the existing test setup.") != null);
+    try t.expect(std.mem.indexOf(u8, settled[0].context, "Fixed in the last push.") == null);
+}
+
+test "source-only section history stays inside its budget and never drops the section" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "diff --git a/first.zig b/first.zig\n--- a/first.zig\n+++ b/first.zig\n@@ -3 +3 @@\n+" ++ io.repeat("x", 32_000) ++ "\n";
+    const second = "diff --git a/second.zig b/second.zig\n--- a/second.zig\n+++ b/second.zig\n@@ -3 +3 @@\n+" ++ io.repeat("y", 32_000) ++ "\n";
+    const evidence = "Merge-base diff:\n" ++ first;
+    var snap: Snapshot = .{
+        .merge_base = io.repeat("b", 40),
+        .evidence = evidence,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = first ++ second, .start = evidence.len - first.len, .end = evidence.len },
+    };
+    const filler: Thread = .{
+        .id = "filler",
+        .isResolved = false,
+        .isOutdated = false,
+        .path = "elsewhere.zig",
+        .line = 3,
+        .replies = &.{.{ .author = .{ .login = "reviewer" }, .body = "Filler transcript." ++ io.repeat("z", 2400), .url = "other" }},
+    };
+    var answered = filler;
+    answered.path = "first.zig";
+    answered.replies = &.{
+        .{ .author = .{ .login = "reviewer" }, .body = "Answered finding. " ++ io.repeat("f", 700), .url = "finding" },
+        .{ .author = .{ .login = "author" }, .body = "Author reply. " ++ io.repeat("r", 700), .url = "reply" },
+    };
+    // Twenty answered threads need about twice the 8 KiB history budget.
+    var threads = @as([32]Thread, @splat(filler)) ++ @as([20]Thread, @splat(answered));
+    for (threads[32..], 0..) |*thread, i| thread.id = try io.fmt(a, "answered-{d}", .{i});
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .isDraft = false, .author = .{ .login = "author" } };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    const sections = try prepareSections(a, repo, pr, &snap, .{ .threads = &threads }, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), sections.len);
+    const kept = std.mem.count(u8, sections[0].context, "Answered finding.");
+    try t.expect(kept > 0 and kept < 20);
+    try t.expect(sections[0].context.len <= review_context_limit - 20 * 1024);
+    try t.expect(std.mem.indexOf(u8, sections[1].context, "Answered finding.") == null);
+    try t.expect(std.mem.indexOf(u8, sections[1].context, "Use the included prior findings") == null);
+    // An added line that looks like a file header is hunk content, not a path.
+    try t.expect(review_sections.includesHeadPath("diff --git a/a.zig b/a.zig\n--- a/a.zig\n+++ b/a.zig\n@@ -1 +1 @@\n+++ b/b.zig\n", "a.zig"));
+    try t.expect(!review_sections.includesHeadPath("diff --git a/a.zig b/a.zig\n--- a/a.zig\n+++ b/a.zig\n@@ -1 +1 @@\n+++ b/b.zig\n", "b.zig"));
 }
 
 test "a stale review target makes repository discovery due before retry" {
