@@ -495,6 +495,33 @@ test "dropping optional image patch excerpts does not veto a covered approval" {
     try t.expect(std.mem.indexOf(u8, fake.prompt_text, "ZZZZ") == null);
 }
 
+test "nearby test source is dropped before the previous review delta" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const required = "Required diff.\n" ++ io.repeat("x", 82 * 1024);
+    const optional = "\nNearby test excerpt.\n" ++ io.repeat("y", 7 * 1024);
+    const prior: core.Prior = .{ .id = 10, .state = "COMMENTED", .commit_id = changed, .user = .{ .login = repo.login }, .body = null };
+    var fake: Fake = .{
+        .a = a,
+        .result = clean,
+        .previous_reviews = &.{prior},
+        .previous_delta = "Earlier pin comparison.\n" ++ io.repeat("z", 6 * 1024),
+        .pinned_snapshot = .{
+            .merge_base = base,
+            .evidence = required ++ optional,
+            .nearby_test_start = required.len,
+        },
+    };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const review = (try core.run(a, &fake, repo, &job, .{ .preview = .{} })).?;
+    try t.expect(review.explanation.?.coverage.complete);
+    try t.expect(std.mem.indexOf(u8, fake.prompt_text, "Required diff.") != null);
+    try t.expect(std.mem.indexOf(u8, fake.prompt_text, "Earlier pin comparison.") != null);
+    try t.expect(std.mem.indexOf(u8, fake.prompt_text, "Nearby test excerpt.") == null);
+    try t.expect(std.mem.indexOf(u8, fake.prompt_text, "neighboring test in the supplied source") == null);
+}
+
 test "a capacity sync requires the proposed value from a pinned resolved module" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

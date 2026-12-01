@@ -479,6 +479,7 @@ pub const Snapshot = struct {
     registry_logo_only: bool = false,
     relayer_promotion: bool = false,
     optional_evidence_start: ?usize = null,
+    nearby_test_start: ?usize = null,
     onchain_reads: []const onchain.Request = &.{},
     diff: ?struct { patch: []const u8, start: usize, end: usize } = null,
     missing_changed_files: usize = 0,
@@ -1145,6 +1146,8 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(a);
     try rendered.print(a, "{s}\n{s}", .{ instructions, schema });
+    if (snap.nearby_test_start != null)
+        try rendered.appendSlice(a, "\n\nFor a material change with a neighboring test in the supplied source, check that the test reaches the affected case and its assertion distinguishes the changed outcome. Scope test coverage claims to the tests you can inspect. If a caller is needed to tell, request that pinned source.");
     if (snap.checked_env_examples != 0) {
         try rendered.print(a, "\n\nTalos checked {d} modified .env.example files at the pinned merge base and head. Only comments or blank lines changed. Assignments are identical. The example file contents are withheld.", .{snap.checked_env_examples});
     }
@@ -2562,6 +2565,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     scoped.coverage_reasons = reasons.items;
     scoped.limited = reasons.items.len != 0;
     scoped.optional_evidence_start = null;
+    scoped.nearby_test_start = null;
     var sections: std.ArrayList(ReviewSection) = .empty;
     var compact_discussion: ?Discussion = null;
     var has_thread_section = false;
@@ -2751,6 +2755,7 @@ test "a stale review target makes repository discovery due before retry" {
 pub fn appendDiscussionUpdate(a: A, prepared: *Prepared, repo: Repo, prior: []const ReviewerResult) !bool {
     var scoped = prepared.snap;
     scoped.evidence = scoped.thread_evidence;
+    scoped.nearby_test_start = null;
     const previous = try recordReview(a, prepared.*, null, prior);
     const briefing =
         "Continue your review using the latest PR description, discussion, ancestor context, and prior review notes below. " ++
@@ -2850,6 +2855,7 @@ fn narrowDiscussion(a: A, repo: Repo, prepared: *Prepared, discussion: Discussio
         "If there is no new concern, report coverage for the discussion follow-up without re-auditing unchanged source.\n\n";
     var supplemental = prepared.snap;
     supplemental.evidence = supplemental.thread_evidence;
+    supplemental.nearby_test_start = null;
     const context = try reviewPrompt(a, repo, prepared.pr, supplemental, discussion, record.head, record, .{}, .{}, prepared.options);
     if (briefing.len + context.len > review_context_limit - 20 * 1024) return;
 
@@ -2937,6 +2943,15 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
     const sections = if (dry) &.{} else try prepareSections(a, repo, pr, &snap, discussion, previous, job.last_review, prior_delta, inherited, options);
     var context = if (sections.len != 0) sections[0].context else try reviewPrompt(a, repo, pr, snap, discussion, previous, job.last_review, prior_delta, inherited, options);
     const context_limit: usize = if (options.all_models or (repo.routing_mode == .adaptive and options.allowRouting())) review_context_limit - 4096 else review_context_limit;
+    const completion_limit = review_context_limit - 16 * 1024;
+    const test_limit = if (prior_delta.evidence.len != 0 or snap.limited) @min(context_limit, completion_limit) else context_limit;
+    if (context.len > test_limit) {
+        if (snap.nearby_test_start) |start| {
+            snap.evidence = snap.evidence[0..start];
+            snap.nearby_test_start = null;
+            context = try reviewPrompt(a, repo, pr, snap, discussion, previous, job.last_review, prior_delta, inherited, options);
+        }
+    }
     if (context.len > context_limit and prior_delta.evidence.len != 0) {
         prior_delta.evidence = "";
         prior_delta.coverage_reasons = try std.mem.concat(a, []const u8, &.{
@@ -2959,7 +2974,6 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         context = try reviewPrompt(a, repo, pr, snap, discussion, previous, job.last_review, prior_delta, inherited, options);
     }
     var context_for_completion: ?[]const u8 = null;
-    const completion_limit = review_context_limit - 16 * 1024;
     if (context.len > completion_limit and (prior_delta.evidence.len != 0 or snap.limited)) {
         const without_delta: PriorDelta = .{ .coverage_reasons = prior_delta.coverage_reasons };
         var completion = try reviewPrompt(a, repo, pr, snap, discussion, previous, job.last_review, without_delta, inherited, options);
