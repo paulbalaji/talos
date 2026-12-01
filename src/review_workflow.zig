@@ -132,7 +132,9 @@ pub fn synthesisInput(a: io.A, context: []const u8, results: []const core.Review
         "Use these IDs only as duplicate roots. Do not assess or emit them again. " ++
         "Mark a rephrasing as duplicate when it describes the same trigger, failure and consequence at the same anchor without material new information. " ++
         "Use author replies to recognize previously discussed tradeoffs. A reply alone does not refute a claim. " ++
-        "Keep different triggers, failures, material consequences and severity escalations.\n";
+        "Keep different triggers, failures, material consequences and severity escalations. " ++
+        "Sharing a cause or a proposed fix is insufficient. If one finding describes rejecting valid actions " ++
+        "and the other describes allowing invalid actions, assess the second consequence independently against source.\n";
     const budget = @min(8 * 1024, core.review_context_limit -| prompt.len -| heading.len);
     if (budget == 0) return .{ .prompt = prompt };
     var roots: RetainedRoots = .{ .claims = claims.items, .budget = budget };
