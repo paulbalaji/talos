@@ -1136,7 +1136,7 @@ const Main = struct {
             if (job.phase != .complete or entry.isIgnored(job.number)) continue;
             for (pulls) |pull| {
                 if (pull.number != job.number or !core.isReviewable(pull) or !eq(u8, pull.headRefOid, job.head)) continue;
-                self.refreshReviewInput(entry.repo, client, job, pull) catch |err| {
+                self.refreshReviewInput(entry.repo, client, job, pull, .discovery) catch |err| {
                     if (err == error.GitHubRateLimited) return err;
                     try entry.problem(self.a, io.timestamp(), job.number, @errorName(err));
                 };
@@ -1148,8 +1148,12 @@ const Main = struct {
         }
     }
 
-    fn refreshReviewInput(self: Main, repo: core.Repo, client: github.Client, job: *core.Job, pull: core.Pull) !void {
-        const discussion = try client.discussion(pull.number);
+    fn refreshReviewInput(self: Main, repo: core.Repo, client: github.Client, job: *core.Job, observed: core.Pull, mode: enum { discovery, direct }) !void {
+        var pull = observed;
+        const discussion = switch (mode) {
+            .discovery => try client.discoveryDiscussion(&pull),
+            .direct => try client.discussion(pull.number),
+        };
         const saved = job.review_input;
         const merge_base = if (saved != null and eq(u8, saved.?.base.oid, pull.baseRefOid))
             saved.?.merge_base
@@ -1245,7 +1249,7 @@ const Main = struct {
         for (entry.jobs) |*job| {
             if (job.number != number or !eq(u8, job.head, pull.headRefOid)) continue;
             if (job.phase == .complete) {
-                try self.refreshReviewInput(entry.repo, client, job, pull);
+                try self.refreshReviewInput(entry.repo, client, job, pull, .direct);
                 try self.db.save(state);
             }
             return self.out("{s} #{d} at {s} is {s}.\n", .{ entry.repo.name, number, job.head, @tagName(job.phase) });
@@ -3438,6 +3442,63 @@ test "an unavailable GitHub identity does not delay the next scan past the repo 
     const entry: core.Entry = .{ .repo = .{ .name = "test/repo", .login = "reviewer", .interval = 180 }, .scan_attempts = 7 };
     try std.testing.expectEqual(180, Main.scanRetryDelay(entry, error.GitHubIdentityFailed));
     try std.testing.expectEqual(core.delay(7), Main.scanRetryDelay(entry, error.GitHubRateLimited));
+}
+
+test "discovery compares the fetched PR description before requeuing a reviewed head" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = t.tmpDir(.{});
+    defer scratch.cleanup();
+    const path = try scratch.dir.realPathFileAlloc(io.system(), ".", a);
+    try writeExecutable(scratch.dir, "gh",
+        \\#!/bin/sh
+        \\case " $* " in
+        \\  *" includeDescription=true "*) fields=$(printf '"title":"Example","body":"%s",' "$TALOS_FIXTURE_BODY") ;;
+        \\  *) fields= ;;
+        \\esac
+        \\printf '{"data":{"repository":{"pullRequest":{%s"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}' "$fields"
+    );
+    var env = std.process.Environ.Map.init(a);
+    try env.put("TALOS_FIXTURE_BODY", "Original PR description");
+    var calls: u32 = 0;
+    const client: github.Client = .{
+        .cmd = .{ .a = a, .env = &env, .cwd = path, .dir = scratch.dir },
+        .gh = try scratch.dir.realPathFileAlloc(io.system(), "gh", a),
+        .repo = "example/repo",
+        .calls = &calls,
+    };
+    const observed: core.Pull = .{
+        .number = 7,
+        .headRefOid = io.repeat("a", 40),
+        .baseRefOid = io.repeat("b", 40),
+        .baseRefName = "main",
+        .title = "Example",
+        .isDraft = false,
+    };
+    const repo: core.Repo = .{ .name = client.repo, .login = "reviewer" };
+    var reviewed = observed;
+    reviewed.body = "Original PR description";
+    var jobs = [_]core.Job{.{
+        .number = observed.number,
+        .head = observed.headRefOid,
+        .phase = .complete,
+        .review_input = try .init(a, repo, reviewed, observed.baseRefOid, .{}),
+    }};
+    var entry: core.Entry = .{ .repo = repo, .jobs = &jobs };
+    const app: Main = .{ .a = a, .env = &env, .home = path, .db = undefined, .scratch = undefined, .scratch_dir = scratch.dir };
+
+    try app.scanReviewInputs(&entry, client, &.{observed});
+    try t.expectEqual(@as(u32, 1), calls);
+    try t.expectEqual(.complete, jobs[0].phase);
+    try t.expectEqual(@as(usize, 0), entry.errors.len);
+
+    try env.put("TALOS_FIXTURE_BODY", "Revised PR description");
+    try app.scanReviewInputs(&entry, client, &.{observed});
+    try t.expectEqual(@as(u32, 2), calls);
+    try t.expectEqual(.pending, jobs[0].phase);
+    try t.expect(jobs[0].followup);
 }
 
 test "queuing a finished head retries insufficient evidence and leaves deliberate silence alone" {
