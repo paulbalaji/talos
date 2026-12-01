@@ -997,6 +997,23 @@ pub const Entry = struct {
         }
         return candidate;
     }
+
+    pub fn retireClosed(self: *Entry, job: *Job) void {
+        const number = job.number;
+        for (self.jobs, 0..) |*candidate, index| {
+            if (candidate != job) continue;
+            std.mem.copyForwards(Job, self.jobs[index..], self.jobs[index + 1 ..]);
+            self.jobs = self.jobs[0 .. self.jobs.len - 1];
+            break;
+        }
+        for (self.seen, 0..) |seen, index| {
+            if (seen.number != number) continue;
+            std.mem.copyForwards(Seen, self.seen[index..], self.seen[index + 1 ..]);
+            self.seen = self.seen[0 .. self.seen.len - 1];
+            break;
+        }
+        self.next_scan = 0;
+    }
 };
 
 test "discovery and manual queue exclude forks unless the repository opts in" {
@@ -1028,6 +1045,36 @@ test "discovery and manual queue exclude forks unless the repository opts in" {
     try entry.setIgnored(a, fork.number, true);
     try t.expectError(error.IgnoredPullRequest, entry.queue(a, fork, null));
     try t.expectEqual(@as(usize, 2), entry.jobs.len);
+}
+
+test "retiring a closed review preserves uncertain receipts and allows rediscovery" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = io.repeat("a", 40);
+    const older = io.repeat("b", 40);
+    var jobs = [_]Job{
+        .{ .number = 1, .head = head },
+        .{ .number = 1, .head = older, .phase = .uncertain },
+        .{ .number = 2, .head = head },
+    };
+    var seen = [_]Seen{ .{ .number = 1, .head = head }, .{ .number = 2, .head = head } };
+    var entry: Entry = .{ .repo = .{ .name = "example/repo", .login = "reviewer" }, .jobs = &jobs, .seen = &seen, .next_scan = 120 };
+
+    entry.retireClosed(&entry.jobs[0]);
+    try t.expectEqual(@as(i64, 0), entry.next_scan);
+    try t.expectEqual(@as(usize, 2), entry.jobs.len);
+    try t.expectEqual(.uncertain, entry.jobs[0].phase);
+    try t.expectEqual(@as(u32, 2), entry.seen[0].number);
+
+    try entry.discover(a, &.{
+        .{ .number = 1, .headRefOid = head, .isDraft = false },
+        .{ .number = 2, .headRefOid = head, .isDraft = false },
+    }, false);
+    try t.expectEqual(@as(usize, 3), entry.jobs.len);
+    try t.expectEqual(@as(u32, 1), entry.jobs[2].number);
+    try t.expectEqual(.pending, entry.jobs[2].phase);
 }
 
 const Issue = struct { at: i64, number: ?u32, detail: []const u8 };
@@ -1072,8 +1119,14 @@ pub fn isReviewable(pr: Pull) bool {
     return eq(u8, pr.state, "OPEN");
 }
 
+fn checkOpenTarget(pr: Pull, number: u32) !void {
+    if (pr.number != number) return error.TargetChanged;
+    if (eq(u8, pr.state, "CLOSED") or eq(u8, pr.state, "MERGED")) return error.ReviewTargetClosed;
+    if (!isReviewable(pr)) return error.TargetChanged;
+}
+
 fn sameTarget(before: Pull, after: Pull) bool {
-    return isReviewable(after) and before.number == after.number and before.isDraft == after.isDraft and
+    return before.isDraft == after.isDraft and
         eq(u8, before.headRefOid, after.headRefOid) and ReviewBase.fromPull(before).same(.fromPull(after));
 }
 
@@ -3055,7 +3108,8 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
             .scheduled => try adapter.pull(job.number),
             .preview => |preview| preview.pull orelse try adapter.pull(job.number),
         };
-        if (pr.number != job.number or !isReviewable(pr) or !eq(u8, pr.headRefOid, job.head)) return error.TargetChanged;
+        try checkOpenTarget(pr, job.number);
+        if (!eq(u8, pr.headRefOid, job.head)) return error.TargetChanged;
         if (!repo.allowsPull(pr)) return error.ForkReviewDisabled;
         if (!validOid(pr.headRefOid) or !validOid(pr.baseRefOid)) return error.InvalidCommit;
         break :current pr;
@@ -3250,6 +3304,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     const sectioned = prepared.sections.len != 0;
     const reused = prepared.reused_results != null;
     const latest = try adapter.pull(job.number);
+    try checkOpenTarget(latest, job.number);
     if (!sameTarget(pr, latest)) return error.TargetChanged;
     if (!repo.allowsPull(latest)) return error.ForkReviewDisabled;
     if (!eq(u8, pr.title, latest.title) or !eq(u8, pr.body, latest.body)) return error.ThreadsChanged;
@@ -3334,6 +3389,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     if (permitted) {
         try adapter.checkIdentity();
         const final = try adapter.pull(pr.number);
+        try checkOpenTarget(final, job.number);
         if (!sameTarget(pr, final)) return error.TargetChanged;
         if (!repo.allowsPull(final)) return error.ForkReviewDisabled;
         if (!eq(u8, pr.title, final.title) or !eq(u8, pr.body, final.body)) return error.ThreadsChanged;

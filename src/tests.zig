@@ -55,7 +55,7 @@ const Fake = struct {
     lose_response: bool = false,
     lose_readback: bool = false,
     lose_inline_readback: bool = false,
-    move_during_review: enum { none, head, base, base_ref, draft } = .none,
+    move_during_review: enum { none, head, base, base_ref, draft, merged } = .none,
     inherited: stack.Context = .{},
     move_ancestor_during_review: bool = false,
     join_native_before_post: bool = false,
@@ -141,6 +141,7 @@ const Fake = struct {
             .base => self.target.baseRefOid = changed,
             .base_ref => self.target.baseRefName = "release",
             .draft => self.target.isDraft = true,
+            .merged => self.target.state = "MERGED",
         }
         if (engine == self.fail_engine) return error.ClaudeFailed;
         const extra = self.reviews_run -| 2;
@@ -1383,6 +1384,19 @@ test "head and base changes during analysis prevent any publication" {
         try t.expectEqual(@as(usize, 0), fake.posts);
         try t.expectEqual(.pending, work.phase);
     }
+}
+
+test "a PR merged during review never publishes and is distinguished from head movement" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: Fake = .{ .a = a, .move_during_review = .merged };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    try t.expectError(error.ReviewTargetClosed, core.run(a, &fake, repo, &job, .scheduled));
+    try t.expectEqual(@as(usize, 1), fake.reviews_run);
+    try t.expectEqual(@as(usize, 0), fake.posts);
+    try t.expectError(error.ReviewTargetClosed, core.prepare(a, &fake, repo, &job, .scheduled));
+    try t.expectEqual(@as(usize, 1), fake.reviews_run);
 }
 
 test "restart reconciles an ambiguous post or failed readback without sending a duplicate" {

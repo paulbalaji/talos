@@ -423,6 +423,23 @@ fn invokeReviewer(tools: Local, engine: core.Engine, profile: runner.Profile, sc
     return reviewer.review(prompt);
 }
 
+const TickExecutable = struct {
+    path: []const u8,
+    stat: std.Io.File.Stat,
+
+    fn capture(a: A) ?TickExecutable {
+        const path = std.process.executablePathAlloc(io.system(), a) catch return null;
+        const stat = std.Io.Dir.cwd().statFile(io.system(), path, .{}) catch return null;
+        return .{ .path = path, .stat = stat };
+    }
+
+    fn replaced(self: TickExecutable) bool {
+        const current = std.Io.Dir.cwd().statFile(io.system(), self.path, .{}) catch |err| return err == error.FileNotFound;
+        return current.inode != self.stat.inode or current.size != self.stat.size or
+            current.mtime.nanoseconds != self.stat.mtime.nanoseconds;
+    }
+};
+
 const ReviewBatch = struct {
     starts_left: u32,
     receipts_left: u32,
@@ -433,6 +450,7 @@ const ReviewBatch = struct {
     workers: [queue.parallel_jobs]*ReviewWorker = undefined,
     len: usize = 0,
     pending: usize = 0,
+    draining: bool = false,
     completed: std.Io.Semaphore = .{},
     limited: std.atomic.Value(u8) = .init(0),
 
@@ -982,6 +1000,7 @@ const Main = struct {
     output: std.Io.File = std.Io.File.stdout(),
     counts: ?*queue.TickCounts = null,
     meter: ?*usage_meter.Ledger = null,
+    tick_executable: ?TickExecutable = null,
 
     fn out(self: Main, comptime pattern: []const u8, args: anytype) !void {
         return io.print(self.output, pattern, args);
@@ -1146,6 +1165,7 @@ const Main = struct {
         var counts: queue.TickCounts = .{ .at = io.timestamp() };
         var worker = self;
         worker.counts = &counts;
+        worker.tick_executable = TickExecutable.capture(self.a);
         try worker.scanDue(state, &counts);
         if (state.entries.len == 0) return;
         try worker.tickFollowup(state, &counts);
@@ -1361,7 +1381,7 @@ const Main = struct {
     }
 
     fn showQueueBudget(self: Main, budget: queue.Budget) !void {
-        try self.out("Queue budget {d} reviewer starts and {d} receipt checks per tick\n", .{ budget.limit, budget.limit });
+        try self.out("Queue budget {d} reviewer starts and {d} receipt checks per 15-second admission window\n", .{ budget.limit, budget.limit });
         try self.out("Parallel reviews up to {d} per repo across {d} repos\n", .{ queue.jobs_per_repo, queue.active_repos });
         const counts = budget.last_tick;
         if (counts.at != 0) {
@@ -1429,7 +1449,13 @@ const Main = struct {
     }
 
     fn admitReady(self: Main, state: *store.State, counts: *queue.TickCounts, batch: *ReviewBatch) !void {
-        if (state.entries.len == 0) return;
+        if (state.entries.len == 0 or batch.draining) return;
+        if (self.tick_executable) |executable| {
+            if (executable.replaced()) {
+                batch.draining = true;
+                return;
+            }
+        }
         var repos: [queue.active_repos]queue.RepoJobs = undefined;
         var active: usize = 0;
         for (batch.workers[0..batch.len]) |worker| {
@@ -1500,6 +1526,11 @@ const Main = struct {
             if (!try work.rebind(self.a, state)) continue;
             self.finishJob(state, work) catch |err| switch (err) {
                 error.ReviewerBusy, error.ReviewerCoolingDown, error.ProviderBudgetReached => {},
+                error.ReviewTargetClosed => {
+                    work.adapter.entry.retireClosed(work.job);
+                    try self.db.save(state);
+                    continue;
+                },
                 else => try self.jobFailed(state, work.adapter.entry, work.job, err),
             };
             if (work.counts.reviewer_starts == 0 and work.job.phase == .pending) {
@@ -1537,6 +1568,11 @@ const Main = struct {
         state.queue_budget.next_repo = batch.deferred_repo orelse (lane.index + 1) % state.entries.len;
         self.startJob(state, entry, job, batch) catch |err| switch (err) {
             error.ReviewerCoolingDown => batch.starts_left += reservation,
+            error.ReviewTargetClosed => {
+                batch.starts_left += reservation;
+                entry.retireClosed(job);
+                try self.db.save(state);
+            },
             error.ForkReviewDisabled => {
                 batch.starts_left += reservation;
                 entry.fork_pulls = try std.mem.concat(self.a, u32, &.{ entry.fork_pulls, &.{job.number} });
@@ -2236,7 +2272,7 @@ const Main = struct {
                     item.number, try formatTime(self.a, item.at), item.reviewer_starts,
                 });
             }
-            try self.out("  Last successful scan {s}  |  Next scan {s}  |  Ready PRs {d}\n", .{
+            try self.out("  Last successful scan {s}  |  Next scan {s}  |  Open PRs observed {d}\n", .{
                 try formatTime(self.a, entry.last_scan), try formatTime(self.a, entry.next_scan), entry.seen.len,
             });
             if (retained) |bytes| {
@@ -2856,6 +2892,45 @@ test "dashboard query accepts encoded repository names and rejects repeated or m
     try t.expectEqual(@as(?u32, 365), (try parseDashboardQuery(a, "days=365")).days);
     try t.expectEqual(@as(?u32, max_metrics_days), (try parseDashboardQuery(a, "days=3650")).days);
     try t.expectError(error.InvalidMetricsDays, parseDashboardQuery(a, "days=3651"));
+}
+
+test "a replaced watcher executable stops new admissions for the rest of the tick" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    const path = try temp.dir.realPathFileAlloc(io.system(), ".", a);
+    try temp.dir.writeFile(io.system(), .{ .sub_path = "talos", .data = "old" });
+    try temp.dir.writeFile(io.system(), .{ .sub_path = "new", .data = "new" });
+    const executable: TickExecutable = .{
+        .path = try std.fs.path.join(a, &.{ path, "talos" }),
+        .stat = try temp.dir.statFile(io.system(), "talos", .{}),
+    };
+    try t.expect(!executable.replaced());
+
+    var state: store.State = .{ .entries = try a.dupe(core.Entry, &.{.{ .repo = .{ .name = "example/repo", .login = "reviewer" } }}) };
+    var batch: ReviewBatch = .{ .starts_left = 15, .receipts_left = 15 };
+    var counts: queue.TickCounts = .{};
+    const app: Main = .{
+        .a = a,
+        .env = undefined,
+        .home = path,
+        .db = undefined,
+        .scratch = undefined,
+        .scratch_dir = temp.dir,
+        .tick_executable = executable,
+    };
+    try temp.dir.rename("talos", temp.dir, "previous", io.system());
+    try temp.dir.rename("new", temp.dir, "talos", io.system());
+    try app.admitReady(&state, &counts, &batch);
+    try t.expect(batch.draining);
+    try t.expectEqual(@as(u32, 0), counts.jobs);
+    try temp.dir.rename("previous", temp.dir, "talos", io.system());
+    try t.expect(!executable.replaced());
+    try app.admitReady(&state, &counts, &batch);
+    try t.expect(batch.draining);
 }
 
 test "dashboard queue accepts explicit modes with all models and keeps the default adaptive" {
