@@ -1658,6 +1658,26 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             plan.planned_source_units + plan.reused_source_units == plan.required_source_units;
     }
     for (results) |result| complete = complete and result.review.complete;
+    var named_gaps: [3][]const u8 = undefined;
+    var gap_count: usize = 0;
+    gaps: for (results) |result| {
+        if (result.review.complete) continue;
+        for (result.review.coverage_gaps) |raw| {
+            const gap = io.trim(u8, raw, " \t\r\n");
+            if (!usefulSummary(gap)) continue;
+            for (snap.coverage_reasons) |known| {
+                if (eq(u8, known, gap)) break;
+            } else {
+                for (named_gaps[0..gap_count]) |known| {
+                    if (eq(u8, known, gap)) break;
+                } else {
+                    named_gaps[gap_count] = gap;
+                    gap_count += 1;
+                    if (gap_count == named_gaps.len) break :gaps;
+                }
+            }
+        }
+    }
     var truncated_threads: usize = 0;
     var truncated_open_threads: usize = 0;
     for (threads) |thread| {
@@ -1678,7 +1698,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         try body.appendSlice(a, if (complete) " No new findings." else " No verified new findings.");
     }
     const summary = prepared.synthesis_summary orelse if (results.len == 1) results[0].review.summary else "";
-    if (groups.len == 0 and open_findings.len == 0 and summary.len <= 300 and usefulSummary(summary)) {
+    if (groups.len == 0 and open_findings.len == 0 and gap_count == 0 and summary.len <= 300 and usefulSummary(summary)) {
         try body.appendSlice(a, "\n\n");
         try reviewProse(a, &body, summary);
     }
@@ -1737,11 +1757,17 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     if (!complete) {
         try body.appendSlice(a, "\n\nReview coverage was limited.");
         for (snap.coverage_reasons) |reason| try body.print(a, "\n- {s}", .{reason});
-        if (prepared.additional_evidence_limited) try body.appendSlice(a, "\n- Some requested evidence was unavailable or exceeded the review budget");
+        for (named_gaps[0..gap_count]) |gap| {
+            try body.appendSlice(a, "\n- ");
+            try reviewProse(a, &body, gap);
+        }
+        if (prepared.additional_evidence_limited and gap_count == 0) try body.appendSlice(a, "\n- Some requested evidence was unavailable or exceeded the review budget");
         if (truncated_open_threads != 0) try body.appendSlice(a, "\n- Some open review thread replies were truncated");
         if (!snap.limited and !prepared.additional_evidence_limited) {
-            for (reviewer_coverage) |reviewer| {
-                if (!reviewer.complete) try body.print(a, "\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
+            if (gap_count == 0) {
+                for (reviewer_coverage) |reviewer| {
+                    if (!reviewer.complete) try body.print(a, "\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
+                }
             }
             for (results) |result| {
                 if (result.complete_before_synthesis == null) continue;

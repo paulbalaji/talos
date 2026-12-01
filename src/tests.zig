@@ -322,12 +322,12 @@ test "inline readback resumes from a persisted intent without posting again" {
     try t.expectEqual(@as(?u64, 55), fake.saved_result.?.explanation.?.github_review_id);
 }
 
-test "a multi-review result identifies the reviewer and exact missing evidence" {
+test "a multi-review result shows named coverage gaps once and saves reviewer details" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const incomplete =
-        \\{"complete":true,"coverage_gaps":["The pinned RPC read does not include the ProxyAdmin owner."],"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
+        \\{"complete":true,"coverage_gaps":["The pinned RPC read does not include the ProxyAdmin owner.","The pinned RPC read does not include the ProxyAdmin owner."],"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
     ;
     var fake: Fake = .{ .a = a, .result = clean, .other_results = &.{incomplete} };
     const configured: core.Repo = .{ .name = repo.name, .login = repo.login, .additional_engines = &.{.claude}, .approvals = true };
@@ -340,7 +340,8 @@ test "a multi-review result identifies the reviewer and exact missing evidence" 
     try t.expect(detail.coverage.reviewers[0].complete);
     try t.expectEqual(core.Engine.claude, detail.coverage.reviewers[1].engine);
     try t.expectEqualStrings("The pinned RPC read does not include the ProxyAdmin owner.", detail.coverage.reviewers[1].gaps[0]);
-    try t.expect(std.mem.indexOf(u8, preview.body, "claude reported incomplete coverage") != null);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, preview.body, "The pinned RPC read does not include the ProxyAdmin owner."));
+    try t.expect(std.mem.indexOf(u8, preview.body, "claude reported incomplete coverage") == null);
     try t.expect(fake.saved_result == null);
     try t.expectEqual(@as(usize, 0), fake.posts);
 }
