@@ -53,7 +53,7 @@ talos scan                            # Refresh discovery for enabled repositori
 | Open the local dashboard | `talos dashboard` |
 | Keep the dashboard available on macOS | `talos dashboard install` |
 | Set a provider’s starts per UTC day | `talos usage codex 40` |
-| Show or set the review budget per tick | `talos queue-budget` or `talos queue-budget 3` |
+| Show or set the review budget per 15-second admission window | `talos queue-budget` or `talos queue-budget 3` |
 | Exclude or re-enable a PR | `talos ignore OWNER/REPO 123` or `talos unignore OWNER/REPO 123` |
 | Show or change fork PR policy | `talos forks OWNER/REPO [allow\|ignore]` |
 | Pause or resume reviews for a repo | `talos pause OWNER/REPO` or `talos resume OWNER/REPO` |
