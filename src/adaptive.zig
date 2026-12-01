@@ -180,7 +180,9 @@ fn mergeSection(a: io.A, sections: *core.SectionProgress, outcome: Outcome, kind
             break;
         }
     }
-    const verified = kind == .source_only and section_report.synthesis_provider != null;
+    // Successful synthesis returns a checked copy of every review. Raw
+    // checkpoint results are ineligible for source-only thread reporting.
+    const verified = kind == .source_only and section_report.synthesis_provider != null and outcome.review_results != null;
     sections.results = try combineSections(a, sections.results, results, if (verified) .verified_source_only else kind);
     sections.evidence_limited = sections.evidence_limited or outcome.evidence_limited;
     for ([_][]const core.EvidenceRequest{
@@ -1853,11 +1855,13 @@ test "multi review synthesis keeps a rewording of an answered thread on that thr
     plan.progress.decision = plan.screen.floor;
     plan.progress.screen_waiting = false;
     var candidate = try core.parseReview(a, singleton_finding);
-    candidate.existing_open_findings = &.{"unsupported"};
+    candidate.existing_open_findings = &.{"unsupported-codex"};
     candidate.non_blocking_threads = &.{.{ .id = "answered", .reason = "Attempted thread assessment from a source-only section." }};
+    var other = try core.parseReview(a, clean_result);
+    other.existing_open_findings = &.{"unsupported-claude"};
     plan.progress.results = &.{
         .{ .engine = .codex, .review = candidate },
-        .{ .engine = .claude, .review = try core.parseReview(a, clean_result) },
+        .{ .engine = .claude, .review = other },
     };
     reviewer = .{ .synthesis_output = duplicate };
     const scoped = try run(a, &reviewer, plan);
@@ -1867,4 +1871,5 @@ test "multi review synthesis keeps a rewording of an answered thread on that thr
     if (verified.non_blocking_threads) |assessed| try t.expectEqual(@as(usize, 0), assessed.len);
     try t.expectEqual(@as(usize, 1), verified.existing_open_findings.len);
     try t.expectEqualStrings("answered", verified.existing_open_findings[0]);
+    try t.expectEqual(@as(usize, 0), scoped.review_results.?[1].review.existing_open_findings.len);
 }
