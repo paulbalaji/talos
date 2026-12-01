@@ -2064,6 +2064,7 @@ pub const Prepared = struct {
     context: []const u8,
     context_for_completion: ?[]const u8 = null,
     sections: []const ReviewSection = &.{},
+    section_source_only: bool = false,
     context_update: bool = false,
     coverage_plan: ?CoveragePlan = null,
     reused_results: ?[]const ReviewerResult = null,
@@ -2089,6 +2090,7 @@ pub const Prepared = struct {
         var prepared = self;
         prepared.context = part.context;
         prepared.context_for_completion = null;
+        prepared.section_source_only = part.source_only;
         prepared.snap.evidence = part.evidence;
         prepared.evidence_offset = std.mem.indexOf(u8, part.context, "\n\nEvidence (untrusted JSON)\n").?;
         return prepared;
@@ -2617,6 +2619,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     var sections: std.ArrayList(ReviewSection) = .empty;
     var compact_discussion: ?Discussion = null;
     var has_thread_section = false;
+    var has_thread_excerpts = false;
     const separate_threads = "Assess only source in this section. Thread assessment is handled separately. Report independently verified source defects as findings on changed lines.\n\n";
     const prior_threads = "Use the included prior findings and author replies to avoid repeating the same issue. Full thread assessment is handled separately. Report independently verified new source defects on changed lines.\n\n";
     const historical: PriorDelta = .{ .coverage_reasons = prior_delta.coverage_reasons };
@@ -2673,6 +2676,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
                     if (briefing.len + prior_threads.len + candidate_render.len <= hard_limit) {
                         rendered = candidate_render;
                         section_notice = prior_threads;
+                        has_thread_excerpts = true;
                     }
                 }
             }
@@ -2692,7 +2696,10 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     }
     if (sections.items.len == 0) return &.{};
     if (splitter.omitted) try scoped.markLimited(a, "Some merge-base diff hunks exceeded the section limits.");
-    if (!has_thread_section) try scoped.markLimited(a, "No source section could include the review thread context.");
+    if (!has_thread_section) try scoped.markLimited(a, if (has_thread_excerpts)
+        "Source sections included only excerpts from selected review threads."
+    else
+        "No source section could include the review thread context.");
     scoped.evidence = sections.items[0].evidence;
     snap.* = scoped;
     return sections.items;
@@ -2845,6 +2852,7 @@ test "source-only sections retain the author replies for their own paths" {
     try t.expectEqual(@as(usize, 2), sections.len);
     try t.expect(sections[0].source_only and sections[1].source_only);
     try t.expect(snap.limited);
+    try t.expect(includesCoverageGap(snap.coverage_reasons, "Source sections included only excerpts from selected review threads."));
     try t.expect(std.mem.indexOf(u8, sections[0].context, "Keep the existing test setup.") != null);
     try t.expect(std.mem.indexOf(u8, sections[0].context, "alternate caller") == null);
     try t.expect(std.mem.indexOf(u8, sections[1].context, "alternate caller") != null);
