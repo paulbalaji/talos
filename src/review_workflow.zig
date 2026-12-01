@@ -195,7 +195,8 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
     const assessments = try a.alloc(?Assessment, count);
     @memset(assessments, null);
     for (judgments.assessments) |assessment| {
-        if (assessment.claim >= count or assessments[assessment.claim] != null or !validText(assessment.reason, 400))
+        // The reason is never rendered. The response size already bounds it.
+        if (assessment.claim >= count or assessments[assessment.claim] != null or !validText(assessment.reason, output.len))
             return error.InvalidSynthesis;
         if (assessment.disposition == .unresolved and assessment.source_quote != null) return error.InvalidSynthesis;
         if (assessment.same_root_as) |root| {
@@ -310,6 +311,17 @@ test "synthesis replaces a bad display summary after checking every disposition"
     try t.expectEqualStrings(judgments.summary, normal.summary);
 
     var other = assessment;
+    other.reason = io.repeat("A verbose explanation of the exact source line. ", 12);
+    judgments.assessments = &.{other};
+    const verbose = try io.json(a, judgments);
+    const retained = try verify(a, verbose, results, source, "", &.{});
+    try t.expectEqualSlices(Finding, &.{finding}, retained.results[0].review.findings);
+    try t.expectEqual(@as(usize, 0), (try verify(a, verbose, results, "", "", &.{})).results[0].review.findings.len);
+    other.reason = " \t";
+    judgments.assessments = &.{other};
+    try t.expectError(error.InvalidSynthesis, verify(a, try io.json(a, judgments), results, source, "", &.{}));
+
+    other = assessment;
     other.disposition = .refuted;
     judgments.summary = "\x01";
     judgments.assessments = &.{other};
