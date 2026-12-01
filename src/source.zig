@@ -15,6 +15,9 @@ const diff_limit = 48 * 1024;
 const context_limit = 24 * 1024;
 const max_blob_size = 16 * 1024;
 const batch_size = 32;
+const nearby_test_limit = 8;
+const nearby_test_bytes = 8 * 1024;
+const nearby_test_seconds = 3;
 const thread_context_limit = 12 * 1024;
 const thread_excerpt_limit = 2 * 1024;
 const max_thread_excerpts = 12;
@@ -357,7 +360,7 @@ pub const Git = struct {
         var offset: usize = 0;
         while (!logo_only and offset < candidates.items.len and remaining >= 1024) : (offset += batch_size) {
             const group = candidates.items[offset..@min(offset + batch_size, candidates.items.len)];
-            const blobs = self.readBlobs(path, pr.headRefOid, group, remaining) catch {
+            const blobs = self.readBlobs(path, pr.headRefOid, group, remaining, 180) catch {
                 // A lazy fetch can fail for one object. Keep available context
                 // from other objects in that batch as in the individual path.
                 for (group) |name| {
@@ -403,6 +406,10 @@ pub const Git = struct {
                 }
             }
         }
+        const tests_start = evidence.items.len;
+        if (prefix.len == patch.len and !logo_only) {
+            try self.appendNearbyTests(path, pr.headRefOid, ordered, files, &evidence, nearby_test_bytes);
+        }
         return .{
             .merge_base = merge_base,
             .evidence = evidence.items,
@@ -410,7 +417,7 @@ pub const Git = struct {
             .coverage_reasons = coverage.items,
             .registry_logo_only = logo_only,
             .relayer_promotion = image.promotion,
-            .optional_evidence_start = image.optional_start,
+            .optional_evidence_start = image.optional_start orelse if (evidence.items.len > tests_start) tests_start else null,
             .onchain_reads = onchain_reads,
             .diff = .{ .patch = patch, .start = diff_start, .end = diff_end },
             .missing_changed_files = sensitive_count + patch_count + invalid_path_count,
@@ -420,6 +427,66 @@ pub const Git = struct {
             .diff_priority = priorities,
             .thread_evidence = try a.dupe(u8, evidence.items[0 .. diff_start - "Merge-base diff:\n".len]),
         };
+    }
+
+    fn appendNearbyTests(self: Git, path: []const u8, head: []const u8, ordered: []const PrioritizedFile, files: []const github.File, evidence: *std.ArrayList(u8), limit: usize) !void {
+        const a = self.cmd.a;
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(a, &.{ "ls-tree", "-z", "--full-tree", head, "--" });
+        const lookup_start = args.items.len;
+        for (ordered) |item| {
+            const file = item.file;
+            if (file.patch == null or eq(u8, file.status, "removed")) continue;
+            const name = file.filename;
+            if (std.mem.startsWith(u8, name, "tests/") or std.mem.indexOf(u8, name, "/tests/") != null) continue;
+            const ext = std.fs.path.extension(name);
+            if (!eq(u8, ext, ".ts") and !eq(u8, ext, ".tsx")) continue;
+            const stem = name[0 .. name.len - ext.len];
+            if (std.mem.endsWith(u8, stem, ".test") or std.mem.endsWith(u8, stem, ".spec") or std.mem.endsWith(u8, stem, "-test") or
+                std.mem.endsWith(u8, stem, ".d")) continue;
+            const test_path = try io.fmt(a, "{s}.test{s}", .{ stem, ext });
+            if (!core.validPath(test_path) or sensitiveComponent(test_path)) continue;
+            for (files) |changed| {
+                if (eq(u8, changed.filename, test_path) or
+                    (changed.previous_filename != null and eq(u8, changed.previous_filename.?, test_path))) break;
+            } else {
+                try args.append(a, try io.fmt(a, ":(literal){s}", .{test_path}));
+                if (args.items.len == lookup_start + nearby_test_limit) break;
+            }
+        }
+        const lookups = args.items[lookup_start..];
+        if (lookups.len == 0) return;
+        var tree = self.gitWithin(path, args.items, "", nearby_test_seconds) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        var present: std.StaticBitSet(nearby_test_limit) = .empty;
+        while (tree.len != 0) {
+            const nul = std.mem.indexOfScalar(u8, tree, 0) orelse return;
+            const entry = tree[0 .. nul + 1];
+            tree = tree[nul + 1 ..];
+            const tab = std.mem.indexOfScalar(u8, entry, '\t') orelse continue;
+            const name = entry[tab + 1 .. nul];
+            _ = excerptOid(entry, name) catch continue;
+            for (lookups, 0..) |lookup, index| {
+                if (!eq(u8, lookup[":(literal)".len..], name)) continue;
+                present.set(index);
+                break;
+            }
+        }
+        if (present.count() == 0) return;
+        var paths: [nearby_test_limit][]const u8 = undefined;
+        const names = paths[0..present.count()];
+        var positions = present.iterator(.{});
+        for (names) |*name| name.* = lookups[positions.next().?][":(literal)".len..];
+        var budget = limit;
+        const blobs = self.readBlobs(path, head, names, budget, nearby_test_seconds) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        for (names, blobs[0..names.len]) |name, blob| {
+            if (blob) |text| try appendBlob(evidence, a, name, text, &budget);
+        }
     }
 
     fn checkExample(self: Git, cache_path: []const u8, base: []const u8, head: []const u8, file: github.File) !bool {
@@ -1462,11 +1529,11 @@ pub const Git = struct {
         return self.git(path, &.{ "cat-file", "blob", object }, "");
     }
 
-    fn readBlobs(self: Git, path: []const u8, head: []const u8, names: []const []const u8, remaining: usize) ![batch_size]?[]const u8 {
+    fn readBlobs(self: Git, path: []const u8, head: []const u8, names: []const []const u8, remaining: usize, seconds: u32) ![batch_size]?[]const u8 {
         const a = self.cmd.a;
         var input: std.ArrayList(u8) = .empty;
         for (names) |name| try input.print(a, "{s}:{s}\n", .{ head, name });
-        var info = try self.git(path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items);
+        var info = try self.gitWithin(path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, seconds);
         input.clearRetainingCapacity();
         var requests: [batch_size]?BlobHeader = @splat(null);
         for (requests[0..names.len]) |*request| {
@@ -1480,7 +1547,7 @@ pub const Git = struct {
         if (info.len != 0) return error.InvalidGitBatch;
         var blobs: [batch_size]?[]const u8 = @splat(null);
         if (input.items.len == 0) return blobs;
-        var output = try self.git(path, &.{ "cat-file", "--batch", "--buffer" }, input.items);
+        var output = try self.gitWithin(path, &.{ "cat-file", "--batch", "--buffer" }, input.items, seconds);
         for (requests[0..names.len], blobs[0..names.len]) |request, *blob| {
             if (request) |expected| blob.* = try takeBlob(&output, expected);
         }
@@ -2392,6 +2459,23 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
     try t.expectEqualStrings(old_pin, pins.before);
     try t.expectEqualStrings(new_pin, pins.after);
     try t.expect((try git.registryPins(path, commits[1], commits[1])) == null);
+
+    const test_tree = try io.fmt(a, "100644 blob {s}\tcaller.test.ts\n100644 blob {s}\tchanged.test.ts\n120000 blob {s}\tlinked.test.ts\n", .{ unchanged, secret, secret });
+    const test_head = io.trim(u8, try git.git(path, &.{"mktree"}, test_tree), "\n");
+    const test_changes = [_]github.File{
+        .{ .filename = "caller.ts", .patch = "@@ -1 +1 @@" },
+        .{ .filename = "changed.ts", .patch = "@@ -1 +1 @@" },
+        .{ .filename = "changed.test.ts", .patch = "@@ -1 +1 @@" },
+        .{ .filename = "linked.ts", .patch = "@@ -1 +1 @@" },
+        .{ .filename = "missing.ts", .patch = "@@ -1 +1 @@" },
+    };
+    const ordered_tests = try prioritizeFiles(a, &test_changes, &.{});
+    var test_evidence: std.ArrayList(u8) = .empty;
+    try git.appendNearbyTests(path, test_head, ordered_tests, &test_changes, &test_evidence, 8 * 1024);
+    try t.expectEqualStrings("\n\nHead file caller.test.ts:\nskip\ncaller evidence\nskip too\n", test_evidence.items);
+    test_evidence.clearRetainingCapacity();
+    try git.appendNearbyTests(path, test_head, ordered_tests, &test_changes, &test_evidence, 20);
+    try t.expectEqual(@as(usize, 0), test_evidence.items.len);
 
     const active_path = "z-active[?]*.zig";
     const risky_path = "zz-owner.yaml";
