@@ -998,14 +998,15 @@ pub const Entry = struct {
         return candidate;
     }
 
-    pub fn retireClosed(self: *Entry, job: *Job) void {
+    pub fn retireClosed(self: *Entry, job: *Job) bool {
+        if (job.phase != .pending) return false;
         const number = job.number;
         for (self.jobs, 0..) |*candidate, index| {
             if (candidate != job) continue;
             std.mem.copyForwards(Job, self.jobs[index..], self.jobs[index + 1 ..]);
             self.jobs = self.jobs[0 .. self.jobs.len - 1];
             break;
-        }
+        } else return false;
         for (self.seen, 0..) |seen, index| {
             if (seen.number != number) continue;
             std.mem.copyForwards(Seen, self.seen[index..], self.seen[index + 1 ..]);
@@ -1013,6 +1014,7 @@ pub const Entry = struct {
             break;
         }
         self.next_scan = 0;
+        return true;
     }
 };
 
@@ -1062,7 +1064,10 @@ test "retiring a closed review preserves uncertain receipts and allows rediscove
     var seen = [_]Seen{ .{ .number = 1, .head = head }, .{ .number = 2, .head = head } };
     var entry: Entry = .{ .repo = .{ .name = "example/repo", .login = "reviewer" }, .jobs = &jobs, .seen = &seen, .next_scan = 120 };
 
-    entry.retireClosed(&entry.jobs[0]);
+    try t.expect(!entry.retireClosed(&entry.jobs[1]));
+    try t.expectEqual(@as(usize, 3), entry.jobs.len);
+    try t.expectEqual(@as(usize, 2), entry.seen.len);
+    try t.expect(entry.retireClosed(&entry.jobs[0]));
     try t.expectEqual(@as(i64, 0), entry.next_scan);
     try t.expectEqual(@as(usize, 2), entry.jobs.len);
     try t.expectEqual(.uncertain, entry.jobs[0].phase);

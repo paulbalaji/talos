@@ -1397,6 +1397,9 @@ test "a PR merged during review never publishes and is distinguished from head m
     try t.expectEqual(@as(usize, 0), fake.posts);
     try t.expectError(error.ReviewTargetClosed, core.prepare(a, &fake, repo, &job, .scheduled));
     try t.expectEqual(@as(usize, 1), fake.reviews_run);
+    job.phase = .uncertain;
+    try t.expectError(error.PublicationUnconfirmed, core.prepare(a, &fake, repo, &job, .scheduled));
+    try t.expectEqual(.uncertain, job.phase);
 }
 
 test "restart reconciles an ambiguous post or failed readback without sending a duplicate" {

@@ -427,8 +427,8 @@ const TickExecutable = struct {
     path: []const u8,
     stat: std.Io.File.Stat,
 
-    fn capture(a: A) ?TickExecutable {
-        const path = std.process.executablePathAlloc(io.system(), a) catch return null;
+    fn capture(a: A, invoked_as: []const u8) ?TickExecutable {
+        const path = if (std.fs.path.isAbsolute(invoked_as)) invoked_as else std.process.executablePathAlloc(io.system(), a) catch return null;
         const stat = std.Io.Dir.cwd().statFile(io.system(), path, .{}) catch return null;
         return .{ .path = path, .stat = stat };
     }
@@ -1165,9 +1165,11 @@ const Main = struct {
         var counts: queue.TickCounts = .{ .at = io.timestamp() };
         var worker = self;
         worker.counts = &counts;
-        worker.tick_executable = TickExecutable.capture(self.a);
         try worker.scanDue(state, &counts);
         if (state.entries.len == 0) return;
+        if (worker.tick_executable) |executable| {
+            if (executable.replaced()) return;
+        }
         try worker.tickFollowup(state, &counts);
         try worker.reviewBatch(state, &counts, lock);
     }
@@ -1527,9 +1529,11 @@ const Main = struct {
             self.finishJob(state, work) catch |err| switch (err) {
                 error.ReviewerBusy, error.ReviewerCoolingDown, error.ProviderBudgetReached => {},
                 error.ReviewTargetClosed => {
-                    work.adapter.entry.retireClosed(work.job);
-                    try self.db.save(state);
-                    continue;
+                    if (work.adapter.entry.retireClosed(work.job)) {
+                        try self.db.save(state);
+                        continue;
+                    }
+                    try self.jobFailed(state, work.adapter.entry, work.job, err);
                 },
                 else => try self.jobFailed(state, work.adapter.entry, work.job, err),
             };
@@ -1569,9 +1573,10 @@ const Main = struct {
         self.startJob(state, entry, job, batch) catch |err| switch (err) {
             error.ReviewerCoolingDown => batch.starts_left += reservation,
             error.ReviewTargetClosed => {
-                batch.starts_left += reservation;
-                entry.retireClosed(job);
-                try self.db.save(state);
+                if (entry.retireClosed(job)) {
+                    batch.starts_left += reservation;
+                    try self.db.save(state);
+                } else try self.jobFailed(state, entry, job, err);
             },
             error.ForkReviewDisabled => {
                 batch.starts_left += reservation;
@@ -2840,6 +2845,7 @@ fn start(a: A, init: std.process.Init) !void {
         args = args[2..];
     }
     if (args.len == 0 or eq(u8, args[0], "--help") or eq(u8, args[0], "-h")) return io.out("{s}\n", .{usage});
+    const tick_executable = if (eq(u8, args[0], "tick")) TickExecutable.capture(a, argv[0]) else null;
     var db = try store.Store.open(a, root);
     defer db.dir.close(io.system());
     if (eq(u8, args[0], "dashboard")) {
@@ -2852,7 +2858,7 @@ fn start(a: A, init: std.process.Init) !void {
     defer std.Io.Dir.cwd().deleteTree(io.system(), scratch) catch {};
     var dir = try std.Io.Dir.openDirAbsolute(io.system(), scratch, .{ .iterate = true });
     defer dir.close(io.system());
-    const app: Main = .{ .a = a, .env = env, .home = home, .db = db, .scratch = scratch, .scratch_dir = dir };
+    const app: Main = .{ .a = a, .env = env, .home = home, .db = db, .scratch = scratch, .scratch_dir = dir, .tick_executable = tick_executable };
     return app.dispatch(args);
 }
 
