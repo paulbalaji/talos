@@ -3444,6 +3444,54 @@ test "an unavailable GitHub identity does not delay the next scan past the repo 
     try std.testing.expectEqual(core.delay(7), Main.scanRetryDelay(entry, error.GitHubRateLimited));
 }
 
+test "thread queries set the description flag on every page" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch = t.tmpDir(.{});
+    defer scratch.cleanup();
+    const path = try scratch.dir.realPathFileAlloc(io.system(), ".", a);
+    try writeExecutable(scratch.dir, "gh",
+        \\#!/bin/sh
+        \\case " $* " in
+        \\  *" cursor=next "*) include=false; page='"hasNextPage":false,"endCursor":null' ;;
+        \\  *) include=$TALOS_EXPECT_DESCRIPTION; page='"hasNextPage":true,"endCursor":"next"' ;;
+        \\esac
+        \\case " $* " in
+        \\  *" includeDescription=$include "*) ;;
+        \\  *) exit 1 ;;
+        \\esac
+        \\details=
+        \\if [ "$include" = true ]; then details='"title":"Updated title","body":"Full description",'; fi
+        \\printf '{"data":{"repository":{"pullRequest":{%s"reviewThreads":{"pageInfo":{%s},"nodes":[]}}}}}' "$details" "$page"
+    );
+    var env = std.process.Environ.Map.init(a);
+    try env.put("TALOS_EXPECT_DESCRIPTION", "false");
+    var calls: u32 = 0;
+    const client: github.Client = .{
+        .cmd = .{ .a = a, .env = &env, .cwd = path, .dir = scratch.dir },
+        .gh = try scratch.dir.realPathFileAlloc(io.system(), "gh", a),
+        .repo = "example/repo",
+        .calls = &calls,
+    };
+    _ = try client.discussion(7);
+    try t.expectEqual(@as(u32, 2), calls);
+
+    try env.put("TALOS_EXPECT_DESCRIPTION", "true");
+    var observed: core.Pull = .{
+        .number = 7,
+        .headRefOid = io.repeat("a", 40),
+        .baseRefName = "main",
+        .title = "Initial title",
+        .isDraft = false,
+    };
+    _ = try client.discoveryDiscussion(&observed);
+    try t.expectEqual(@as(u32, 4), calls);
+    try t.expectEqualStrings("Updated title", observed.title);
+    try t.expectEqualStrings("Full description", observed.body);
+}
+
 test "discovery compares the fetched PR description before requeuing a reviewed head" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
