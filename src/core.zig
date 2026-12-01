@@ -1643,6 +1643,11 @@ fn reviewerCoverage(a: A, results: []const ReviewerResult) ![]const ReviewerCove
     return coverage;
 }
 
+fn includesCoverageGap(gaps: []const []const u8, gap: []const u8) bool {
+    for (gaps) |known| if (eq(u8, known, gap)) return true;
+    return false;
+}
+
 fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []const ReviewerResult) !EvaluatedReview {
     const snap = prepared.snap;
     const threads = prepared.threads;
@@ -1658,6 +1663,25 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             plan.planned_source_units + plan.reused_source_units == plan.required_source_units;
     }
     for (results) |result| complete = complete and result.review.complete;
+    var named_gaps: [3][]const u8 = undefined;
+    var gap_count: usize = 0;
+    const explained = try a.alloc(bool, results.len);
+    @memset(explained, false);
+    for (results, explained) |result, *has_detail| {
+        if (result.review.complete) continue;
+        for (result.review.coverage_gaps) |raw| {
+            const gap = io.trim(u8, raw, " \t\r\n");
+            if (!textValid(gap, 300) or !usefulSummary(gap) or std.mem.indexOfAny(u8, gap, "\r\n") != null) continue;
+            if (includesCoverageGap(snap.coverage_reasons, gap) or includesCoverageGap(named_gaps[0..gap_count], gap)) {
+                has_detail.* = true;
+                continue;
+            }
+            if (gap_count == named_gaps.len) continue;
+            named_gaps[gap_count] = gap;
+            gap_count += 1;
+            has_detail.* = true;
+        }
+    }
     var truncated_threads: usize = 0;
     var truncated_open_threads: usize = 0;
     for (threads) |thread| {
@@ -1678,7 +1702,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         try body.appendSlice(a, if (complete) " No new findings." else " No verified new findings.");
     }
     const summary = prepared.synthesis_summary orelse if (results.len == 1) results[0].review.summary else "";
-    if (groups.len == 0 and open_findings.len == 0 and summary.len <= 300 and usefulSummary(summary)) {
+    if (groups.len == 0 and open_findings.len == 0 and gap_count == 0 and summary.len <= 300 and usefulSummary(summary)) {
         try body.appendSlice(a, "\n\n");
         try reviewProse(a, &body, summary);
     }
@@ -1737,11 +1761,15 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     if (!complete) {
         try body.appendSlice(a, "\n\nReview coverage was limited.");
         for (snap.coverage_reasons) |reason| try body.print(a, "\n- {s}", .{reason});
+        for (named_gaps[0..gap_count]) |gap| {
+            try body.appendSlice(a, "\n- ");
+            try reviewProse(a, &body, gap);
+        }
         if (prepared.additional_evidence_limited) try body.appendSlice(a, "\n- Some requested evidence was unavailable or exceeded the review budget");
         if (truncated_open_threads != 0) try body.appendSlice(a, "\n- Some open review thread replies were truncated");
         if (!snap.limited and !prepared.additional_evidence_limited) {
-            for (reviewer_coverage) |reviewer| {
-                if (!reviewer.complete) try body.print(a, "\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
+            for (reviewer_coverage, explained) |reviewer, has_detail| {
+                if (!reviewer.complete and !has_detail) try body.print(a, "\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
             }
             for (results) |result| {
                 if (result.complete_before_synthesis == null) continue;
