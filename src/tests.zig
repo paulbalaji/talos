@@ -1073,9 +1073,10 @@ test "overflow source sections retain full diff coverage without claiming to ass
     const first = "@@ -1 +1 @@\n+" ++ io.repeat("a", 22_000) ++ "\n";
     const last = "@@ -20 +20 @@\n+" ++ io.repeat("b", 50_000) ++ "\n";
     const prefix = "Merge-base diff:\n";
+    const full_reply = "Complete thread context. " ++ io.repeat("c", 2_270);
     const replies: [17]core.Reply = @splat(.{
         .author = .{ .login = "reviewer" },
-        .body = "Complete thread context. " ++ io.repeat("c", 2_270),
+        .body = full_reply,
         .url = "replies",
     });
     const thread: core.Thread = .{ .id = "open-thread", .isResolved = false, .isOutdated = false, .path = "watch.rs", .line = 1, .replies = &replies };
@@ -1117,8 +1118,18 @@ test "overflow source sections retain full diff coverage without claiming to ass
         const source_index = 1 - thread_index;
         try t.expectEqual(case.only_source, prepared.sections[thread_index].source_only);
         try t.expect(prepared.sections[source_index].source_only);
-        try t.expectEqual(!case.only_source, std.mem.indexOf(u8, try core.screenPrompt(a, prepared), "Complete thread context.") != null);
-        try t.expect(std.mem.indexOf(u8, prepared.sections[source_index].context, "Complete thread context.") == null);
+        try t.expectEqual(!case.only_source, std.mem.indexOf(u8, try core.screenPrompt(a, prepared), full_reply) != null);
+        try t.expect(std.mem.indexOf(u8, prepared.sections[source_index].context, full_reply) == null);
+        // A source section on the thread's file sees only the opening excerpt, so it can skip a raised defect without assessing the thread.
+        var excerpted = false;
+        for (prepared.sections) |part| {
+            if (!part.source_only) continue;
+            const on_thread_file = std.mem.indexOf(u8, part.patch, "+++ b/watch.rs\n") != null;
+            const has_excerpt = std.mem.indexOf(u8, part.context, "Complete thread context.") != null;
+            try t.expectEqual(on_thread_file, has_excerpt);
+            excerpted = excerpted or has_excerpt;
+        }
+        try t.expectEqual(case.only_source, excerpted);
         if (case.early_overflow) try t.expectEqualStrings(other ++ last, prepared.sections[0].patch);
 
         const plan: adaptive.Plan = .{
@@ -1176,7 +1187,7 @@ test "publishes one commit-bound comment, verifies it, and deduplicates a second
     try t.expectEqual(@as(usize, 1), fake.reviews_run);
 }
 
-test "replied review paraphrases stay on their original threads across heads" {
+test "findings on an anchor the author answered stay on their original threads across heads" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1235,14 +1246,25 @@ test "replied review paraphrases stay on their original threads across heads" {
     try t.expect(std.mem.startsWith(u8, fake.posted_result.?.body, "Existing findings remain open."));
     try t.expect(std.mem.indexOf(u8, fake.posted_result.?.body, deployments) == null);
 
-    var distinct = findings[0];
-    distinct.body = "If either core deployment succeeds while the other is pending, setup captures suite snapshots too early and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before taking snapshots.";
-    response.findings = &.{ findings[0], distinct };
+    // The rewording Talos posted on PR 10136 after the author's reply, which word matching missed.
+    var reworded = findings[0];
+    reworded.body = "If either core setup rejects, the hook fails before taking snapshots while the other deployment can still write to a shared chain or registry as Mocha advances. Wait for both setups to settle before reporting failures.";
+    response.findings = &.{ findings[0], reworded };
+    fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
+    job = .{ .number = fixture_pull.number, .head = head };
+    const folded = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 0), fake.posts);
+    try t.expectEqual(core.Event.COMMENT, folded.event);
+    try t.expect(std.mem.indexOf(u8, folded.body, "1 existing finding still open.") != null);
+
+    var escalated = reworded;
+    escalated.severity = .P1;
+    response.findings = &.{ findings[0], escalated };
     fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
     job = .{ .number = fixture_pull.number, .head = head };
     _ = try core.run(a, &fake, configured, &job, .scheduled);
     try t.expectEqual(@as(usize, 1), fake.posted_result.?.comments.len);
-    try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, distinct.body) != null);
+    try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, escalated.body) != null);
     try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, deployments) == null);
 }
 

@@ -4,7 +4,6 @@ const io = @import("io.zig");
 const stack = @import("stack.zig");
 const routing = @import("routing.zig");
 const review_sections = @import("review_sections.zig");
-const repeat_review = @import("repeat_review.zig");
 const A = io.A;
 const eq = io.eq;
 pub const schema = @embedFile("review-schema.json");
@@ -301,6 +300,26 @@ pub const Discussion = struct {
             } else &.{};
         }
         return .{ .threads = threads, .comments = self.comments };
+    }
+
+    // The opening comment of each open thread on a file in this patch, without
+    // its replies. A source section can then recognize what is already raised.
+    // It cannot assess the thread.
+    fn openThreadExcerpts(self: Discussion, a: A, patch: []const u8) !Discussion {
+        var threads: std.ArrayList(Thread) = .empty;
+        for (self.threads) |thread| {
+            if (thread.isResolved or thread.replies.len == 0) continue;
+            const header = try std.mem.concat(a, u8, &.{ "\n+++ b/", thread.path, "\n" });
+            if (!std.mem.startsWith(u8, patch, header[1..]) and std.mem.indexOf(u8, patch, header) == null) continue;
+            var root = thread.replies[0];
+            const end = safePrefix(root.body, 300);
+            root.truncated = root.truncated or end < root.body.len;
+            root.body = root.body[0..end];
+            var excerpt = thread;
+            excerpt.replies = try a.dupe(Reply, &.{root});
+            try threads.append(a, excerpt);
+        }
+        return .{ .threads = threads.items, .comments = self.comments };
     }
 
     fn hashPart(a: A, hash: *Sha256, part: anytype) !void {
@@ -1373,28 +1392,24 @@ fn threadAssessment(result: ReviewerResult, id: []const u8) ?ThreadAssessment {
     return null;
 }
 
-fn repliedThread(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding) !?[]const u8 {
-    var rendered: std.ArrayList(u8) = .empty;
-    defer rendered.deinit(a);
+// Once the PR author has answered Talos on an anchor, a further finding there
+// stays in that thread unless it raises the severity. Rewording cannot be told
+// apart from a new issue reliably, and the open thread still blocks approval.
+fn repliedThread(threads: []const Thread, login: []const u8, author: []const u8, finding: Finding) ?[]const u8 {
     for (threads) |thread| {
         if (thread.isResolved or thread.isOutdated or thread.diffSide != .RIGHT or thread.line != finding.line or
             !eq(u8, thread.path, finding.path) or thread.replies.len < 2) continue;
         const root = thread.replies[0];
         const reviewer = root.author orelse continue;
-        if (!std.ascii.eqlIgnoreCase(reviewer.login, login) or root.truncated) continue;
+        if (!std.ascii.eqlIgnoreCase(reviewer.login, login)) continue;
         const prefix = "**P3.** ";
         if (root.body.len <= prefix.len or !std.mem.startsWith(u8, root.body, "**") or
             !eq(u8, root.body[4..prefix.len], prefix[4..])) continue;
         const severity = std.meta.stringToEnum(Severity, root.body[2..4]) orelse continue;
         if (@backingInt(finding.severity) < @backingInt(severity)) continue;
-        const original = root.body[prefix.len..];
-        if (std.mem.indexOf(u8, original, "\n\n**P") != null) continue;
         for (thread.replies[1..]) |reply| {
-            if (!Discussion.human(reply, null) or !std.ascii.eqlIgnoreCase(reply.author.?.login, author) or
-                reply.truncated or Discussion.courtesy(reply) or io.trim(u8, reply.body, " \t\r\n").len == 0) continue;
-            if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
-            if (repeat_review.paraphrase(original, rendered.items)) return thread.id;
-            break;
+            if (Discussion.human(reply, null) and std.ascii.eqlIgnoreCase(reply.author.?.login, author) and
+                !Discussion.courtesy(reply) and io.trim(u8, reply.body, " \t\r\n").len != 0) return thread.id;
         }
     }
     return null;
@@ -1408,7 +1423,7 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
         var findings: std.ArrayList(Finding) = .empty;
         var open: std.ArrayList([]const u8) = .empty;
         for (result.review.findings, 0..) |finding, index| {
-            if (try repliedThread(a, threads, login, author.login, finding)) |id| {
+            if (repliedThread(threads, login, author.login, finding)) |id| {
                 if (reconciled == null) reconciled = try a.dupe(ReviewerResult, results);
                 if (open.items.len == 0) {
                     try findings.appendSlice(a, result.review.findings[0..index]);
@@ -2570,6 +2585,8 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     var compact_discussion: ?Discussion = null;
     var has_thread_section = false;
     const separate_threads = "Assess only source in this section. Thread assessment is handled separately. Report independently verified source defects as findings on changed lines.\n\n";
+    const raised_threads = "Assess only source in this section. Thread assessment is handled separately. The threads below show only the opening comment of each open finding. " ++
+        "Do not report a defect an open thread already raises, even reworded, at a nearby line, or as a narrower variant. Report other independently verified source defects as findings on changed lines.\n\n";
     const historical: PriorDelta = .{ .coverage_reasons = prior_delta.coverage_reasons };
     const briefing = "Review this diff section. Assess all changed hunks supplied here, and report findings only on those hunks. " ++
         "Assess an existing thread here if its evidence is present. Other sections are reviewed separately. " ++
@@ -2611,9 +2628,14 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
         const hard_limit: usize = if (patch.len > review_sections.bytes_per_section) standalone_limit else limit;
         var section_notice: []const u8 = "";
         if (briefing.len + rendered.len > hard_limit and section_discussion.threads.len != 0) {
-            const conversation_only: Discussion = .{ .comments = section_discussion.comments };
-            rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
-            section_notice = separate_threads;
+            const excerpts = try discussion.openThreadExcerpts(scratch, patch);
+            rendered = try reviewPrompt(scratch, repo, pr, scoped, excerpts, null, null, historical, inherited, options);
+            section_notice = raised_threads;
+            if (briefing.len + section_notice.len + rendered.len > hard_limit) {
+                const conversation_only: Discussion = .{ .comments = section_discussion.comments };
+                rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
+                section_notice = separate_threads;
+            }
         }
         if (briefing.len + section_notice.len + rendered.len > hard_limit) {
             try scoped.markLimited(a, "Some merge-base diff sections did not fit alongside the review context.");
