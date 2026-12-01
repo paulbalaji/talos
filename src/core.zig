@@ -310,7 +310,8 @@ pub const Discussion = struct {
         while (index != 0) {
             index -= 1;
             const thread = self.threads[index];
-            if (thread.replies.len < 2 or !review_sections.includesHeadPath(patch, thread.path)) continue;
+            // A resolved thread is settled history. Telling a section not to repeat it could hide a regressed fix.
+            if (thread.isResolved or thread.replies.len < 2 or !review_sections.includesHeadPath(patch, thread.path)) continue;
             const root = thread.replies[0];
             const reviewer = root.author orelse continue;
             if (std.ascii.eqlIgnoreCase(reviewer.login, author)) continue;
@@ -2848,6 +2849,15 @@ test "source-only sections retain the author replies for their own paths" {
     try t.expect(std.mem.indexOf(u8, sections[0].context, "alternate caller") == null);
     try t.expect(std.mem.indexOf(u8, sections[1].context, "alternate caller") != null);
     try t.expect(std.mem.indexOf(u8, sections[1].context, "Unrelated transcript.") == null);
+
+    var resolved = first_thread;
+    resolved.id = "resolved";
+    resolved.isResolved = true;
+    resolved.replies = &.{ first_thread.replies[0], .{ .author = .{ .login = "author" }, .body = "Fixed in the last push.", .url = "resolved reply" } };
+    const with_resolved = threads ++ [_]Thread{resolved};
+    const settled = try prepareSections(a, repo, pr, &snap, .{ .threads = &with_resolved }, null, null, .{}, .{}, .{});
+    try t.expect(std.mem.indexOf(u8, settled[0].context, "Keep the existing test setup.") != null);
+    try t.expect(std.mem.indexOf(u8, settled[0].context, "Fixed in the last push.") == null);
 }
 
 test "source-only section history stays inside its budget and never drops the section" {
