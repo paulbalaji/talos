@@ -695,12 +695,15 @@ const ReviewNote = struct {
 };
 
 pub const Phase = enum { pending, complete, failed, uncertain };
+const JobFailure = struct { at: i64, code: []const u8 };
+
 pub const Job = struct {
     number: u32,
     head: []const u8,
     phase: Phase = .pending,
     attempts: u8 = 0,
     next: i64 = 0,
+    last_failure: ?JobFailure = null,
     event: ?Event = null,
     receipt: ?u64 = null,
     outcome: ?[]const u8 = null,
@@ -720,6 +723,12 @@ pub const Job = struct {
 
     pub fn schedulable(self: Job) bool {
         return (self.phase == .pending or self.phase == .uncertain) and self.attempts < max_attempts;
+    }
+
+    pub fn resetRetry(self: *Job) void {
+        self.attempts = 0;
+        self.next = 0;
+        self.last_failure = null;
     }
 
     pub fn legacyDiscussionChanged(self: Job, login: []const u8, discussion: Discussion, reviews: []const Prior) bool {
@@ -754,8 +763,7 @@ pub const Job = struct {
         self.phase = .pending;
         self.followup = true;
         io.system().random(&self.followup_id);
-        self.next = 0;
-        self.attempts = 0;
+        self.resetRetry();
         self.outcome = null;
         self.route_report = null;
         self.verdict = null;
@@ -856,16 +864,14 @@ pub const Entry = struct {
                 !job.options.selectedFocuses().eql(options.?.selectedFocuses()));
             if (job.phase == .uncertain) {
                 if (rerun_completed or changed_focus or (all_models and !job.options.all_models)) return error.PublicationUnconfirmed;
-                job.next = 0;
-                job.attempts = 0;
+                job.resetRetry();
             } else if (all_models or selects_focus or rerun_completed) {
                 const rerun = rerun_completed and job.phase == .complete;
                 const has_all_models = job.options.all_models or (job.route_report != null and job.route_report.?.all_models);
                 if (!rerun and !changed_focus and (!all_models or has_all_models) and job.phase != .failed) return;
                 job.options = options orelse job.options;
                 job.phase = .pending;
-                job.next = 0;
-                job.attempts = 0;
+                job.resetRetry();
                 job.outcome = null;
                 job.analysis = null;
                 job.route_progress = null;
@@ -877,8 +883,7 @@ pub const Entry = struct {
                 if (job.followup) io.system().random(&job.followup_id);
             } else if (job.followup and (job.phase == .pending or job.phase == .failed)) {
                 job.phase = .pending;
-                job.next = 0;
-                job.attempts = 0;
+                job.resetRetry();
                 job.options = options orelse job.options;
             } else if (job.receipt == null) {
                 job.* = .{
@@ -1092,7 +1097,9 @@ pub fn recordFailure(entry: *Entry, a: A, job: *Job, now: i64, err: anyerror) !v
     job.attempts += 1;
     job.next = now + delay(job.attempts);
     if (job.phase == .pending and job.attempts >= max_attempts) job.phase = .failed;
-    try entry.problem(a, now, job.number, @errorName(err));
+    const code = @errorName(err);
+    job.last_failure = .{ .at = now, .code = code };
+    try entry.problem(a, now, job.number, code);
 }
 
 pub fn delay(attempts: u8) i64 {
@@ -2083,6 +2090,7 @@ fn completeJob(a: A, adapter: anytype, repo: Repo, job: *Job, candidate: Job, id
     job.route_progress = null;
     job.expected_inline = null;
     job.phase = .complete;
+    job.last_failure = null;
     job.outcome = "verified GitHub review";
     if (job.verdict) |*verdict| {
         verdict.publication = .verified;
@@ -3151,6 +3159,7 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
     const retry_held_approval = (job.awaiting_checks or (job.awaiting_ready and !pr.isDraft)) and repo.approvals;
     if (!dry and job.followup and !retry_held_approval and job.review_input != null and job.review_input.?.same(review_input)) {
         job.phase = .complete;
+        job.last_failure = null;
         job.analysis = null;
         job.route_progress = null;
         job.outcome = "review inputs returned to the reviewed state";
@@ -3439,6 +3448,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
             token;
         // Persist intent before making a network call. A restart can only reconcile this intent.
         job.phase = .uncertain;
+        job.last_failure = null;
         job.analysis = null;
         job.route_progress = null;
         job.receipt = null;
@@ -3467,6 +3477,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.route_progress = null;
     job.outcome = "saved local review";
     job.phase = .complete;
+    job.last_failure = null;
     try saveResultAndState(adapter, job.number, saved);
     committed = true;
     return saved;

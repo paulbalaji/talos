@@ -1874,10 +1874,7 @@ const Main = struct {
                 };
             }
             work.job.route_progress = try io.parse(self.a, core.RouteProgress, try io.json(self.a, outcome.progress));
-            if (outcome.progress.sections.index > work.plan.?.progress.sections.index) {
-                work.job.attempts = 0;
-                work.job.next = 0;
-            }
+            if (outcome.progress.sections.index > work.plan.?.progress.sections.index) work.job.resetRetry();
             if (outcome.failure) |err| return err;
             try self.db.save(state);
             return;
@@ -3647,10 +3644,22 @@ test "retryable GitHub reads preserve analysis and target changes invalidate it"
     try t.expect(retained.entries[0].jobs[0].analysis != null);
     try t.expectEqual(@as(u8, 1), retained.entries[0].jobs[0].attempts);
     try t.expectEqualStrings("GitHubThreadsFailed", retained.entries[0].errors[0].detail);
+    const failure = retained.entries[0].jobs[0].last_failure.?;
+    try t.expectEqualStrings("GitHubThreadsFailed", failure.code);
+    try t.expectEqual(retained.entries[0].errors[0].at, failure.at);
+
+    for (0..12) |_| try entries[0].problem(a, failure.at, null, "Scan issue");
+    try db.save(&state);
+    const evicted = try db.load();
+    try t.expectEqual(@as(usize, 12), evicted.entries[0].errors.len);
+    for (evicted.entries[0].errors) |issue| try t.expectEqual(@as(?u32, null), issue.number);
+    try t.expectEqualStrings(failure.code, evicted.entries[0].jobs[0].last_failure.?.code);
+    try t.expectEqual(failure.at, evicted.entries[0].jobs[0].last_failure.?.at);
 
     try app.jobFailed(&state, &entries[0], &jobs[0], error.TargetChanged);
     const invalidated = try db.load();
     try t.expect(invalidated.entries[0].jobs[0].analysis == null);
+    try t.expectEqualStrings("TargetChanged", invalidated.entries[0].jobs[0].last_failure.?.code);
     try t.expectEqual(@as(i64, 0), invalidated.entries[0].next_scan);
 }
 
