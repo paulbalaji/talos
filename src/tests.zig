@@ -329,7 +329,10 @@ test "a multi-review result shows named coverage gaps once and saves reviewer de
     const incomplete =
         \\{"complete":true,"coverage_gaps":["The pinned RPC read does not include the ProxyAdmin owner.","The pinned RPC read does not include the ProxyAdmin owner."],"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
     ;
-    var fake: Fake = .{ .a = a, .result = clean, .other_results = &.{incomplete} };
+    const unspecified =
+        \\{"complete":false,"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
+    ;
+    var fake: Fake = .{ .a = a, .result = unspecified, .other_results = &.{incomplete} };
     const configured: core.Repo = .{ .name = repo.name, .login = repo.login, .additional_engines = &.{.claude}, .approvals = true };
     var job: core.Job = .{ .number = fixture_pull.number, .head = head };
     const preview = (try core.run(a, &fake, configured, &job, .{ .preview = .{} })).?;
@@ -337,11 +340,19 @@ test "a multi-review result shows named coverage gaps once and saves reviewer de
     try t.expectEqual(.COMMENT, preview.event);
     try t.expect(!detail.coverage.complete);
     try t.expectEqualSlices(std.meta.Child(@FieldType(core.Explanation, "blockers")), &.{.limited_coverage}, detail.blockers);
-    try t.expect(detail.coverage.reviewers[0].complete);
+    try t.expect(!detail.coverage.reviewers[0].complete);
     try t.expectEqual(core.Engine.claude, detail.coverage.reviewers[1].engine);
     try t.expectEqualStrings("The pinned RPC read does not include the ProxyAdmin owner.", detail.coverage.reviewers[1].gaps[0]);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, preview.body, "The pinned RPC read does not include the ProxyAdmin owner."));
     try t.expect(std.mem.indexOf(u8, preview.body, "claude reported incomplete coverage") == null);
+    try t.expect(std.mem.indexOf(u8, preview.body, "codex reported incomplete coverage") != null);
+    var prepared = (try core.prepare(a, &fake, configured, &job, .{ .preview = .{} })).?;
+    prepared.additional_evidence_limited = true;
+    const with_budget_limit = (try core.finish(a, &fake, configured, &job, prepared, &.{
+        .{ .engine = .claude, .review = try core.parseReview(a, incomplete) },
+    })).?;
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, with_budget_limit.body, "The pinned RPC read does not include the ProxyAdmin owner."));
+    try t.expect(std.mem.indexOf(u8, with_budget_limit.body, "Some requested evidence was unavailable or exceeded the review budget") != null);
     try t.expect(fake.saved_result == null);
     try t.expectEqual(@as(usize, 0), fake.posts);
 }
