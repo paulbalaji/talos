@@ -490,8 +490,10 @@ pub const Client = struct {
     }
 
     const thread_query =
-        \\query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+        \\query($owner: String!, $name: String!, $number: Int!, $cursor: String, $includeDescription: Boolean! = false) {
         \\  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        \\    title @include(if: $includeDescription)
+        \\    body @include(if: $includeDescription)
         \\    comments(first: 50) { pageInfo { hasNextPage endCursor }
         \\      nodes { author { login kind: __typename } body url updatedAt association: authorAssociation }
         \\    }
@@ -601,19 +603,35 @@ pub const Client = struct {
     }
 
     pub fn discussion(self: Client, number: u32) !core.Discussion {
+        return self.readDiscussion(number, null);
+    }
+
+    pub fn discoveryDiscussion(self: Client, observed: *core.Pull) !core.Discussion {
+        return self.readDiscussion(observed.number, observed);
+    }
+
+    fn readDiscussion(self: Client, number: u32, observed: ?*core.Pull) !core.Discussion {
         const a = self.cmd.a;
         const fields = (try self.repoFields()) ++ [_][]const u8{ "-F", try io.fmt(a, "number={d}", .{number}) };
+        const with_description = fields ++ [_][]const u8{ "-F", "includeDescription=true" };
         const Data = struct { repository: struct { pullRequest: struct {
             reviewThreads: Connection(RawThread),
             comments: ?Connection(core.Reply) = null,
+            title: ?[]const u8 = null,
+            body: ?[]const u8 = null,
         } } };
         var collected: std.ArrayList(core.Thread) = .empty;
         var comments: []const core.Reply = &.{};
         var cursor: ?[]const u8 = null;
         while (true) {
-            const data = try self.graph(Data, thread_query, &fields, cursor);
+            const query_fields: []const []const u8 = if (observed != null and cursor == null) &with_description else &fields;
+            const data = try self.graph(Data, thread_query, query_fields, cursor);
             const pr_data = data.repository.pullRequest;
             if (cursor == null) {
+                if (observed) |target| {
+                    target.title = pr_data.title orelse return error.GitHubThreadsFailed;
+                    target.body = pr_data.body orelse return error.GitHubThreadsFailed;
+                }
                 if (pr_data.comments) |page| comments = try self.conversation(&fields, page);
             }
             const connection = pr_data.reviewThreads;
