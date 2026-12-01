@@ -490,7 +490,7 @@ pub const Client = struct {
     }
 
     const thread_query =
-        \\query($owner: String!, $name: String!, $number: Int!, $cursor: String, $includeDescription: Boolean! = false) {
+        \\query($owner: String!, $name: String!, $number: Int!, $cursor: String, $includeDescription: Boolean!) {
         \\  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
         \\    title @include(if: $includeDescription)
         \\    body @include(if: $includeDescription)
@@ -613,7 +613,6 @@ pub const Client = struct {
     fn readDiscussion(self: Client, number: u32, observed: ?*core.Pull) !core.Discussion {
         const a = self.cmd.a;
         const fields = (try self.repoFields()) ++ [_][]const u8{ "-F", try io.fmt(a, "number={d}", .{number}) };
-        const with_description = fields ++ [_][]const u8{ "-F", "includeDescription=true" };
         const Data = struct { repository: struct { pullRequest: struct {
             reviewThreads: Connection(RawThread),
             comments: ?Connection(core.Reply) = null,
@@ -624,8 +623,9 @@ pub const Client = struct {
         var comments: []const core.Reply = &.{};
         var cursor: ?[]const u8 = null;
         while (true) {
-            const query_fields: []const []const u8 = if (observed != null and cursor == null) &with_description else &fields;
-            const data = try self.graph(Data, thread_query, query_fields, cursor);
+            const description = if (observed != null and cursor == null) "includeDescription=true" else "includeDescription=false";
+            const query_fields = fields ++ [_][]const u8{ "-F", description };
+            const data = try self.graph(Data, thread_query, &query_fields, cursor);
             const pr_data = data.repository.pullRequest;
             if (cursor == null) {
                 if (observed) |target| {
