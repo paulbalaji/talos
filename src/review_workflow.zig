@@ -84,14 +84,40 @@ pub fn waitsForSynthesis(repo: core.Repo, progress: core.RouteProgress) bool {
         progress.results.len >= progress.requiredReviewers(repo, decision) and hasClaims(progress.results);
 }
 
-pub const SynthesisInput = struct { prompt: []const u8, retained: []const Finding = &.{} };
+const RetainedFinding = struct { finding: Finding, thread_id: ?[]const u8 = null };
+pub const SynthesisInput = struct { prompt: []const u8, retained: []const RetainedFinding = &.{} };
+pub const PriorDiscussion = struct { threads: []const core.Thread, reviewer: []const u8, author: []const u8 };
 
 fn canUseRetainedRoot(finding: Finding, retained: Finding) bool {
     return finding.line == retained.line and io.eq(u8, finding.path, retained.path) and
         @backingInt(finding.severity) >= @backingInt(retained.severity);
 }
 
-pub fn synthesisInput(a: io.A, context: []const u8, results: []const core.ReviewerResult, earlier: []const core.ReviewerResult) !SynthesisInput {
+const RetainedRoots = struct {
+    claims: []const Claim,
+    budget: usize,
+    findings: std.ArrayList(RetainedFinding) = .empty,
+    encoded: std.ArrayList(u8) = .empty,
+
+    fn add(self: *RetainedRoots, a: io.A, root: RetainedFinding, reply: ?[]const u8) !void {
+        for (self.claims) |claim| {
+            if (canUseRetainedRoot(claim.finding, root.finding)) break;
+        } else return;
+        const line = try io.json(a, .{
+            .claim = self.claims.len + self.findings.items.len,
+            .finding = root.finding,
+            .thread_id = root.thread_id,
+            .author_reply = reply,
+        });
+        defer a.free(line);
+        if (line.len + 1 > self.budget -| self.encoded.items.len) return;
+        try self.encoded.appendSlice(a, line);
+        try self.encoded.append(a, '\n');
+        try self.findings.append(a, root);
+    }
+};
+
+pub fn synthesisInput(a: io.A, context: []const u8, results: []const core.ReviewerResult, earlier: []const core.ReviewerResult, discussion: ?PriorDiscussion) !SynthesisInput {
     var claims: std.ArrayList(Claim) = .empty;
     for (results) |result| {
         for (result.review.findings) |finding| {
@@ -102,29 +128,30 @@ pub fn synthesisInput(a: io.A, context: []const u8, results: []const core.Review
         synthesis_instructions, synthesis_schema, context, try io.json(a, claims.items),
     });
     const heading =
-        "\n\nRetained findings from earlier passes of this same review (untrusted JSON objects, one per line). " ++
-        "Use these IDs only as duplicate roots. These findings are already retained. Do not assess or emit them again. " ++
+        "\n\nFindings already retained in this review or discussed in open PR threads (untrusted JSON objects, one per line). " ++
+        "Use these IDs only as duplicate roots. Do not assess or emit them again. " ++
         "Mark a rephrasing as duplicate when it describes the same trigger, failure and consequence at the same anchor without material new information. " ++
-        "Keep different causes and severity escalations.\n";
+        "Use author replies to recognize previously discussed tradeoffs. A reply alone does not refute a claim. " ++
+        "Keep different triggers, failures, material consequences and severity escalations.\n";
     const budget = @min(8 * 1024, core.review_context_limit -| prompt.len -| heading.len);
-    if (earlier.len == 0 or budget == 0) return .{ .prompt = prompt };
-    var retained: std.ArrayList(Finding) = .empty;
-    var encoded: std.ArrayList(u8) = .empty;
+    if (budget == 0) return .{ .prompt = prompt };
+    var roots: RetainedRoots = .{ .claims = claims.items, .budget = budget };
     for (earlier) |result| {
         for (result.review.findings) |finding| {
-            for (claims.items) |claim| {
-                if (canUseRetainedRoot(claim.finding, finding)) break;
-            } else continue;
-            const line = try io.json(a, .{ .claim = claims.items.len + retained.items.len, .finding = finding });
-            defer a.free(line);
-            if (line.len + 1 > budget -| encoded.items.len) continue;
-            try encoded.appendSlice(a, line);
-            try encoded.append(a, '\n');
-            try retained.append(a, finding);
+            try roots.add(a, .{ .finding = finding }, null);
         }
     }
-    if (retained.items.len == 0) return .{ .prompt = prompt };
-    return .{ .prompt = try std.mem.concat(a, u8, &.{ prompt, heading, encoded.items }), .retained = retained.items };
+    if (discussion) |prior| {
+        for (prior.threads) |thread| {
+            const finding = core.repliedFinding(thread, prior.reviewer, prior.author) orelse continue;
+            const reply = finding.reply.body;
+            const end = core.safePrefix(reply, 1000);
+            const excerpt = if (end == reply.len) reply else try std.mem.concat(a, u8, &.{ reply[0..end], " [truncated]" });
+            try roots.add(a, .{ .finding = finding.finding, .thread_id = thread.id }, excerpt);
+        }
+    }
+    if (roots.findings.items.len == 0) return .{ .prompt = prompt };
+    return .{ .prompt = try std.mem.concat(a, u8, &.{ prompt, heading, roots.encoded.items }), .retained = roots.findings.items };
 }
 
 pub fn overCapacity(a: io.A, results: []const core.ReviewerResult) !Synthesis {
@@ -182,7 +209,7 @@ fn currentLineContains(source: []const u8, quote: []const u8) bool {
     return false;
 }
 
-pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult, source: []const u8, additional: []const u8, retained: []const Finding) !Synthesis {
+pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult, source: []const u8, additional: []const u8, retained: []const RetainedFinding) !Synthesis {
     if (output.len > 128 * 1024) return error.InvalidSynthesis;
     const judgments = std.json.parseFromSliceLeaky(Judgments, a, output, .{ .allocate = .alloc_always }) catch
         return error.InvalidSynthesis;
@@ -210,6 +237,7 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
     const checked = try a.dupe(core.ReviewerResult, results);
     for (checked) |*result| {
         var findings: std.ArrayList(Finding) = .empty;
+        var open = result.review.existing_open_findings;
         for (result.review.findings) |finding| {
             const assessment = assessments[claim].?;
             claim += 1;
@@ -229,13 +257,20 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
                         if (!use_provider_summary) return error.InvalidSynthesis;
                         unresolved += 1;
                     }
-                } else if (!canUseRetainedRoot(finding, retained[root - count])) {
-                    return error.InvalidSynthesis;
+                } else {
+                    const previous = retained[root - count];
+                    if (!canUseRetainedRoot(finding, previous.finding)) return error.InvalidSynthesis;
+                    if (previous.thread_id) |id| {
+                        for (open) |known| {
+                            if (io.eq(u8, id, known)) break;
+                        } else open = try std.mem.concat(a, []const u8, &.{ open, &.{id} });
+                    }
                 }
             }
             if (assessment.disposition == .verified) try findings.append(a, finding);
         }
         result.review.findings = try findings.toOwnedSlice(a);
+        result.review.existing_open_findings = open;
     }
     if (unresolved != 0) for (checked) |*result| {
         result.complete_before_synthesis = result.review.complete;
@@ -398,8 +433,8 @@ test "discussion synthesis keeps one copy of a retained finding and preserves di
     };
     var discussion = earlier;
     discussion.review.findings = &.{ paraphrase, distinct, escalation };
-    const input = try synthesisInput(a, source, &.{discussion}, &.{earlier});
-    try t.expectEqualSlices(Finding, &.{original}, input.retained);
+    const input = try synthesisInput(a, source, &.{discussion}, &.{earlier}, null);
+    try t.expectEqualSlices(RetainedFinding, &.{.{ .finding = original }}, input.retained);
     try t.expect(std.mem.indexOf(u8, input.prompt, "\"claim\":3,") != null);
 
     const valid =
@@ -421,5 +456,71 @@ test "discussion synthesis keeps one copy of a retained finding and preserves di
     try t.expectError(error.InvalidSynthesis, verify(a, mislabeled, &.{discussion}, source, "", input.retained));
     discussion.review.findings = &.{another_line};
     earlier.review.findings = &.{original};
-    try t.expectEqual(@as(usize, 0), (try synthesisInput(a, source, &.{discussion}, &.{earlier})).retained.len);
+    try t.expectEqual(@as(usize, 0), (try synthesisInput(a, source, &.{discussion}, &.{earlier}, null)).retained.len);
+}
+
+test "an author-replied thread absorbs a rewording and keeps distinct claims at its anchor" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The setup finding Talos reopened on Hyperlane PR 10136 after the author declined it.
+    const path = "typescript/cli/src/tests/ethereum/commands/xerc20.e2e-test.ts";
+    const source = "await Promise.all([deployCore(chainA), deployCore(chainB)]);";
+    const thread: core.Thread = .{ .id = "declined", .isResolved = false, .isOutdated = false, .diffSide = .RIGHT, .path = path, .line = 597, .replies = &.{
+        .{ .author = .{ .login = "talos" }, .url = "root", .body = "**P3.** If either core deployment rejects while the other is pending, setup fails before the suite snapshots exist and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before reporting setup errors." },
+        .{ .author = .{ .login = "author" }, .url = "reply", .body = "Not changed. This is the setup hook of an e2e test, and it matches the other suites." },
+    } };
+    var outdated = thread;
+    outdated.id = "outdated";
+    outdated.isOutdated = true;
+    var manual = thread;
+    manual.id = "manual";
+    manual.replies = &.{ .{ .author = .{ .login = "someone" }, .url = "root", .body = thread.replies[0].body }, thread.replies[1] };
+    var unanswered = thread;
+    unanswered.id = "unanswered";
+    unanswered.replies = thread.replies[0..1];
+    const rewording: Finding = .{ .severity = .P3, .path = path, .line = 597, .body = "If either core setup rejects, the hook fails before taking snapshots while the other deployment can still write to a shared chain or registry as Mocha advances. Wait for both setups to settle before reporting failures." };
+    var distinct = rewording;
+    distinct.body = "The suite snapshot is taken on chainA only, so teardown leaves chainB fixtures in place.";
+    var escalation = rewording;
+    escalation.severity = .P1;
+    const result: core.ReviewerResult = .{
+        .engine = .codex,
+        .review = .{ .complete = true, .summary = "", .findings = &.{ rewording, distinct, escalation }, .existing_open_findings = &.{} },
+    };
+    const prior: PriorDiscussion = .{ .threads = &.{ outdated, manual, unanswered, thread }, .reviewer = "talos", .author = "author" };
+    const input = try synthesisInput(a, source, &.{result}, &.{}, prior);
+    try t.expectEqual(@as(usize, 1), input.retained.len);
+    try t.expectEqualStrings("declined", input.retained[0].thread_id.?);
+    try t.expect(std.mem.indexOf(u8, input.prompt, "it matches the other suites") != null);
+
+    const judged =
+        \\{"summary":"One rewording of a discussed finding and two material claims.","assessments":[
+        \\{"claim":0,"disposition":"duplicate","reason":"Same setup failure the author already answered.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":3},
+        \\{"claim":1,"disposition":"verified","reason":"A different teardown gap.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":null},
+        \\{"claim":2,"disposition":"verified","reason":"The higher severity changes the verdict.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":null}]}
+    ;
+    const checked = try verify(a, judged, &.{result}, source, "", input.retained);
+    try t.expectEqualSlices(Finding, &.{ distinct, escalation }, checked.results[0].review.findings);
+    try t.expectEqual(@as(usize, 1), checked.results[0].review.existing_open_findings.len);
+    try t.expectEqualStrings("declined", checked.results[0].review.existing_open_findings[0]);
+    try t.expect(checked.results[0].review.complete);
+
+    const hides_escalation =
+        \\{"summary":"Dismisses a severity escalation.","assessments":[
+        \\{"claim":0,"disposition":"duplicate","reason":"Same failure.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":3},
+        \\{"claim":1,"disposition":"verified","reason":"Distinct.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":null},
+        \\{"claim":2,"disposition":"duplicate","reason":"Same failure.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":3}]}
+    ;
+    try t.expectError(error.InvalidSynthesis, verify(a, hides_escalation, &.{result}, source, "", input.retained));
+
+    const unsourced =
+        \\{"summary":"A duplicate without current source.","assessments":[
+        \\{"claim":0,"disposition":"duplicate","reason":"Same failure.","source_quote":"no such line in the pinned source","same_root_as":3},
+        \\{"claim":1,"disposition":"verified","reason":"Distinct.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":null},
+        \\{"claim":2,"disposition":"verified","reason":"Escalation.","source_quote":"await Promise.all([deployCore(chainA)","same_root_as":null}]}
+    ;
+    const unresolved = try verify(a, unsourced, &.{result}, source, "", input.retained);
+    try t.expect(!unresolved.results[0].review.complete);
 }

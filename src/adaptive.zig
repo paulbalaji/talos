@@ -612,7 +612,12 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
 fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context: []const u8, additional: []const u8) !void {
     const progress = &outcome.progress;
     const earlier = if (plan.prepared.context_update) progress.sections.results else &.{};
-    const input = try workflow.synthesisInput(a, context, progress.results, earlier);
+    const discussion: ?workflow.PriorDiscussion = if (plan.prepared.pr.author) |author| .{
+        .threads = plan.prepared.threads,
+        .reviewer = plan.repo.login,
+        .author = author.login,
+    } else null;
+    const input = try workflow.synthesisInput(a, context, progress.results, earlier, discussion);
     const prompt = input.prompt;
     if (prompt.len > core.review_context_limit) {
         const limited = try workflow.overCapacity(a, progress.results);
@@ -1796,4 +1801,33 @@ test "the discussion update synthesizes against source findings from the same re
     try t.expect(std.mem.indexOf(u8, mock.prompts[2], prior.findings[0].body) != null);
     try t.expectEqual(@as(usize, 1), finished.review_results.?[0].review.findings.len);
     try t.expectEqualStrings(prior.findings[0].body, finished.review_results.?[0].review.findings[0].body);
+}
+
+test "multi review synthesis keeps a rewording of an answered thread on that thread" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plan = sample_plan;
+    plan.providers = &.{ .codex, .claude, .kimi };
+    plan.repo.fallback_engines = &.{ .claude, .kimi };
+    plan.screen = .{ .floor = .{ .depth = .multi, .security = true, .reliability = true }, .ask_model = false };
+    plan.prepared.snap.evidence = "return pending.pop();";
+    plan.prepared.pr.author = .{ .login = "author" };
+    plan.prepared.threads = &.{.{ .id = "answered", .isResolved = false, .isOutdated = false, .diffSide = .RIGHT, .path = "work.zig", .line = 12, .replies = &.{
+        .{ .author = .{ .login = "reviewer" }, .url = "root", .body = "**P2.** Retry drops the pending item before it is redelivered." },
+        .{ .author = .{ .login = "author" }, .url = "reply", .body = "Not changed. The caller requeues on failure." },
+    } }};
+    plan.start_limit = 3;
+    const duplicate =
+        \\{"summary":"The claim repeats an answered thread.","assessments":[{"claim":0,"disposition":"duplicate","reason":"Same lost item on retry.","source_quote":"return pending.pop()","same_root_as":1}]}
+    ;
+    var reviewer: MockReviewer = .{ .singleton = true, .synthesis_output = duplicate };
+    const finished = try run(a, &reviewer, plan);
+    const synthesis_prompt = reviewer.prompts[reviewer.count - 1];
+    try t.expect(std.mem.indexOf(u8, synthesis_prompt, "The caller requeues on failure.") != null);
+    const review = finished.review_results.?[0].review;
+    try t.expectEqual(@as(usize, 0), review.findings.len);
+    try t.expectEqual(@as(usize, 1), review.existing_open_findings.len);
+    try t.expectEqualStrings("answered", review.existing_open_findings[0]);
 }
