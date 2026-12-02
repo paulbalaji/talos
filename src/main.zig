@@ -1807,11 +1807,16 @@ const Main = struct {
     fn prepareReviewEvidence(self: Main, live: *Adapter, initial: adaptive.Plan, section: core.Prepared) !adaptive.Plan {
         var plan = initial;
         const progress = &plan.progress;
+        var packet = section;
+        if (progress.evidence_requests.len != 0 or progress.onchain_reads.len != 0) {
+            packet.context = try core.withStandardDescription(self.a, section.context, section.pr.body);
+            if (packet.context.len != section.context.len) plan.evidence_context = packet.context;
+        }
         if (progress.onchain_reads.len != 0 and progress.onchain_observations == null) {
             progress.onchain_observations = try live.onchainReads(plan.prepared.pr, progress.onchain_reads);
         }
         if (progress.evidence_requests.len != 0) {
-            const pinned = try live.reviewEvidence(plan.prepared.pr, progress.evidence_requests, adaptive.evidenceCapacity(section));
+            const pinned = try live.reviewEvidence(plan.prepared.pr, progress.evidence_requests, adaptive.evidenceCapacity(packet));
             plan.evidence = pinned;
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(pinned.source);
@@ -1830,7 +1835,10 @@ const Main = struct {
         if (progress.completion_requests) |requests| {
             if (requests.len != 0) {
                 const screen_evidence = if (plan.evidence) |evidence| evidence.source else "";
-                const capacity = try adaptive.completionCapacity(section, screen_evidence, progress.onchain_observations orelse &.{}, self.a);
+                const context = section.context_for_completion orelse packet.context;
+                packet.context_for_completion = try core.withStandardDescription(self.a, context, section.pr.body);
+                plan.evidence_context = packet.context_for_completion;
+                const capacity = try adaptive.completionCapacity(packet, screen_evidence, progress.onchain_observations orelse &.{}, self.a);
                 const combined = if (progress.prior_completion_requests.len == 0) requests else try std.mem.concat(self.a, core.EvidenceRequest, &.{ progress.prior_completion_requests, requests });
                 plan.completion_evidence = try live.reviewEvidence(plan.prepared.pr, combined, capacity);
             }
@@ -2206,7 +2214,10 @@ const Main = struct {
     fn completePreview(self: Main, adapter_: *Adapter, prepared: *core.Prepared, results: []const core.ReviewerResult) ![]const core.ReviewerResult {
         const requests = try adaptive.completionRequests(self.a, results, &.{});
         if (requests.len == 0) return results;
-        const capacity = try adaptive.completionCapacity(prepared.*, "", prepared.onchain_observations, self.a);
+        var packet = prepared.*;
+        const base = packet.context_for_completion orelse packet.context;
+        packet.context_for_completion = try core.withStandardDescription(self.a, base, packet.pr.body);
+        const capacity = try adaptive.completionCapacity(packet, "", prepared.onchain_observations, self.a);
         const evidence = try adapter_.reviewEvidence(prepared.pr, requests, capacity);
         var repo = adapter_.repo;
         repo.routing_mode = .fixed;
@@ -2223,6 +2234,7 @@ const Main = struct {
                 .onchain_observations = prepared.onchain_observations,
             },
             .start_limit = @intCast(results.len),
+            .evidence_context = packet.context_for_completion,
             .completion_evidence = evidence,
         });
         prepared.additional_evidence_limited = prepared.additional_evidence_limited or preview.evidence_limited;

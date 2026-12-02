@@ -11,6 +11,7 @@ pub const Plan = struct {
     screen: routing.Screen,
     progress: core.RouteProgress,
     start_limit: u32,
+    evidence_context: ?[]const u8 = null,
     evidence: ?PinnedEvidence = null,
     completion_evidence: ?PinnedEvidence = null,
 };
@@ -403,7 +404,7 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
     if (progress.onchain_reads.len != 0 and progress.onchain_observations == null) return outcome;
     const completing = if (progress.completion_requests) |requests| requests.len != 0 else false;
     if (completing and plan.completion_evidence == null) return outcome;
-    var context = if (completing) plan.prepared.context_for_completion orelse plan.prepared.context else plan.prepared.context;
+    var context = plan.evidence_context orelse if (completing) plan.prepared.context_for_completion orelse plan.prepared.context else plan.prepared.context;
     const screen_evidence = plan.evidence orelse PinnedEvidence{};
     var additional: []const u8 = "";
     var screened: PinnedEvidence = .{};

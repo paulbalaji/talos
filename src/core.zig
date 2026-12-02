@@ -1447,6 +1447,30 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
     return rendered.items;
 }
 
+// A reviewer can see a longer description before requesting source. Restore
+// the ordinary description budget when collecting and delivering that source.
+pub fn withStandardDescription(a: A, context: []const u8, body: []const u8) ![]const u8 {
+    if (body.len <= standard_description_limit) return context;
+    const offset = (std.mem.indexOf(u8, context, review_evidence_heading) orelse return context) + review_evidence_heading.len;
+    const evidence = context[offset..];
+    var tokens = std.json.Scanner.initCompleteInput(a, evidence);
+    defer tokens.deinit();
+    if (try tokens.next() != .object_begin) return context;
+    while (true) {
+        const key = try tokens.next();
+        if (key != .string) return context;
+        const start = tokens.cursor;
+        try tokens.skipValue();
+        if (!eq(u8, key.string, "description")) continue;
+        const quote = std.mem.indexOfScalar(u8, evidence[start..tokens.cursor], '"') orelse return context;
+        const value = start + quote;
+        const compact = try io.json(a, body[0..safePrefix(body, standard_description_limit)]);
+        defer a.free(compact);
+        if (compact.len >= tokens.cursor - value) return context;
+        return std.mem.concat(a, u8, &.{ context[0 .. offset + value], compact, context[offset + tokens.cursor ..] });
+    }
+}
+
 test "long PR descriptions keep late acceptance context when it fits alongside source" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1470,8 +1494,15 @@ test "long PR descriptions keep late acceptance context when it fits alongside s
     try t.expect(std.mem.indexOf(u8, with_scope, "Production uses only the pinned entry point.") != null);
     try t.expect(std.mem.indexOf(u8, with_scope, "The production route remains disabled.") == null);
 
+    var standard_pr = pr;
+    standard_pr.body = pr.body[0..standard_description_limit];
+    const compact = try reviewPrompt(a, repo, standard_pr, .{ .merge_base = "base", .evidence = "Pinned source." }, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqualStrings(compact, try withStandardDescription(a, with_rollout, pr.body));
+    try t.expectEqualStrings(with_scope, try withStandardDescription(a, with_scope, pr.body));
+
     snap.evidence = io.repeat("\"\\", 38 * 1024);
     const constrained = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqualStrings(constrained, try withStandardDescription(a, constrained, pr.body));
     pr.body = pr.body[0..description_limit];
     const before = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
     try t.expectEqualStrings(before, constrained);
