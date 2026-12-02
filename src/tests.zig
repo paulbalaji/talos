@@ -67,6 +67,7 @@ const Fake = struct {
     prompt_text: []const u8 = "",
     posted_result: ?core.Payload = null,
     saved_result: ?core.Result = null,
+    stack_saved_body: []const u8 = "",
 
     pub fn checkIdentity(self: *Fake) !void {
         self.identity_reads += 1;
@@ -125,7 +126,9 @@ const Fake = struct {
         try self.checkStack(context);
     }
 
-    pub fn saveStackContext(_: *Fake, _: core.Pull, _: core.Snapshot, _: core.Payload) !void {}
+    pub fn saveStackContext(self: *Fake, _: core.Pull, _: core.Snapshot, payload: core.Payload) !void {
+        self.stack_saved_body = payload.body;
+    }
 
     pub fn anchor(self: *Fake, _: core.Pull, _: core.Snapshot, path: []const u8, line: u32) !bool {
         return self.all_anchors or (std.mem.eql(u8, path, "src/watch.rs") and line == 20);
@@ -1515,7 +1518,7 @@ test "optional observations accompany a posted verdict without creating review t
                 .complete = true,
                 .summary = "Static review.",
                 .findings = case.findings,
-                .observations = &.{ first, first, "Invalid\nsecond line.", second, third, "A fourth observation." },
+                .observations = &.{ first, "Consider  measuring retry overhead during long backfills.", "Invalid\nsecond line.", second, third, "A fourth observation." },
                 .existing_open_findings = &.{},
                 .non_blocking_threads = &.{},
             }),
@@ -1527,6 +1530,7 @@ test "optional observations accompany a posted verdict without creating review t
         const body = if (fake.posted_result) |posted| posted.body else result.body;
         try t.expectEqual(case.findings.len, result.comments.len);
         try t.expect(std.mem.indexOf(u8, body, "**Optional observations**") != null);
+        try t.expect(std.mem.indexOf(u8, fake.stack_saved_body, "**Optional observations**") == null);
         try t.expectEqual(@as(usize, 1), std.mem.count(u8, body, first));
         try t.expect(std.mem.indexOf(u8, body, second) != null);
         try t.expect(std.mem.indexOf(u8, body, third) != null);

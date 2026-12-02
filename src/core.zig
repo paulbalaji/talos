@@ -382,24 +382,28 @@ pub const Discussion = struct {
         return std.ascii.isAlphanumeric(byte) or byte == '_';
     }
 
+    fn sectionHasIdentifier(patch: []const u8, identifier: []const u8) bool {
+        var offset: usize = 0;
+        while (std.mem.indexOfPos(u8, patch, offset, identifier)) |start| {
+            const end = start + identifier.len;
+            if ((start == 0 or !identifierByte(patch[start - 1])) and
+                (end == patch.len or !identifierByte(patch[end]))) return true;
+            offset = end;
+        }
+        return false;
+    }
+
     fn replyReferencesSection(response: []const u8, patch: []const u8) bool {
         const clipped = response[0..safePrefix(response, 480)];
         var spans = std.mem.splitScalar(u8, clipped, '`');
         _ = spans.next();
         while (spans.next()) |span| {
             _ = spans.next() orelse break;
-            const quoted = io.trim(u8, span, " \t");
-            var length: usize = 0;
-            while (length < quoted.len and identifierByte(quoted[length])) length += 1;
-            const identifier = quoted[0..length];
-            // Ordinary prose and short, generic code names are weak links.
-            if (identifier.len < 12 or std.mem.indexOfScalar(u8, identifier, '_') == null) continue;
-            var offset: usize = 0;
-            while (std.mem.indexOfPos(u8, patch, offset, identifier)) |start| {
-                const end = start + identifier.len;
-                if ((start == 0 or !identifierByte(patch[start - 1])) and
-                    (end == patch.len or !identifierByte(patch[end]))) return true;
-                offset = end;
+            var identifiers = std.mem.tokenizeAny(u8, span, " \t\r\n.:=,;()[]<>+-*&!?/\\|{}'\"");
+            while (identifiers.next()) |identifier| {
+                // Ordinary prose and short, generic code names are weak links.
+                if (identifier.len < 12 or std.mem.indexOfScalar(u8, identifier, '_') == null) continue;
+                if (sectionHasIdentifier(patch, identifier)) return true;
             }
         }
         return false;
@@ -1514,8 +1518,18 @@ pub fn parseReview(a: A, data: []const u8) !Review {
     for (review.observations) |raw| {
         if (observations.items.len == max_review_observations) break;
         const note = io.trim(u8, raw, " \t\r\n");
-        if (!textValid(note, 220) or std.mem.indexOfAny(u8, note, "\r\n") != null or includesCoverageGap(observations.items, note)) continue;
-        try observations.append(a, note);
+        if (!textValid(note, 220) or std.mem.indexOfAny(u8, note, "\r\n") != null) continue;
+        var words = std.mem.tokenizeAny(u8, note, " \t");
+        var normalized: std.ArrayList(u8) = .empty;
+        while (words.next()) |word| {
+            if (normalized.items.len != 0) try normalized.append(a, ' ');
+            try normalized.appendSlice(a, word);
+        }
+        if (includesCoverageGap(observations.items, normalized.items)) {
+            normalized.deinit(a);
+            continue;
+        }
+        try observations.append(a, normalized.items);
     }
     review.observations = observations.items;
     for (review.existing_open_findings) |id| if (!textValid(id, 250)) return error.InvalidReview;
@@ -2165,10 +2179,6 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         }
     }
     const observations = try renderObservations(a, results);
-    if (observations.len != 0) {
-        try body.appendSlice(a, "\n\n");
-        try body.appendSlice(a, observations);
-    }
     const unanchored = io.trim(u8, body.items[details_start..details_end], "\n");
     var requested_summary: std.ArrayList(u8) = .empty;
     if (options.publish_prompted and comments.items.len == 0 and unanchored.len == 0) {
@@ -2862,7 +2872,6 @@ pub fn preserveFindings(a: A, first: Review, final: Review) !Review {
         } else try findings.append(a, prior);
     }
     result.findings = findings.items;
-    if (result.observations.len == 0) result.observations = first.observations;
     return result;
 }
 
@@ -3242,7 +3251,7 @@ test "a source section carries an answered policy from a related file without pr
             .url = "finding",
         }, .{
             .author = .{ .login = "author" },
-            .body = "`allow_rpc_indexing_fallback=false` disables routine indexing. Recovery after a failed socket is intentional.",
+            .body = "`self.settings.allow_rpc_indexing_fallback = false` disables routine indexing. Recovery after a failed socket is intentional.",
             .url = "author reply",
         } },
     }} };
@@ -3712,7 +3721,10 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     var saved: Result = .{
         .commit_id = result.commit_id,
         .event = result.event,
-        .body = result.body,
+        .body = if (evaluated.observations.len != 0)
+            try io.fmt(a, "{s}\n\n{s}", .{ result.body, evaluated.observations })
+        else
+            result.body,
         .comments = result.comments,
         .explanation = .{
             .at = io.timestamp(),
