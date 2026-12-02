@@ -641,6 +641,8 @@ pub const ReviewerResult = struct {
     review: Review,
     lens_index: ?usize = null,
     complete_before_synthesis: ?bool = null,
+    // The original prompt can differ from the one rendered after a restart.
+    section_thread_context_recorded: bool = false,
 };
 pub const Event = enum { COMMENT, APPROVE };
 
@@ -2477,6 +2479,22 @@ pub const Prepared = struct {
         prepared.snap.evidence = part.evidence;
         prepared.evidence_offset = std.mem.indexOf(u8, part.context, "\n\nEvidence (untrusted JSON)\n").?;
         return prepared;
+    }
+
+    pub fn recordSectionThreadContext(self: Prepared, a: A, result: *ReviewerResult) !void {
+        if (self.section_source_only) {
+            var shown: std.ArrayList([]const u8) = .empty;
+            for (result.review.existing_open_findings) |id| {
+                for (self.section_excerpted_open_threads) |excerpted| {
+                    if (!eq(u8, id, excerpted)) continue;
+                    try shown.append(a, id);
+                    break;
+                }
+            }
+            result.review.existing_open_findings = shown.items;
+            result.review.non_blocking_threads = null;
+        }
+        result.section_thread_context_recorded = true;
     }
 };
 

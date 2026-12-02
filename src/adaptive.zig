@@ -152,7 +152,7 @@ pub fn run(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
     if (outcome.report == null) return outcome;
     const section_outcome = outcome;
     const kind: SectionKind = if (plan.prepared.context_update) .discussion_update else if (plan.prepared.sections[plan.progress.sections.index].source_only) .source_only else .full;
-    try mergeSection(a, &outcome.progress.sections, section_outcome, kind, scoped.prepared.section_excerpted_open_threads);
+    try mergeSection(a, &outcome.progress.sections, section_outcome, kind);
     const progress = &outcome.progress;
     const sections = &progress.sections;
     sections.index += 1;
@@ -170,24 +170,17 @@ pub fn run(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
 
 const SectionKind = enum { full, source_only, discussion_update };
 
-fn excerptedThreadResults(a: io.A, results: []const core.ReviewerResult, exposed_open: []const []const u8) ![]const core.ReviewerResult {
+fn sourceOnlyThreadResults(a: io.A, results: []const core.ReviewerResult) ![]const core.ReviewerResult {
     const scoped = try a.dupe(core.ReviewerResult, results);
     for (scoped) |*result| {
-        var known: std.ArrayList([]const u8) = .empty;
-        for (result.review.existing_open_findings) |id| {
-            for (exposed_open) |shown| {
-                if (!io.eq(u8, shown, id)) continue;
-                try known.append(a, id);
-                break;
-            }
-        }
-        result.review.existing_open_findings = known.items;
+        // Older partial passes do not say which threads their prompt included.
+        if (!result.section_thread_context_recorded) result.review.existing_open_findings = &.{};
         result.review.non_blocking_threads = null;
     }
     return scoped;
 }
 
-fn mergeSection(a: io.A, sections: *core.SectionProgress, outcome: Outcome, kind: SectionKind, exposed_open: []const []const u8) !void {
+fn mergeSection(a: io.A, sections: *core.SectionProgress, outcome: Outcome, kind: SectionKind) !void {
     const section_report = outcome.report.?;
     const progress = outcome.progress;
     const results = outcome.review_results orelse progress.results;
@@ -199,7 +192,7 @@ fn mergeSection(a: io.A, sections: *core.SectionProgress, outcome: Outcome, kind
     }
     // Synthesis already scoped the raw IDs and can add checked duplicate roots.
     const verified = kind == .source_only and section_report.synthesis_provider != null and outcome.review_results != null;
-    const scoped = if (kind == .source_only and !verified) try excerptedThreadResults(a, results, exposed_open) else results;
+    const scoped = if (kind == .source_only and !verified) try sourceOnlyThreadResults(a, results) else results;
     sections.results = try combineSections(a, sections.results, scoped, kind);
     sections.evidence_limited = sections.evidence_limited or outcome.evidence_limited;
     for ([_][]const core.EvidenceRequest{
@@ -241,7 +234,7 @@ pub fn mergeParallelSections(a: io.A, plan: Plan, responses: []const SectionOutc
         if (review.report != null) {
             const section = plan.prepared.sections[response.task.index];
             const kind: SectionKind = if (section.source_only) .source_only else .full;
-            try mergeSection(a, sections, review, kind, section.excerpted_open_threads);
+            try mergeSection(a, sections, review, kind);
             sections.finished_mask.? |= sectionBit(response.task.index);
             sections.index += 1;
         } else {
@@ -506,15 +499,17 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
                 }
                 continue;
             };
-            const result = core.parseReview(a, raw) catch {
+            const review = core.parseReview(a, raw) catch {
                 progress.malformed_reviewers |= core.providerBit(request.engine);
                 continue;
             };
-            progress.results = try std.mem.concat(a, core.ReviewerResult, &.{ progress.results, &.{.{
+            var result: core.ReviewerResult = .{
                 .engine = request.engine,
-                .review = result,
+                .review = review,
                 .lens_index = request.lens_index,
-            }} });
+            };
+            try plan.prepared.recordSectionThreadContext(a, &result);
+            progress.results = try std.mem.concat(a, core.ReviewerResult, &.{ progress.results, &.{result} });
         }
         if (failure != null) return failure;
     }
@@ -625,7 +620,16 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
             }
             if (carried.items.len != 0)
                 review.evidence_requests = try std.mem.concat(a, core.EvidenceRequest, &.{ review.evidence_requests, carried.items });
-            result.review = if (review.complete and recipient.prior_visible) review else try core.preserveFindings(a, result.review, review);
+            var updated = result.*;
+            updated.review = if (review.complete and recipient.prior_visible) review else try core.preserveFindings(a, result.review, review);
+            try plan.prepared.recordSectionThreadContext(a, &updated);
+            if (plan.prepared.section_source_only and result.section_thread_context_recorded) {
+                // A later excerpt cannot clear an open finding the earlier pass saw.
+                const current = updated.review.existing_open_findings;
+                const prior_open = result.review.existing_open_findings;
+                updated.review.existing_open_findings = try mergeUnique(a, []const u8, current, prior_open, current.len + prior_open.len);
+            }
+            result.* = updated;
         }
     }
     return !deferred;
@@ -650,7 +654,7 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
     }
 
     const candidates = if (plan.prepared.section_source_only)
-        try excerptedThreadResults(a, progress.results, plan.prepared.section_excerpted_open_threads)
+        try sourceOnlyThreadResults(a, progress.results)
     else
         progress.results;
 
@@ -1872,10 +1876,13 @@ test "multi review synthesis keeps a rewording of an answered thread on that thr
     candidate.non_blocking_threads = &.{.{ .id = "answered", .reason = "Attempted thread assessment from a source-only section." }};
     var other = try core.parseReview(a, clean_result);
     other.existing_open_findings = &.{"unsupported-claude"};
-    plan.progress.results = &.{
+    var checkpointed: [2]core.ReviewerResult = .{
         .{ .engine = .codex, .review = candidate },
         .{ .engine = .claude, .review = other },
     };
+    const source_section = plan.prepared.section(0);
+    for (&checkpointed) |*result| try source_section.recordSectionThreadContext(a, result);
+    plan.progress.results = &checkpointed;
     reviewer = .{ .synthesis_output = duplicate };
     const scoped = try run(a, &reviewer, plan);
     const verified = scoped.review_results.?[0].review;
