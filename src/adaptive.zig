@@ -1763,6 +1763,12 @@ test "completion gives dependencies slots before competing requests for the same
         .{ .path = "test.ts", .start_line = null, .end_line = null },
         .{ .path = "setup.ts", .start_line = null, .end_line = null },
         .{ .path = "rpc.ts", .start_line = null, .end_line = null },
+        .{ .path = "queue.ts", .start_line = null, .end_line = null },
+        .{ .path = "cache.ts", .start_line = null, .end_line = null },
+        .{ .path = "config.ts", .start_line = null, .end_line = null },
+        .{ .path = "storage.ts", .start_line = null, .end_line = null },
+        .{ .path = "metrics.ts", .start_line = null, .end_line = null },
+        .{ .path = "worker.ts", .start_line = null, .end_line = null },
     };
     const a = arena.allocator();
     var reader = try core.parseReview(a, requesting_result);
@@ -1774,8 +1780,8 @@ test "completion gives dependencies slots before competing requests for the same
         .{ .engine = .claude, .review = dependencies },
     };
     const batch = try completionRequests(a, results, &.{});
-    const expected: []const core.EvidenceRequest = &.{ requests[0], requests[3], requests[4], requests[5], requests[6], requests[7] };
-    try t.expectEqualDeep(expected, batch);
+    const expected = requests[0..1].* ++ requests[3..].*;
+    try t.expectEqualDeep(@as([]const core.EvidenceRequest, &expected), batch);
 }
 
 test "requested evidence is checkpointed before the full review" {
