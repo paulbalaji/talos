@@ -2446,6 +2446,7 @@ pub const Prepared = struct {
     context_for_completion: ?[]const u8 = null,
     sections: []const ReviewSection = &.{},
     section_source_only: bool = false,
+    section_excerpted_open_threads: []const []const u8 = &.{},
     context_update: bool = false,
     coverage_plan: ?CoveragePlan = null,
     reused_results: ?[]const ReviewerResult = null,
@@ -2472,6 +2473,7 @@ pub const Prepared = struct {
         prepared.context = part.context;
         prepared.context_for_completion = null;
         prepared.section_source_only = part.source_only;
+        prepared.section_excerpted_open_threads = part.excerpted_open_threads;
         prepared.snap.evidence = part.evidence;
         prepared.evidence_offset = std.mem.indexOf(u8, part.context, "\n\nEvidence (untrusted JSON)\n").?;
         return prepared;
@@ -2484,6 +2486,7 @@ const ReviewSection = struct {
     patch: []const u8 = "",
     units: usize = 0,
     source_only: bool = false,
+    excerpted_open_threads: []const []const u8 = &.{},
 };
 
 pub fn appendOnchain(a: A, context: *[]const u8, observations: []const onchain.Observation) !bool {
@@ -3044,6 +3047,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
         // actual prompt size still leaves room for a bounded evidence pass.
         const hard_limit: usize = if (patch.len > review_sections.bytes_per_section) standalone_limit else limit;
         var section_notice: []const u8 = "";
+        var excerpted_open_threads: std.ArrayList([]const u8) = .empty;
         if (briefing.len + rendered.len > hard_limit and section_discussion.threads.len != 0) {
             const conversation_only: Discussion = .{ .comments = section_discussion.comments };
             rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
@@ -3059,6 +3063,9 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
                         rendered = candidate_render;
                         section_notice = prior_threads;
                         has_thread_excerpts = true;
+                        for (replies) |thread| {
+                            if (!thread.isResolved) try excerpted_open_threads.append(a, thread.id);
+                        }
                     }
                 }
             }
@@ -3074,6 +3081,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
             .patch = try a.dupe(u8, patch),
             .units = part.units,
             .source_only = section_notice.len != 0,
+            .excerpted_open_threads = excerpted_open_threads.items,
         });
     }
     if (sections.items.len == 0) return &.{};
@@ -3239,6 +3247,10 @@ test "source-only sections retain the author replies for their own paths" {
     try t.expect(std.mem.indexOf(u8, sections[0].context, "alternate caller") == null);
     try t.expect(std.mem.indexOf(u8, sections[1].context, "alternate caller") != null);
     try t.expect(std.mem.indexOf(u8, sections[1].context, "Unrelated transcript.") == null);
+    try t.expectEqualStrings("first", sections[0].excerpted_open_threads[0]);
+    try t.expectEqual(@as(usize, 1), sections[0].excerpted_open_threads.len);
+    try t.expectEqualStrings("second", sections[1].excerpted_open_threads[0]);
+    try t.expectEqual(@as(usize, 1), sections[1].excerpted_open_threads.len);
 
     var resolved = first_thread;
     resolved.id = "resolved";
