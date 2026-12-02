@@ -12,7 +12,8 @@ pub const schema = @embedFile("review-schema.json");
 pub const review_context_limit = 96 * 1024;
 pub const diff_byte_limit_reason = "The merge base diff exceeded the byte limit.";
 const description_limit = 4000;
-const expanded_description_limit = 8 * 1024;
+const standard_description_limit = 8 * 1024;
+const expanded_description_limit = 32 * 1024;
 
 pub const Engine = enum { codex, claude, kimi };
 pub const engine_count = @typeInfo(Engine).@"enum".field_names.len;
@@ -1436,7 +1437,11 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         } else try rendered.print(a, "{f}", .{std.json.fmt(evidence, .{})});
         // Source, section guidance and follow-up evidence take priority over a longer description.
         if (evidence.description.len <= description_limit or rendered.items.len <= review_context_limit - 20 * 1024 - 1024) break;
-        evidence.description = pr.body[0..safePrefix(pr.body, description_limit)];
+        const shorter_limit: usize = if (evidence.description.len > standard_description_limit)
+            standard_description_limit
+        else
+            description_limit;
+        evidence.description = pr.body[0..safePrefix(pr.body, shorter_limit)];
         rendered.shrinkRetainingCapacity(evidence_start);
     }
     return rendered.items;
@@ -1448,16 +1453,22 @@ test "long PR descriptions keep late acceptance context when it fits alongside s
     defer arena.deinit();
     const a = arena.allocator();
     const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
-    const tail = "#### Scope\nProduction uses only the pinned entry point.";
+    const scope = "#### Scope\nProduction uses only the pinned entry point.";
+    const rollout = "#### Validation\nThe production route remains disabled.";
     var pr: Pull = .{
         .number = 7,
         .headRefOid = "head",
         .isDraft = false,
-        .body = io.repeat("a", 5000) ++ "\n" ++ tail,
+        .body = io.repeat("a", 5000) ++ "\n" ++ scope ++ "\n" ++ io.repeat("b", 12_000) ++ "\n" ++ rollout,
     };
     var snap: Snapshot = .{ .merge_base = "base", .evidence = "Pinned source." };
+    const with_rollout = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expect(std.mem.indexOf(u8, with_rollout, "The production route remains disabled.") != null);
+
+    snap.evidence = io.repeat("x", 57 * 1024);
     const with_scope = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
     try t.expect(std.mem.indexOf(u8, with_scope, "Production uses only the pinned entry point.") != null);
+    try t.expect(std.mem.indexOf(u8, with_scope, "The production route remains disabled.") == null);
 
     snap.evidence = io.repeat("\"\\", 38 * 1024);
     const constrained = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
@@ -1507,20 +1518,22 @@ test "long PR descriptions leave room for author replies in source-only sections
     for (threads[32..], 0..) |*thread, index| thread.id = try io.fmt(a, "answered-{d}", .{index});
     const comments = @as([6]Reply, @splat(.{ .author = .{ .login = "author" }, .body = io.repeat("\"", 2220), .url = "comment" }));
     const discussion: Discussion = .{ .threads = &threads, .comments = &comments };
-    const pr: Pull = .{
+    var pr: Pull = .{
         .number = 42,
         .headRefOid = io.repeat("a", 40),
         .baseRefOid = snap.merge_base,
         .isDraft = false,
         .author = .{ .login = "author" },
-        .body = io.repeat("d", expanded_description_limit),
     };
-    var scoped = snap;
-    const sections = try prepareSections(a, repo, pr, &scoped, discussion, null, null, .{}, .{}, .{});
-    try t.expectEqual(@as(usize, 2), sections.len);
-    try t.expect(sections[1].source_only);
-    try t.expectEqual(@as(usize, 4), sections[1].excerpted_open_threads.len);
-    try t.expectEqualStrings("answered-0", sections[1].excerpted_open_threads[3]);
+    inline for (.{ standard_description_limit, expanded_description_limit }) |body_limit| {
+        pr.body = io.repeat("d", body_limit);
+        var scoped = snap;
+        const sections = try prepareSections(a, repo, pr, &scoped, discussion, null, null, .{}, .{}, .{});
+        try t.expectEqual(@as(usize, 2), sections.len);
+        try t.expect(sections[1].source_only);
+        try t.expectEqual(@as(usize, 4), sections[1].excerpted_open_threads.len);
+        try t.expectEqualStrings("answered-0", sections[1].excerpted_open_threads[3]);
+    }
 }
 
 test "review prompt preserves escaped JSON and section boundaries" {
