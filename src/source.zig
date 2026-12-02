@@ -34,6 +34,7 @@ const excerpt_line_limit = 120;
 const whole_evidence_limit = 8 * 1024;
 const max_anchor_matches = 6;
 const directory_file_limit = 64;
+const directory_source_limit = 4 * 1024 * 1024;
 const directory_match_limit = 4;
 const directory_tree_limit = 128 * 1024;
 const directory_seconds = 8;
@@ -1257,17 +1258,20 @@ pub const Git = struct {
                 served.setUnion(group);
                 continue;
             }
+            var directory_coverage: DirectoryCoverage = .complete;
             const result = if (directory) |scope| result: {
                 const literal = request.directoryLiteral() orelse break :result error.InvalidDirectoryLiteral;
-                break :result self.appendDirectoryExcerpt(cache_path, head, scope, literal, &directory_search, &evidence, &remaining);
+                directory_coverage = self.appendDirectoryExcerpt(cache_path, head, scope, literal, &directory_search, &evidence, &remaining) catch |err| break :result err;
+                break :result directory_coverage == .complete;
             } else if (cached_read) |read| result: {
                 const blob = read catch |err| break :result err;
                 break :result self.appendTextExcerpt(request, blob, null, &evidence, &remaining);
             } else self.appendExcerpt(cache_path, head, request, null, &evidence, &remaining);
             if (result) |complete| {
                 requests_incomplete = requests_incomplete or !complete;
-                if (directory != null and !complete) {
-                    try omissions.print(a, "Evidence request {d} for {s} was partial ({s}).\n", .{ index + 1, request.path, excerptOmission(error.DirectorySearchIncomplete) });
+                if (directory_coverage != .complete) {
+                    const reason = if (directory_coverage == .source_byte_limited) error.DirectorySourceBudget else error.DirectorySearchIncomplete;
+                    try omissions.print(a, "Evidence request {d} for {s} was partial ({s}).\n", .{ index + 1, request.path, excerptOmission(reason) });
                 }
                 try excerpts.append(a, .{
                     .requests = bounded[index..][0..1],
@@ -1307,14 +1311,14 @@ pub const Git = struct {
         };
     }
 
-    fn appendDirectoryExcerpt(self: Git, cache_path: []const u8, head: []const u8, scope: []const u8, needle: []const u8, search: *DirectorySearch, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
+    fn appendDirectoryExcerpt(self: Git, cache_path: []const u8, head: []const u8, scope: []const u8, needle: []const u8, search: *DirectorySearch, evidence: *std.ArrayList(u8), remaining: *usize) !DirectoryCoverage {
         if (!core.validPath(scope) or sensitiveComponent(scope)) return error.DisallowedExcerptPath;
         if (!core.validOid(head)) return error.InvalidCommit;
         if (remaining.* <= scope.len + 160) return error.ExcerptBudget;
         const directory = for (search.directories.items) |dir| {
             if (eq(u8, dir.path, scope)) break dir;
         } else load: {
-            if (search.bytes == 0) return error.DirectorySearchIncomplete;
+            if (search.bytes == 0) return error.DirectorySourceBudget;
             var local = self;
             local.cmd.a = search.arena.allocator();
             const dir = local.readDirectory(cache_path, head, scope, search) catch |err| switch (err) {
@@ -1343,8 +1347,12 @@ pub const Git = struct {
             remaining.* -= limit - left;
             complete = complete and provided;
         }
-        if (start == evidence.items.len) return if (complete) error.DirectoryAnchorMissing else error.DirectorySearchIncomplete;
-        return complete;
+        if (start == evidence.items.len) {
+            if (complete) return error.DirectoryAnchorMissing;
+            return if (directory.source_byte_limited) error.DirectorySourceBudget else error.DirectorySearchIncomplete;
+        }
+        if (complete) return .complete;
+        return if (directory.source_byte_limited) .source_byte_limited else .partial;
     }
 
     fn appendDirectoryMatches(self: Git, name: []const u8, blob: []const u8, matches: AnchorMatches, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
@@ -1410,6 +1418,7 @@ pub const Git = struct {
             if (!eq(u8, header.oid, file.oid) or !header.is_blob) return error.InvalidGitBatch;
             if (header.size > @min(excerpt_blob_limit, search.bytes - bytes)) {
                 directory.incomplete = true;
+                directory.source_byte_limited = directory.source_byte_limited or header.size <= excerpt_blob_limit;
                 continue;
             }
             slot.* = header;
@@ -1583,11 +1592,13 @@ pub const Git = struct {
     }
 };
 
+const DirectoryCoverage = enum { complete, partial, source_byte_limited };
 const DirectoryFile = struct { path: []const u8, oid: []const u8, text: ?[]const u8 = null };
 const DirectoryContents = struct {
     path: []const u8,
     files: []DirectoryFile = &.{},
     incomplete: bool = false,
+    source_byte_limited: bool = false,
     failure: ?anyerror = null,
 };
 
@@ -1595,7 +1606,7 @@ const DirectorySearch = struct {
     arena: std.heap.ArenaAllocator,
     directories: std.ArrayList(DirectoryContents) = .empty,
     timer: ?io.Timer = null,
-    bytes: usize = excerpt_source_limit,
+    bytes: usize = directory_source_limit,
 
     fn seconds(self: *DirectorySearch) !u32 {
         if (self.timer == null) {
@@ -1923,6 +1934,7 @@ fn excerptOmission(err: anyerror) []const u8 {
         error.InvalidDirectoryLiteral => "directory requires a literal with no line range",
         error.DirectoryAnchorMissing => "literal absent from eligible files at the pinned head",
         error.DirectorySearchIncomplete => "directory search coverage limited by local objects or search budget",
+        error.DirectorySourceBudget => "directory source byte budget",
         error.SubprocessOutputLimit, error.SubprocessTimeout => "source lookup exceeded the output or time limit",
         else => "source could not be read",
     };
@@ -2277,6 +2289,30 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, over_output.omissions, "output or time limit"));
     const after_limit_trace = try io.readFile(tmp.dir, a, "git-trace", 64 * 1024);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, after_limit_trace[before_limit_trace.len..], "built-in: git ls-tree -rz"));
+
+    const padding = try a.alloc(u8, excerpt_blob_limit);
+    @memset(padding, 'x');
+    const filler = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, padding), "\n");
+    for ([_]usize{ 5, directory_source_limit / excerpt_blob_limit }) |filler_count| {
+        var padded_input: std.ArrayList(u8) = .empty;
+        for (0..filler_count) |index| {
+            try padded_input.print(a, "100644 blob {s}\ta-{d}.zig\n", .{ filler, index });
+        }
+        try padded_input.print(a, "100644 blob {s}\tz-caller.zig\n", .{warm});
+        const padded_tree = io.trim(u8, try git.git(cache_path, &.{"mktree"}, padded_input.items), "\n");
+        const root_input = try io.fmt(a, "040000 tree {s}\tsrc[1]\n", .{padded_tree});
+        const root = io.trim(u8, try git.git(cache_path, &.{"mktree"}, root_input), "\n");
+        pr.headRefOid = io.trim(u8, try git.git(cache_path, &.{ "commit-tree", root, "-m", "directory byte budget" }, ""), "\n");
+
+        const searched = try git.supplement(pr, null, &.{request});
+        if (filler_count == 5) {
+            try t.expect(!searched.limited and searched.excerpts.len == 1 and searched.excerpts[0].complete);
+            try t.expect(std.mem.indexOf(u8, searched.evidence, "tracked_call(warm_caller)") != null);
+        } else {
+            try t.expect(searched.limited and searched.excerpts.len == 0);
+            try t.expect(std.mem.indexOf(u8, searched.omissions, "directory source byte budget") != null);
+        }
+    }
 }
 
 test "supplement selectors share bounded pinned blob reads" {
