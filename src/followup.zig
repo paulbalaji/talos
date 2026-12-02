@@ -71,6 +71,7 @@ pub const Job = struct {
     evidence_head: ?[]const u8 = null,
     next: i64 = 0,
     attempts: u8 = 0,
+    source_read_attempts: u8 = 0,
     note: []const u8 = "",
 
     pub fn active(self: Job) bool {
@@ -78,6 +79,24 @@ pub const Job = struct {
             .merged, .closed, .obsolete => false,
             else => true,
         };
+    }
+
+    pub fn retryLater(self: *Job, err: anyerror, now: i64, interval: u32) void {
+        if (self.source_read_attempts != 0) {
+            self.note = if (err == error.GitHubRateLimited)
+                "GitHub rate limited the source PR check. Retrying."
+            else
+                "Could not read the source PR from GitHub. Retrying.";
+            self.next = now + core.delay(self.source_read_attempts);
+        } else if (err == error.ReviewerCoolingDown or err == error.RepoPaused) {
+            self.note = if (err == error.ReviewerCoolingDown) "Waiting for a reviewer." else "The repo is paused.";
+            self.next = now + interval;
+        } else {
+            self.attempts +|= 1;
+            self.next = now + core.delay(self.attempts);
+            self.note = @errorName(err);
+            if (self.attempts >= 6) self.paused = true;
+        }
     }
 };
 
@@ -263,7 +282,15 @@ fn preparePush(service: anytype, job: *Job, prepared: Prepared, parent: []const 
 
 pub fn advance(a: A, service: anytype, job: *Job) !void {
     if (!job.active()) return;
-    const origin = try service.origin(job.*);
+    const origin = service.origin(job.*) catch |err| {
+        const awaiting_source = job.stage == .waiting and job.pr == null and job.head == null and job.pending == null;
+        job.source_read_attempts = if (awaiting_source and (err == error.GitHubPullFailed or err == error.GitHubRateLimited))
+            job.source_read_attempts +| 1
+        else
+            0;
+        return err;
+    };
+    job.source_read_attempts = 0;
     if (!eq(u8, origin.state, "MERGED")) {
         job.stage = if (eq(u8, origin.state, "CLOSED")) .closed else .waiting;
         job.note = if (job.stage == .closed) "The source PR closed without merging." else "Waiting for the source PR to merge.";
@@ -494,6 +521,8 @@ const test_change = Proposal{ .action = .fix, .title = "preserve the cursor", .n
 const TestService = struct {
     a: A,
     merged_source: bool = false,
+    origin_error: ?anyerror = null,
+    draft_error: ?anyerror = null,
     remote_head: ?[]const u8 = null,
     created: bool = false,
     merge_done: bool = false,
@@ -510,6 +539,7 @@ const TestService = struct {
     merges: u32 = 0,
 
     pub fn origin(self: *TestService, _: Job) !core.Pull {
+        if (self.origin_error) |err| return err;
         return .{ .number = 42, .headRefOid = base_head, .isDraft = false, .state = if (self.merged_source) "MERGED" else "OPEN", .baseRefName = "main", .author = .{ .login = "contributor" } };
     }
 
@@ -523,6 +553,7 @@ const TestService = struct {
 
     pub fn draft(self: *TestService, job: Job) !?Draft {
         self.reads += 1;
+        if (self.draft_error) |err| return err;
         if (!self.created) return null;
         return .{
             .pull = .{
@@ -587,6 +618,72 @@ const TestService = struct {
 
 fn testJob() !Job {
     return .{ .source = try Target.parse(case_link), .login = "operator", .thread = "thread", .path = "src/watch.zig", .base = "main" };
+}
+
+test "waiting source reads back off through an outage and keep the mutation failure budget" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var job = try testJob();
+    var service: TestService = .{ .a = a, .origin_error = error.GitHubPullFailed };
+    for (0..260) |index| {
+        const now = job.next;
+        try t.expectError(error.GitHubPullFailed, advance(a, &service, &job));
+        job.retryLater(error.GitHubPullFailed, now, 180);
+        if (index == 0) try t.expectEqual(now + 30, job.next);
+        if (index >= 5) try t.expectEqual(now + 960, job.next);
+    }
+    try t.expect(!job.paused);
+    try t.expectEqual(@as(u8, 255), job.source_read_attempts);
+    try t.expectEqual(@as(u8, 0), job.attempts);
+    try t.expectEqual(@as(u32, 0), service.reads);
+
+    service.origin_error = error.GitHubRateLimited;
+    try t.expectError(error.GitHubRateLimited, advance(a, &service, &job));
+    job.retryLater(error.GitHubRateLimited, job.next, 180);
+    try t.expect(!job.paused);
+
+    service.origin_error = null;
+    service.merged_source = true;
+    service.draft_error = error.GitHubPullFailed;
+    for (0..6) |index| {
+        try t.expectError(error.GitHubPullFailed, advance(a, &service, &job));
+        job.retryLater(error.GitHubPullFailed, job.next, 180);
+        try t.expectEqual(index == 5, job.paused);
+    }
+    try t.expectEqual(@as(u8, 0), job.source_read_attempts);
+    try t.expectEqual(@as(u8, 6), job.attempts);
+}
+
+test "source identity failures and follow-ups with pending mutations keep bounded retries" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var job = try testJob();
+    job.attempts = 5;
+    job.source_read_attempts = 20;
+    var service: TestService = .{ .a = a, .origin_error = error.GitHubTargetMismatch };
+    try t.expectError(error.GitHubTargetMismatch, advance(a, &service, &job));
+    job.retryLater(error.GitHubTargetMismatch, 100, 180);
+    try t.expect(job.paused);
+    try t.expectEqualStrings("GitHubTargetMismatch", job.note);
+
+    job = try testJob();
+    job.pending = .{ .parent = base_head, .head = first_head };
+    job.attempts = 5;
+    service.origin_error = error.GitHubPullFailed;
+    try t.expectError(error.GitHubPullFailed, advance(a, &service, &job));
+    job.retryLater(error.GitHubPullFailed, 100, 180);
+    try t.expect(job.paused);
+
+    job = try testJob();
+    job.attempts = 5;
+    job.source_read_attempts = 20;
+    service = .{ .a = a, .merged_source = true, .lost_push_response = true };
+    try t.expectError(error.FollowupPushUnconfirmed, advance(a, &service, &job));
+    job.retryLater(error.FollowupPushUnconfirmed, 100, 180);
+    try t.expect(job.paused and job.pending != null);
+    try t.expectEqualStrings("FollowupPushUnconfirmed", job.note);
 }
 
 test "lost push and draft responses recover once and feedback updates the tracked head" {

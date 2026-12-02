@@ -375,6 +375,11 @@ function phaseLabel(status) {
   const output = element("div");
   const main = element("span", "phase-text", status.title);
   main.dataset.tone = status.tone || "";
+  if (status.completed) {
+    const check = element("span", null, "✓ ");
+    check.setAttribute("aria-hidden", "true");
+    main.prepend(check);
+  }
   output.append(main);
   if (status.detail) output.append(element("span", "phase-note", status.detail));
   return output;
@@ -782,8 +787,12 @@ function renderFollowups() {
       source.href = row.source_url;
       source.target = "_blank";
       source.rel = "noopener";
-      return [source, row.draft ? gitHubLink(row.repo, row.draft) : "—",
-        phaseLabel({ title: row.paused ? "Paused" : humanize(row.stage), detail: row.note })];
+      const draft = gitHubLink(row.repo, row.draft);
+      if (draft) draft.textContent = `View pull request #${row.draft}`;
+      const merged = !row.paused && row.stage === "merged";
+      return [source, draft || "—",
+        phaseLabel({ title: row.paused ? "Paused" : humanize(row.stage), detail: row.note,
+          tone: merged ? "good" : "", completed: merged })];
     }), empty));
   });
 }

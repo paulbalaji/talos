@@ -1318,6 +1318,7 @@ const Main = struct {
             job.paused = eq(u8, args[0], "pause");
             if (!job.paused) {
                 job.attempts = 0;
+                job.source_read_attempts = 0;
                 job.next = 0;
                 if (job.stage == .needs_input and job.pr == null) {
                     job.stage = .waiting;
@@ -1394,16 +1395,9 @@ const Main = struct {
             job.attempts = 0;
             job.next = io.timestamp() + entry.repo.interval;
         } else |err| {
-            state.queue_budget.noteFailure(io.timestamp(), err);
-            if (err == error.ReviewerCoolingDown or err == error.RepoPaused) {
-                job.note = if (err == error.ReviewerCoolingDown) "Waiting for a reviewer." else "The repo is paused.";
-                job.next = io.timestamp() + entry.repo.interval;
-            } else {
-                job.attempts +|= 1;
-                job.next = io.timestamp() + core.delay(job.attempts);
-                job.note = @errorName(err);
-                if (job.attempts >= 6) job.paused = true;
-            }
+            const failed_at = io.timestamp();
+            state.queue_budget.noteFailure(failed_at, err);
+            job.retryLater(err, failed_at, entry.repo.interval);
         }
         try self.db.save(state);
     }
