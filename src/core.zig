@@ -618,7 +618,20 @@ pub const Snapshot = struct {
     }
 };
 const Severity = enum { P0, P1, P2, P3 };
-pub const Finding = struct { severity: Severity, path: []const u8, line: u32, body: []const u8 };
+pub const Finding = struct {
+    severity: Severity,
+    path: []const u8,
+    line: u32,
+    body: []const u8,
+
+    pub fn sameClaim(self: Finding, other: Finding) bool {
+        return sameAnchor(self, other) and eq(u8, self.body, other.body);
+    }
+
+    pub fn moreSevereThan(self: Finding, other: Finding) bool {
+        return @backingInt(self.severity) < @backingInt(other.severity);
+    }
+};
 const ThreadAssessment = struct {
     id: []const u8,
     reason: []const u8,
@@ -1978,6 +1991,15 @@ const EvaluatedReview = struct {
     coverage: Coverage,
 };
 
+const RankedInline = struct {
+    comment: Inline,
+    severity: Severity,
+
+    fn higherPriority(_: void, left: RankedInline, right: RankedInline) bool {
+        return @backingInt(left.severity) < @backingInt(right.severity);
+    }
+};
+
 const observations_heading = "**Optional observations**";
 
 fn renderObservations(a: A, results: []const ReviewerResult, threads: []const Thread, login: []const u8) ![]const u8 {
@@ -2064,7 +2086,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const threads = prepared.threads;
     const options = prepared.options;
     var body: std.ArrayList(u8) = .empty;
-    var comments: std.ArrayList(Inline) = .empty;
+    var ranked_comments: std.ArrayList(RankedInline) = .empty;
     const groups = try groupFindings(a, results);
     const open_findings = try openFindings(a, results, threads);
     const reviewer_coverage = try reviewerCoverage(a, results);
@@ -2141,7 +2163,10 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
                 if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
                     eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break;
             } else {
-                try comments.append(a, .{ .path = group.path, .line = group.line, .body = message.items });
+                try ranked_comments.append(a, .{
+                    .comment = .{ .path = group.path, .line = group.line, .body = message.items },
+                    .severity = group.notes.items[0].severity,
+                });
                 continue;
             }
             repeated += 1;
@@ -2225,10 +2250,13 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             }
         }
     }
+    std.mem.sort(RankedInline, ranked_comments.items, {}, RankedInline.higherPriority);
+    const comments = try a.alloc(Inline, ranked_comments.items.len);
+    for (comments, ranked_comments.items) |*comment, ranked| comment.* = ranked.comment;
     const observations = try renderObservations(a, results, threads, login);
     const unanchored = io.trim(u8, body.items[details_start..details_end], "\n");
     var requested_summary: std.ArrayList(u8) = .empty;
-    if (options.publish_prompted and comments.items.len == 0 and unanchored.len == 0) {
+    if (options.publish_prompted and comments.len == 0 and unanchored.len == 0) {
         if (summary.len <= 300 and usefulSummary(summary)) {
             try reviewProse(a, &requested_summary, summary);
         } else {
@@ -2246,11 +2274,11 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .commit_id = pr.headRefOid,
             .event = if (clean) .APPROVE else .COMMENT,
             .body = body.items,
-            .comments = comments.items,
+            .comments = comments,
         },
         .public_body = if (requested_summary.items.len != 0) requested_summary.items else unanchored,
         .observations = observations,
-        .has_new_findings = unanchored.len != 0 or comments.items.len != 0,
+        .has_new_findings = unanchored.len != 0 or comments.len != 0,
         .has_findings = groups.len != 0 or open_findings.len != 0,
         .blockers = blockers,
         .coverage = .{
@@ -2934,7 +2962,7 @@ pub fn preserveFindings(a: A, first: Review, final: Review) !Review {
     try findings.appendSlice(a, final.findings);
     for (first.findings) |prior| {
         for (final.findings) |current| {
-            if (sameAnchor(prior, current) and eq(u8, prior.body, current.body)) break;
+            if (prior.sameClaim(current)) break;
         } else try findings.append(a, prior);
     }
     result.findings = findings.items;
