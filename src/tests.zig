@@ -1289,6 +1289,164 @@ test "replied review paraphrases stay on their original threads across heads" {
     try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, deployments) == null);
 }
 
+test "same-head rereview holds the answered 10158 repeat and links the author's reply" {
+    var allocator = std.heap.ArenaAllocator.init(t.allocator);
+    defer allocator.deinit();
+    const a = allocator.allocator();
+    const reviewed_head = "082ed08e3fa608d16041e2782e8df9b3c811a88f";
+    const path = "rust/main/agents/validator/src/merkle_tree_hook_sync.rs";
+    const root_url = "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4761764189";
+    const reply_url = "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4766938202";
+    const reply = "This is intentional recovery behavior. `allow_rpc_indexing_fallback=false` disables routine RPC indexing while Explorer/WebSocket is healthy; the validator README explicitly allows RPC insertion recovery after a WebSocket session failure. Gating this restart would leave signing dependent on that failed session recovering. No change.";
+    const repeated: core.Finding = .{
+        .severity = .P2,
+        .path = path,
+        .line = 748,
+        .body = "After a WebSocket session fails or disconnects with no active fallback task, the validator starts polling RPC for insertion logs even when `allow_rpc_indexing_fallback` is false. Guard fallback startup with the flag so the indexing policy holds across reconnects.",
+    };
+    const unrelated: core.Finding = .{
+        .severity = .P2,
+        .path = path,
+        .line = 649,
+        .body = "With a configured span of 16 and an RPC provider that times out on queries above 8 blocks, each successful 8 block batch restores the failing span. A long backfill then pays an RPC timeout for nearly every batch and delays historical checkpoint publication. Keep using the reduced span for the rest of the scan.",
+    };
+    var linked = repeated;
+    linked.body = "The recovery decision in " ++ root_url ++ " covers a failed session. On a clean shutdown the same spawn can start a new task after cancellation, preventing the supervisor from joining. Check cancellation before spawning recovery.";
+    const root: core.Reply = .{
+        .author = .{ .login = repo.login },
+        .body = "**P2.** A WebSocket connection failure or disconnect starts RPC indexing even when \\`allow\\_rpc\\_indexing\\_fallback\\` is false because the restart condition accepts an absent fallback task. Gate the restart on \\`allow\\_rpc\\_indexing\\_fallback\\`.",
+        .url = root_url,
+        .originalCommit = .{ .oid = reviewed_head },
+    };
+    const thread: core.Thread = .{
+        .id = "resolved",
+        .path = path,
+        .line = 748,
+        .diffSide = .RIGHT,
+        .isResolved = true,
+        .isOutdated = false,
+        .replies = &.{ root, .{
+            .author = .{ .login = "troy" },
+            .body = reply,
+            .url = reply_url,
+            .updatedAt = "2026-12-02T08:53:40Z",
+        } },
+    };
+    var earlier: core.Prior = .{
+        .id = 1,
+        .commit_id = reviewed_head,
+        .state = "COMMENTED",
+        .user = .{ .login = repo.login },
+        .body = null,
+        .submitted_at = "2026-12-01T22:13:36Z",
+    };
+    var configured = repo;
+    configured.approvals = true;
+    var pr = fixture_pull;
+    pr.author = .{ .login = "troy" };
+    for ([_]struct {
+        findings: []const core.Finding,
+        comments: usize,
+        old_head: bool = false,
+        acknowledged: bool = false,
+        complete: bool = false,
+        already_acknowledged: bool = false,
+    }{
+        .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true },
+        .{ .findings = &.{repeated}, .comments = 0 },
+        .{ .findings = &.{linked}, .comments = 1, .acknowledged = true, .complete = true },
+        .{ .findings = &.{repeated}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true },
+        .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .already_acknowledged = true },
+    }) |case| {
+        pr.headRefOid = if (case.old_head) changed else reviewed_head;
+        earlier.submitted_at = if (case.already_acknowledged) "2026-12-02T09:00:00Z" else "2026-12-01T22:13:36Z";
+        var fake: Fake = .{
+            .a = a,
+            .target = pr,
+            .all_anchors = true,
+            .discussion = &.{thread},
+            .previous_reviews = &.{earlier},
+            .result = try io.json(a, core.Review{
+                .complete = true,
+                .summary = "Rereview of the validator recovery path.",
+                .findings = case.findings,
+                .existing_open_findings = &.{},
+                .non_blocking_threads = &.{},
+            }),
+        };
+        var job: core.Job = .{ .number = pr.number, .head = pr.headRefOid, .followup = true };
+        const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+        try t.expectEqual(core.Event.COMMENT, result.event);
+        try t.expectEqual(case.complete, result.explanation.?.coverage.complete);
+        try t.expectEqual(case.comments, result.comments.len);
+        if (case.comments == 0) {
+            try t.expectEqual(@as(usize, 0), fake.posts);
+            try t.expect(std.mem.indexOf(u8, result.body, "needs evidence the reply did not address") != null);
+            continue;
+        }
+        try t.expectEqual(@as(usize, 1), fake.posts);
+        try t.expectEqual(case.acknowledged, std.mem.indexOf(u8, fake.posted_result.?.body, reply_url) != null);
+        if (case.findings.len == 2) try t.expectEqual(unrelated.line, fake.posted_result.?.comments[0].line);
+    }
+}
+
+test "corroborating an open finding on 10123 does not create another inline thread" {
+    var allocator = std.heap.ArenaAllocator.init(t.allocator);
+    defer allocator.deinit();
+    const a = allocator.allocator();
+    const path = "typescript/infra/config/environments/mainnet3/warp/configGetters/getAevoUSDCWarpConfig.ts";
+    const prior = "When the selected registry and the registry singleton contain different CCTP entries, this getter can add unintended bridge addresses to the USDC router allowlist. Pass the selected registry into the bridge lookup.";
+    const id = "PRRT_kwDOGhryTs69pD2a";
+    const repeat: core.Finding = .{
+        .severity = .P2,
+        .path = path,
+        .line = 39,
+        .body = prior ++ " The pinned dispatch drops `registryUris` for registered getters, confirming the path reported in thread " ++ id ++ ".",
+    };
+    var escalation = repeat;
+    escalation.severity = .P1;
+    var fake: Fake = .{
+        .a = a,
+        .all_anchors = true,
+        .discussion = &.{.{
+            .id = id,
+            .path = path,
+            .line = 39,
+            .diffSide = .RIGHT,
+            .isResolved = false,
+            .isOutdated = false,
+            .replies = &.{.{
+                .author = .{ .login = repo.login },
+                .body = "**P2.** " ++ prior,
+                .url = "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10123#discussion_r4742925942",
+                .originalCommit = .{ .oid = changed },
+            }},
+        }},
+    };
+    var response: core.Review = .{
+        .complete = true,
+        .summary = "Rereview of the registry lookup.",
+        .findings = &.{repeat},
+        .existing_open_findings = &.{},
+        .non_blocking_threads = &.{},
+    };
+    fake.result = try io.json(a, response);
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const repeat_only = (try core.run(a, &fake, repo, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 0), fake.posts);
+    try t.expectEqual(@as(usize, 0), repeat_only.comments.len);
+    try t.expect(std.mem.indexOf(u8, repeat_only.body, "1 existing finding still open.") != null);
+
+    response.findings = &.{ repeat, escalation };
+    fake.result = try io.json(a, response);
+    job = .{ .number = fixture_pull.number, .head = head };
+    const result = (try core.run(a, &fake, repo, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 1), fake.posted_result.?.comments.len);
+    try t.expect(std.mem.startsWith(u8, fake.posted_result.?.comments[0].body, "**P1.**"));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, fake.posted_result.?.comments[0].body, prior));
+    try t.expect(std.mem.indexOf(u8, result.body, "1 existing finding still open.") != null);
+}
+
 test "multiple reviewers produce one verified review with one comment per anchor" {
     var allocator = std.heap.ArenaAllocator.init(t.allocator);
     defer allocator.deinit();
