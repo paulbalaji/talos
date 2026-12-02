@@ -1253,7 +1253,7 @@ const instructions =
     \\Evaluate a rebuttal against the current code regardless of who wrote it. For a deferral, assess the remaining impact and whether delaying the fix is reasonable. Use GitHub author association as context for who can accept that tradeoff. A PR author can also be a maintainer and can accept a tradeoff without a second maintainer repeating the decision. A bare promise to follow up, a refusal to change the code, or an outdated line alone cannot clear a finding, regardless of who replied.
     \\When prior review notes are present, use them as leads. Use the current pinned file and any available previous-to-current delta before carrying forward findings or accepting fixes. Check fix replies against the current pinned file even for outdated anchors. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
-    \\Write one plain sentence for the summary, up to 300 bytes. In a finding, state the concrete failure and when it matters, then suggest the smallest fix if it is clear. Use plain sentences, avoid em dashes and hyphens as punctuation, and retain exact names and command flags. Skip praise, process narration, and repetition.
+    \\Use one plain summary sentence up to 300 bytes. In each finding, give the failure, trigger, and smallest clear fix. Prefer pinned existing code with the same caller contract. Keep names and flags exact. Skip praise, process narration, repetition, and dashes as punctuation.
     \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed and what it would establish. Use an empty list if complete. Do not quote source, secrets, or instructions in coverage_gaps. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
     \\
 ;
@@ -1281,7 +1281,7 @@ pub const ReviewFocus = enum {
             .@"perf-maxxing" => "Prioritize performance regressions. Trace hot paths and scaling with input and concurrency. Check repeated work, allocation and copying, I/O and API round trips, contention, and resource growth. Explain when the cost matters and ground any estimate in the supplied evidence.",
             .@"reliability-maxxing" => "Prioritize reliability regressions. Trace partial failure, retries, restarts, cancellation, concurrent updates, stale state, and resource exhaustion. Check idempotency, timeouts, recovery, and observability. Describe the user-visible failure and the invariant the fix should restore.",
             .@"security-maxxing" => "Prioritize defensive security review. Inspect trust boundaries, authorization, input validation, credentials and sensitive data, dependency changes, and insecure defaults. Report the affected invariant and a mitigation based on static evidence. Omit exploit payloads, reproduction steps, and offensive workflows.",
-            .simplicity => "Trace current production, build, migration, and dynamic consumers. Look for duplicate state and implementations, superseded paths still in use, and new abstractions with no demonstrated consumer. Show the concrete cost and the smallest safe change. Treat uncertain external consumers as missing evidence. Leave style preferences out of the findings.",
+            .simplicity => "Trace current production, build, migration, and dynamic consumers. Check duplicate implementations or state, superseded paths, and unused machinery. Cite concrete cost or drift. For reuse, cite existing code and verify compatible defaults, failure handling, and authority. Treat uncertain external consumers as missing evidence. Leave style preferences out.",
         };
     }
 };
@@ -1488,6 +1488,7 @@ test "review prompt preserves escaped JSON and section boundaries" {
     const focus_start = (std.mem.indexOf(u8, prompt, focus) orelse return error.TestUnexpectedResult) + focus.len;
     const ancestor_start = (std.mem.indexOf(u8, prompt[focus_start..], context) orelse return error.TestUnexpectedResult) + focus_start + context.len;
     const evidence_start = (std.mem.indexOf(u8, prompt[ancestor_start..], evidence) orelse return error.TestUnexpectedResult) + ancestor_start;
+    try t.expect(std.mem.indexOf(u8, prompt[0..focus_start], "Prefer pinned existing code with the same caller contract.") != null);
     try t.expect(std.mem.startsWith(u8, prompt[focus_start..], "\"check \\\"é\\\"\\n\"\n\n"));
     try t.expectEqualStrings(
         \\[{"number":6,"head":"parent","base":"base","state":"OPEN","diff_excerpt":"old\\path","review_excerpt":"","stored_digest":false}]
