@@ -276,6 +276,9 @@ pub fn resetSection(progress: *core.RouteProgress) void {
 fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []const core.ReviewerResult, kind: SectionKind) ![]const core.ReviewerResult {
     var results: std.ArrayList(core.ReviewerResult) = .empty;
     try results.appendSlice(a, earlier);
+    if (kind == .discussion_update) {
+        for (results.items) |*result| result.review.observations = &.{};
+    }
     for (current) |response| {
         var pass = response;
         switch (kind) {
@@ -314,6 +317,7 @@ fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []con
         review.complete = review.complete and pass.review.complete;
         if (review.existing_open_findings.len + pass.review.existing_open_findings.len > 100) review.complete = false;
         review.coverage_gaps = try mergeUnique(a, []const u8, review.coverage_gaps, pass.review.coverage_gaps, 12);
+        review.observations = try mergeUnique(a, []const u8, review.observations, pass.review.observations, core.max_review_observations);
         review.existing_open_findings = try mergeUnique(a, []const u8, review.existing_open_findings, pass.review.existing_open_findings, 100);
         var prior = review.non_blocking_threads orelse &.{};
         var updated = pass.review.non_blocking_threads orelse &.{};
@@ -1800,7 +1804,7 @@ test "the discussion update synthesizes against source findings from the same re
         .evidence = "return pending.pop();",
     }};
     const prior = try core.parseReview(a,
-        \\{"complete":true,"summary":"Source review.","findings":[{"severity":"P2","path":"work.zig","line":12,"body":"Retry drops the item still queued for delivery."}],"existing_open_findings":[],"non_blocking_threads":[]}
+        \\{"complete":true,"summary":"Source review.","findings":[{"severity":"P2","path":"work.zig","line":12,"body":"Retry drops the item still queued for delivery."}],"observations":["An earlier optional note."],"existing_open_findings":[],"non_blocking_threads":[]}
     );
     plan.progress.sections.results = &.{.{ .engine = .codex, .review = prior }};
     plan.start_limit = 3;
@@ -1817,6 +1821,7 @@ test "the discussion update synthesizes against source findings from the same re
     try t.expect(std.mem.indexOf(u8, mock.prompts[2], prior.findings[0].body) != null);
     try t.expectEqual(@as(usize, 1), finished.review_results.?[0].review.findings.len);
     try t.expectEqualStrings(prior.findings[0].body, finished.review_results.?[0].review.findings[0].body);
+    try t.expectEqual(@as(usize, 0), finished.review_results.?[0].review.observations.len);
 }
 
 test "multi review synthesis keeps a rewording of an answered thread on that thread" {

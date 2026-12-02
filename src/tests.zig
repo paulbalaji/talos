@@ -67,6 +67,7 @@ const Fake = struct {
     prompt_text: []const u8 = "",
     posted_result: ?core.Payload = null,
     saved_result: ?core.Result = null,
+    stack_saved_body: []const u8 = "",
 
     pub fn checkIdentity(self: *Fake) !void {
         self.identity_reads += 1;
@@ -125,7 +126,9 @@ const Fake = struct {
         try self.checkStack(context);
     }
 
-    pub fn saveStackContext(_: *Fake, _: core.Pull, _: core.Snapshot, _: core.Payload) !void {}
+    pub fn saveStackContext(self: *Fake, _: core.Pull, _: core.Snapshot, payload: core.Payload) !void {
+        self.stack_saved_body = payload.body;
+    }
 
     pub fn anchor(self: *Fake, _: core.Pull, _: core.Snapshot, path: []const u8, line: u32) !bool {
         return self.all_anchors or (std.mem.eql(u8, path, "src/watch.rs") and line == 20);
@@ -1481,6 +1484,95 @@ test "corroborating an open finding on 10123 does not create another inline thre
     try t.expect(std.mem.startsWith(u8, fake.posted_result.?.comments[0].body, "**P1.**"));
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, fake.posted_result.?.comments[0].body, prior));
     try t.expect(std.mem.indexOf(u8, result.body, "1 existing finding still open.") != null);
+}
+
+test "optional observations accompany a posted verdict without creating review threads" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "Consider measuring retry overhead during long backfills.";
+    const second = "The existing timeout intentionally bounds a single candidate.";
+    const existing = "Historical and live publication each have a concurrency limit.";
+    const third = existing ++ " Measuring backend queue depth would clarify their combined cost.";
+    const valid: []const core.Finding = &.{.{
+        .severity = .P2,
+        .path = "src/watch.rs",
+        .line = 20,
+        .body = "The cursor skips a height.",
+    }};
+    for ([_]struct {
+        findings: []const core.Finding,
+        approvals: bool,
+        posted: bool,
+        event: core.Event,
+        prior_observation: bool = false,
+    }{
+        .{ .findings = &.{}, .approvals = false, .posted = false, .event = .COMMENT },
+        .{ .findings = valid, .approvals = true, .posted = true, .event = .COMMENT },
+        .{ .findings = &.{}, .approvals = true, .posted = true, .event = .APPROVE },
+        .{ .findings = valid, .approvals = true, .posted = true, .event = .COMMENT, .prior_observation = true },
+    }) |case| {
+        var configured = repo;
+        configured.approvals = case.approvals;
+        var fake: Fake = .{
+            .a = a,
+            .all_anchors = true,
+            .previous_reviews = if (case.prior_observation) &.{.{
+                .id = 1,
+                .commit_id = changed,
+                .state = "COMMENTED",
+                .user = .{ .login = repo.login },
+                .body = "**Optional observations**\n- " ++ first ++ "\n\n<!-- talos:review:previous -->",
+            }} else &.{},
+            .result = try io.json(a, core.Review{
+                .complete = true,
+                .summary = "Static review.",
+                .findings = case.findings,
+                .observations = &.{ first, "Consider  measuring retry overhead during long backfills.", "Invalid\nsecond line.", second, third, "A fourth observation." },
+                .existing_open_findings = &.{},
+                .non_blocking_threads = &.{},
+            }),
+        };
+        var job: core.Job = .{ .number = 42, .head = head };
+        const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+        try t.expectEqual(case.event, result.event);
+        try t.expectEqual(@as(usize, @intFromBool(case.posted)), fake.posts);
+        const body = if (fake.posted_result) |posted| posted.body else result.body;
+        try t.expectEqual(case.findings.len, result.comments.len);
+        try t.expect(std.mem.indexOf(u8, body, "**Optional observations**") != null);
+        try t.expect(std.mem.indexOf(u8, fake.stack_saved_body, "**Optional observations**") == null);
+        try t.expectEqual(@as(usize, if (case.prior_observation) 0 else 1), std.mem.count(u8, body, first));
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, result.body, first));
+        try t.expect(std.mem.indexOf(u8, body, second) != null);
+        try t.expect(std.mem.indexOf(u8, body, third) != null);
+        try t.expect(std.mem.indexOf(u8, body, "Invalid") == null);
+        try t.expect(std.mem.indexOf(u8, body, "A fourth observation.") == null);
+    }
+    var fake = Fake{
+        .a = a,
+        .all_anchors = true,
+        .discussion = &.{.{
+            .id = "older-comment",
+            .path = "src/watch.rs",
+            .line = 20,
+            .diffSide = .RIGHT,
+            .isResolved = true,
+            .isOutdated = false,
+            .replies = &.{.{ .author = .{ .login = repo.login }, .body = "**P3.** " ++ existing, .url = "previous" }},
+        }},
+        .result = try io.json(a, core.Review{
+            .complete = true,
+            .summary = "Static review.",
+            .findings = &.{},
+            .observations = &.{ existing, third },
+            .existing_open_findings = &.{},
+            .non_blocking_threads = &.{},
+        }),
+    };
+    var job: core.Job = .{ .number = 42, .head = head };
+    const result = (try core.run(a, &fake, repo, &job, .scheduled)).?;
+    try t.expect(std.mem.indexOf(u8, result.body, third) != null);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, result.body, existing));
 }
 
 test "multiple reviewers produce one verified review with one comment per anchor" {

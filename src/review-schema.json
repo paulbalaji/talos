@@ -7,6 +7,7 @@
     "evidence_requests",
     "summary",
     "findings",
+    "observations",
     "existing_open_findings",
     "non_blocking_threads"
   ],
@@ -34,6 +35,10 @@
     },
     "summary": {
       "type": "string"
+    },
+    "observations": {
+      "type": "array",
+      "items": { "type": "string" }
     },
     "findings": {
       "type": "array",
