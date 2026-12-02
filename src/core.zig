@@ -5,6 +5,7 @@ const stack = @import("stack.zig");
 const routing = @import("routing.zig");
 const review_sections = @import("review_sections.zig");
 const repeat_review = @import("repeat_review.zig");
+const warp_check = @import("warp_check.zig");
 const A = io.A;
 const eq = io.eq;
 pub const schema = @embedFile("review-schema.json");
@@ -120,6 +121,18 @@ pub const Pull = struct {
     mergeStateStatus: []const u8 = "",
     mergeCommit: ?struct { oid: []const u8 } = null,
 
+    pub fn warpCheckJob(self: Pull) ?warp_check.Job {
+        var found: ?warp_check.Job = null;
+        for (self.statusCheckRollup orelse return null) |check| {
+            if (!eq(u8, check.name orelse "", warp_check.name) or
+                !eq(u8, check.workflowName orelse "", warp_check.name)) continue;
+            if (found != null or !eq(u8, check.status orelse "", "COMPLETED") or
+                !eq(u8, check.conclusion orelse "", "SUCCESS")) return null;
+            found = warp_check.Job.fromUrl(check.detailsUrl orelse return null) orelse return null;
+        }
+        return found;
+    }
+
     pub fn fromFork(self: Pull, base_repo: []const u8) bool {
         if (self.isCrossRepository) return true;
         const head = self.headRepository orelse return false;
@@ -134,6 +147,7 @@ const Check = struct {
     status: ?[]const u8 = null,
     state: ?[]const u8 = null,
     conclusion: ?[]const u8 = null,
+    detailsUrl: ?[]const u8 = null,
 };
 
 const review_check_limit = 20;
@@ -521,6 +535,7 @@ pub const Snapshot = struct {
     limited: bool = false,
     coverage_reasons: []const []const u8 = &.{},
     registry_logo_only: bool = false,
+    warp_check: ?warp_check.Observation = null,
     relayer_promotion: bool = false,
     optional_evidence_start: ?usize = null,
     nearby_test_start: ?usize = null,
@@ -605,6 +620,7 @@ pub const Explanation = struct {
     synthesis_summary: ?[]const u8,
     evidence_requests: []const EvidenceRequest,
     onchain_observations: []const onchain.Observation,
+    warp_check: ?warp_check.Observation = null,
     publication: enum { preview, local, pending, verified },
     disposition: ?PublicationDisposition = null,
     github_review_id: ?u64 = null,
@@ -704,6 +720,7 @@ pub const Job = struct {
     attempts: u8 = 0,
     next: i64 = 0,
     last_failure: ?JobFailure = null,
+    warp_check: ?warp_check.Observation = null,
     event: ?Event = null,
     receipt: ?u64 = null,
     outcome: ?[]const u8 = null,
@@ -1266,6 +1283,9 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         try rendered.appendSlice(a, "\n\nTalos verified that only relayer tag literals change, that the old images come from ancestor commits, and that the new image digest matches a successful main build whose source is already in the PR merge base. Review this as a deployment promotion. Verify the intended roles, image selection, and any specific compatibility issue raised by the pinned evidence or discussion. Treat the already merged source as upstream. A fresh audit of that source or fresh runtime tests for every role are outside this review unless concrete evidence points to a rollout regression. Attribute an author's deployment checks as reported observations.");
     if (snap.onchain_reads.len != 0)
         try rendered.appendSlice(a, "\n\nFor this rate-limit sync, use Talos's block-pinned observations to check that each configured maxCapacity matches the unique rate-limited ISM bound to the router. The router comes from the pinned registry route config. A matching value verifies the configured capacity. Report discrepancies at the changed maxCapacity lines and require evidence for any missing read.");
+    if (snap.warp_check != null) {
+        try rendered.appendSlice(a, "\n\nTalos verified a GitHub Actions deployment check receipt for this exact head and base. The named routes passed the workflow's on-chain warp check and config-getter sync. Attribute those scoped observations to CI, distinguish any necessary check outside the workflow's scope, and keep reviewing source and prior threads.");
+    }
     const selected = options.selectedFocuses();
     var focuses = selected.iterator();
     while (focuses.next()) |focus| {
@@ -1284,7 +1304,7 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
             try rendered.appendSlice(a, "\n\nStart with the previous-to-current delta and the latest replies. For an existing finding, check whether the changed source or dependencies could alter the prior verdict. Retain still-valid blockers by thread ID. Review new changes independently, including new entries in generated release metadata.");
         }
     }
-    const evidence = std.json.fmt(.{
+    const evidence = .{
         .repository = repo.name,
         .number = pr.number,
         .author = pr.author,
@@ -1309,13 +1329,18 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         .threads = discussion.threads,
         .conversation_comments = discussion.comments[discussion.comments.len -| 6..],
         .source = snap.evidence,
-    }, .{});
+    };
     if (inherited.ancestors.len > 0) {
         const ancestors = std.json.fmt(inherited.ancestors, .{});
         const total = @max(inherited.pins.len -| 1, inherited.ancestors.len);
         try rendered.print(a, "\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{f}", .{ inherited.ancestors.len, total, ancestors });
     }
-    try rendered.print(a, "{s}{f}", .{ review_evidence_heading, evidence });
+    try rendered.appendSlice(a, review_evidence_heading);
+    if (snap.warp_check) |check| {
+        const encoded = try io.json(a, evidence);
+        defer a.free(encoded);
+        try rendered.print(a, "{{\"warp_deployment_check\":{f},{s}", .{ std.json.fmt(check, .{}), encoded[1..] });
+    } else try rendered.print(a, "{f}", .{std.json.fmt(evidence, .{})});
     return rendered.items;
 }
 
@@ -2273,6 +2298,7 @@ pub const SectionCheckpoint = struct {
             repo,                    prepared.options,         prepared.all_models,     prepared.pr.headRefOid, prepared.pr.baseRefOid,
             prepared.pr.baseRefName, prepared.snap.merge_base, prepared.inherited.pins,
         });
+        if (prepared.snap.warp_check) |check| try Discussion.hashPart(a, &source_hash, check);
         // Registry evidence may read from the raw base tip. Ordinary Git
         // evidence is reproducible from the pinned head and merge base.
         const tip_independent = !prepared.snap.base_sensitive and !registryMain(repo, prepared.pr) and !prepared.snap.relayer_promotion;
@@ -3181,6 +3207,9 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
             }
         }
     }
+    if (@hasDecl(std.meta.Child(@TypeOf(adapter)), "warpCheck")) {
+        snap.warp_check = try adapter.warpCheck(pr, snap, job.warp_check);
+    }
     const engines = try repo.engines(a);
     try validateEngines(engines);
     const sections = if (dry) &.{} else try prepareSections(a, repo, pr, &snap, discussion, previous, job.last_review, prior_delta, inherited, options);
@@ -3321,6 +3350,9 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     try checkOpenTarget(latest, job.number);
     if (!sameTarget(pr, latest)) return error.TargetChanged;
     if (!repo.allowsPull(latest)) return error.ForkReviewDisabled;
+    if (snap.warp_check) |proof| {
+        if (!proof.matches(latest.headRefOid, latest.baseRefOid, latest.warpCheckJob())) return error.WarpCheckChanged;
+    }
     if (!eq(u8, pr.title, latest.title) or !eq(u8, pr.body, latest.body)) return error.ThreadsChanged;
     try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
     if (supports_stacks) try adapter.checkStack(inherited);
@@ -3395,6 +3427,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
             .synthesis_summary = prepared.synthesis_summary,
             .evidence_requests = prepared.evidence_requests,
             .onchain_observations = prepared.onchain_observations,
+            .warp_check = prepared.snap.warp_check,
             .publication = if (prepared.dry) .preview else if (permitted) .pending else .local,
             .disposition = if (prepared.dry) null else disposition,
         },
@@ -3406,6 +3439,9 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         try checkOpenTarget(final, job.number);
         if (!sameTarget(pr, final)) return error.TargetChanged;
         if (!repo.allowsPull(final)) return error.ForkReviewDisabled;
+        if (snap.warp_check) |proof| {
+            if (!proof.matches(final.headRefOid, final.baseRefOid, final.warpCheckJob())) return error.WarpCheckChanged;
+        }
         if (!eq(u8, pr.title, final.title) or !eq(u8, pr.body, final.body)) return error.ThreadsChanged;
         if (supports_stacks) try adapter.checkStackBeforePost(inherited, final);
         try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);

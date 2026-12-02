@@ -18,6 +18,7 @@ const followup = @import("followup.zig");
 const followup_git = @import("followup_git.zig");
 const merged_audit = @import("audit.zig");
 const onchain = @import("onchain.zig");
+const warp_check = @import("warp_check.zig");
 const telemetry = @import("telemetry.zig");
 const max_metrics_days = 3650;
 const dashboard = @import("dashboard.zig");
@@ -190,6 +191,27 @@ const Adapter = struct {
         var git = self.git_source;
         git.diff_priority = self.diff_priority;
         return git.snapshot(pr, self.files, threads);
+    }
+
+    pub fn warpCheck(self: *Adapter, pr: core.Pull, snap: core.Snapshot, cached: ?warp_check.Observation) !?warp_check.Observation {
+        if (!core.registryMain(self.repo, pr) or pr.fromFork(self.repo.name) or snap.limited) return null;
+        const job = pr.warpCheckJob() orelse return null;
+        if (cached) |proof| {
+            if (proof.matches(pr.headRefOid, pr.baseRefOid, job)) {
+                // The state arena can be reloaded while a reviewer is active.
+                const a = self.db.a;
+                return try io.parse(a, warp_check.Observation, try io.json(a, proof));
+            }
+        }
+        const routes = self.git_source.warpCheckRoutes(snap.merge_base, pr.headRefOid) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        if (routes.len == 0) return null;
+        return self.github_client.warpCheck(pr, job, routes) catch |err| switch (err) {
+            error.OutOfMemory, error.GitHubRateLimited => return err,
+            else => null,
+        };
     }
 
     pub fn supplement(self: *Adapter, pr: core.Pull, previous: ?[]const u8, requests: []const core.EvidenceRequest) !source.Supplement {
@@ -1620,6 +1642,11 @@ const Main = struct {
             }
         }
         work.prepared = (try core.prepare(self.a, &work.adapter, repo, job, .scheduled)) orelse return;
+        // Persist the receipt independently of the worker's review arena.
+        job.warp_check = if (work.prepared.snap.warp_check) |proof|
+            try io.parse(state_allocator, warp_check.Observation, try io.json(self.a, proof))
+        else
+            null;
         work.prepared.options = try io.parse(self.a, core.ReviewOptions, try io.json(self.a, work.prepared.options));
         if (work.prepared.inherited.pins.len != 0) {
             work.prepared.inherited = try io.parse(self.a, stack.Context, try io.json(self.a, work.prepared.inherited));

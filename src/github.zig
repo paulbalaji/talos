@@ -4,6 +4,7 @@ const io = @import("io.zig");
 const onchain = @import("onchain.zig");
 const stack = @import("stack.zig");
 const agent_image = @import("agent_image.zig");
+const warp_check = @import("warp_check.zig");
 const A = io.A;
 const eq = io.eq;
 const command_timeout_seconds = 90;
@@ -45,6 +46,61 @@ const ReviewComment = struct {
     original_line: ?u32 = null,
     original_start_line: ?u32 = null,
     side: ?[]const u8 = null,
+};
+
+const WarpRun = struct {
+    id: u64,
+    head_sha: []const u8,
+    head_repository: ?struct { full_name: []const u8 },
+    path: []const u8,
+    event: []const u8,
+    run_attempt: u32,
+    conclusion: ?[]const u8,
+    pull_requests: []const struct {
+        number: u32,
+        head: struct { sha: []const u8 },
+        base: struct { sha: []const u8 },
+    },
+
+    fn matches(self: WarpRun, pr: core.Pull, job: warp_check.Job) bool {
+        if (self.id != job.run or !eq(u8, self.head_sha, pr.headRefOid) or
+            !eq(u8, (self.head_repository orelse return false).full_name, warp_check.repo) or
+            !eq(u8, self.path, warp_check.workflow) or !eq(u8, self.event, "pull_request") or
+            !eq(u8, self.conclusion orelse "", "success")) return false;
+        for (self.pull_requests) |pin| {
+            if (pin.number == pr.number and eq(u8, pin.head.sha, pr.headRefOid) and
+                eq(u8, pin.base.sha, pr.baseRefOid)) return true;
+        }
+        return false;
+    }
+};
+
+const WarpJob = struct {
+    id: u64,
+    run_id: u64,
+    run_attempt: u32,
+    head_sha: []const u8,
+    name: []const u8,
+    conclusion: ?[]const u8,
+    steps: []const struct {
+        name: []const u8,
+        conclusion: ?[]const u8,
+        started_at: ?[]const u8,
+        completed_at: ?[]const u8,
+    },
+
+    fn interval(self: WarpJob, run: WarpRun, job: warp_check.Job) ?warp_check.Interval {
+        if (self.id != job.job or self.run_id != run.id or self.run_attempt != run.run_attempt or
+            !eq(u8, self.head_sha, run.head_sha) or !eq(u8, self.name, warp_check.name) or
+            !eq(u8, self.conclusion orelse "", "success")) return null;
+        var result: ?warp_check.Interval = null;
+        for (self.steps) |step| {
+            if (!eq(u8, step.name, warp_check.step)) continue;
+            if (result != null or !eq(u8, step.conclusion orelse "", "success")) return null;
+            result = .{ .start = step.started_at orelse return null, .end = step.completed_at orelse return null };
+        }
+        return result;
+    }
 };
 
 pub const Client = struct {
@@ -374,6 +430,42 @@ pub const Client = struct {
         const oid = response.merge_base_commit.sha;
         if (!core.validOid(oid)) return error.InvalidMergeBase;
         return oid;
+    }
+
+    pub fn warpCheck(self: Client, pr: core.Pull, job: warp_check.Job, routes: []const []const u8) !?warp_check.Observation {
+        if (!eq(u8, self.repo, warp_check.repo)) return null;
+        const a = self.cmd.a;
+        const run_path = try self.endpoint(try io.fmt(a, "actions/runs/{d}", .{job.run}));
+        const run = try io.parse(a, WarpRun, try self.apiWithin(run_path, &.{}, "", 6));
+        if (!run.matches(pr, job)) return null;
+        const job_path = try self.endpoint(try io.fmt(a, "actions/jobs/{d}", .{job.job}));
+        const metadata = try io.parse(a, WarpJob, try self.apiWithin(job_path, &.{}, "", 6));
+        const interval = metadata.interval(run, job) orelse return null;
+        const logs_path = try io.fmt(a, "{s}/logs", .{job_path});
+        var limited = self;
+        limited.cmd.output_limit = warp_check.log_limit;
+        const logs = try limited.apiWithin(logs_path, &.{"--allow-escape-sequences"}, "", 8);
+        const proof = (try warp_check.receipt(a, logs, pr.number, pr.baseRefOid, pr.headRefOid, interval)) orelse return null;
+        const comment = switch (proof) {
+            .updated => |comment| comment,
+            .created => |id| created: {
+                const path = try self.endpoint(try io.fmt(a, "issues/comments/{d}", .{id}));
+                const comment = try io.parse(a, warp_check.Comment, try self.apiWithin(path, &.{}, "", 6));
+                const issue_url = try io.fmt(a, "https://api.github.com/repos/{s}/issues/{d}", .{ self.repo, pr.number });
+                if (comment.id != id or !eq(u8, comment.created_at, comment.updated_at) or
+                    !comment.matches(issue_url, interval)) return null;
+                break :created comment;
+            },
+        };
+        const passed = try warp_check.passedRoutes(a, comment.body, routes);
+        if (passed.len == 0) return null;
+        return .{
+            .head = pr.headRefOid,
+            .base = pr.baseRefOid,
+            .run_id = job.run,
+            .job_id = job.job,
+            .passed_onchain_and_config_sync = passed,
+        };
     }
 
     pub fn registryFiles(self: Client, before: []const u8, after: []const u8) ![]const File {
