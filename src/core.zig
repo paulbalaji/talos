@@ -3091,6 +3091,27 @@ pub fn run(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?Resul
 fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const ReviewSection {
     const large = snap.diff orelse return &.{};
     if (large.patch.len == large.end - large.start) return &.{};
+    const original = snap.*;
+    const normal = try renderSections(a, repo, pr, snap, discussion, previous, last_review, prior_delta, inherited, options, review_sections.bytes_per_section);
+    if (discussion.threads.len != 0 or !includesCoverageGap(snap.coverage_reasons, section_count_reason)) return normal;
+    const standalone_limit = review_context_limit - 12 * 1024;
+    if (large.patch.len > review_sections.max_sections * standalone_limit) return normal;
+    // Leave one section of slack for file headers and indivisible hunks.
+    const target = @min(standalone_limit, large.patch.len / (review_sections.max_sections - 1));
+    if (target <= review_sections.bytes_per_section) return normal;
+    var trial = original;
+    const denser = try renderSections(a, repo, pr, &trial, discussion, previous, last_review, prior_delta, inherited, options, target);
+    var units: usize = 0;
+    for (denser) |section| units += section.units;
+    if (units != review_sections.countUnits(large.patch, 0).total_units) return normal;
+    snap.* = trial;
+    return denser;
+}
+
+const section_count_reason = "The merge-base diff exceeded the number of review sections.";
+
+fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions, target_bytes: usize) ![]const ReviewSection {
+    const large = snap.diff.?;
     const limit = review_context_limit - 20 * 1024;
     const standalone_limit = review_context_limit - 12 * 1024;
     var splitter: review_sections.Splitter = .{ .patch = large.patch, .standalone_limit = standalone_limit };
@@ -3121,7 +3142,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
         _ = candidate.reset(.retain_capacity);
         const part = (try splitter.next(scratch)) orelse break;
         if (sections.items.len == review_sections.max_sections) {
-            try scoped.markLimited(a, "The merge-base diff exceeded the number of review sections.");
+            try scoped.markLimited(a, section_count_reason);
             break;
         }
         const first = sections.items.len == 0;
@@ -3177,6 +3198,8 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
             try scoped.markLimited(a, "Some merge-base diff sections did not fit alongside the review context.");
             continue;
         }
+        // Keep the original first section and its surrounding snapshot evidence.
+        splitter.target_bytes = target_bytes;
         has_thread_section = has_thread_section or section_notice.len == 0;
         try sections.append(a, .{
             .evidence = try a.dupe(u8, scoped.evidence),
@@ -3196,6 +3219,56 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
     scoped.evidence = sections.items[0].evidence;
     snap.* = scoped;
     return sections.items;
+}
+
+test "overflow repacks whole hunks only when all fit and no inline threads need review" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
+    const hunk = comptime "@@ -1 +1 @@\n+" ++ io.repeat("x", 8000) ++ "\n";
+    const patch = header ++ io.repeat(hunk, 46);
+    const prefix = "Pinned metadata\nMerge-base diff:\n";
+    const suffix = "\nNearby test evidence";
+    const initial = prefix ++ header ++ hunk ++ suffix;
+    const input: Snapshot = .{
+        .merge_base = io.repeat("b", 40),
+        .evidence = initial,
+        .limited = true,
+        .coverage_reasons = &.{ diff_byte_limit_reason, "One file lacked a GitHub patch." },
+        .diff = .{ .patch = patch, .start = prefix.len, .end = initial.len - suffix.len },
+    };
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = input.merge_base, .isDraft = false };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    var discussion: Discussion = .{ .comments = &.{.{ .author = .{ .login = "author" }, .body = "Check retry behavior.", .url = "reply" }} };
+    var snap = input;
+    const complete = try prepareSections(a, repo, pr, &snap, discussion, null, null, .{}, .{}, .{});
+    var units: usize = 0;
+    for (complete) |section| {
+        units += section.units;
+        try t.expect(section.context.len < review_context_limit);
+        try t.expect(std.mem.indexOf(u8, section.context, "Check retry behavior.") != null);
+    }
+    try t.expectEqual(@as(usize, 46), units);
+    try t.expect(complete.len <= review_sections.max_sections);
+    try t.expectEqualStrings(prefix ++ header ++ io.repeat(hunk, 4) ++ suffix, complete[0].evidence);
+    try t.expectEqual(@as(usize, 1), snap.coverage_reasons.len);
+    try t.expectEqualStrings(input.coverage_reasons[1], snap.coverage_reasons[0]);
+
+    // A trial that retains more, but not all, must leave the original plan intact.
+    snap = input;
+    snap.diff.?.patch = patch ++ "@@ -2 +2 @@\n+" ++ io.repeat("x", review_context_limit) ++ "\n";
+    const fallback = try prepareSections(a, repo, pr, &snap, discussion, null, null, .{}, .{}, .{});
+    try t.expectEqual(review_sections.max_sections, fallback.len);
+    for (fallback) |part| try t.expectEqual(@as(usize, 4), part.units);
+    try t.expect(includesCoverageGap(snap.coverage_reasons, section_count_reason));
+
+    snap = input;
+    discussion.threads = &.{.{ .id = "review", .isResolved = false, .isOutdated = false, .path = "file", .line = 1, .replies = &.{} }};
+    const threaded = try prepareSections(a, repo, pr, &snap, discussion, null, null, .{}, .{}, .{});
+    try t.expectEqual(review_sections.max_sections, threaded.len);
+    for (threaded) |part| try t.expectEqual(@as(usize, 4), part.units);
 }
 
 test "a large hunk that fits the rendered prompt counts toward coverage" {
