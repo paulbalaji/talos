@@ -839,6 +839,48 @@ test "complete clean reviews approve independently of GitHub checks and mergeabi
     }
 }
 
+test "a deployment check rerun invalidates a review that used its receipt" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configured = repo;
+    configured.approvals = true;
+    var fake: Fake = .{
+        .a = a,
+        .result = clean,
+        .pinned_snapshot = .{
+            .merge_base = base,
+            .evidence = "fixture",
+            .warp_check = .{
+                .head = head,
+                .base = base,
+                .run_id = 123,
+                .job_id = 456,
+                .passed_onchain_and_config_sync = &.{"USDC/aevo"},
+            },
+        },
+    };
+    const successful: @FieldType(core.Pull, "statusCheckRollup") = &.{.{
+        .name = "check-warp-deploy",
+        .workflowName = "check-warp-deploy",
+        .detailsUrl = "https://github.com/hyperlane-xyz/hyperlane-registry/actions/runs/123/job/456",
+        .status = "COMPLETED",
+        .conclusion = "SUCCESS",
+    }};
+    fake.target.statusCheckRollup = successful;
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const prepared = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+    const results = try core.analyze(a, &fake, prepared.engines, prepared.context);
+    fake.target.statusCheckRollup = &.{ successful.?[0], .{
+        .name = "check-warp-deploy",
+        .workflowName = "check-warp-deploy",
+        .status = "QUEUED",
+    } };
+    try t.expectError(error.WarpCheckChanged, core.finish(a, &fake, configured, &job, prepared, results[0..prepared.engines.len]));
+    try t.expectEqual(@as(usize, 0), fake.posts);
+    try t.expectEqual(core.Phase.pending, job.phase);
+}
+
 test "an old approval held for CI is reviewed once even while checks are pending" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("core.zig");
 const github = @import("github.zig");
+const warp_check = @import("warp_check.zig");
 const io = @import("io.zig");
 const cache = @import("cache.zig");
 const onchain = @import("onchain.zig");
@@ -1065,6 +1066,31 @@ pub const Git = struct {
             }
         }
         return missing;
+    }
+
+    pub fn warpCheckRoutes(self: Git, base: []const u8, head: []const u8) ![]const []const u8 {
+        var repo_dir = (try self.object_cache.repoDir(false)) orelse return &.{};
+        defer repo_dir.close(io.system());
+        const parent = try repo_dir.realPathFileAlloc(io.system(), ".", self.cmd.a);
+        const path = try std.fs.path.join(self.cmd.a, &.{ parent, cache.directory });
+        const raw = try self.gitWithin(path, &.{ "diff", "--name-status", "--no-renames", "-z", base, head, "--" }, "", 5);
+        var entries = std.mem.tokenizeScalar(u8, raw, 0);
+        var routes: [warp_check.max_routes][]const u8 = undefined;
+        var count: usize = 0;
+        while (entries.next()) |status| {
+            const changed = entries.next() orelse return &.{};
+            if (eq(u8, status, "A") and std.mem.startsWith(u8, changed, ".changeset/") and std.mem.endsWith(u8, changed, ".md")) continue;
+            if (!eq(u8, status, "A") and !eq(u8, status, "M")) return &.{};
+            const route = warp_check.changedRoute(changed) orelse return &.{};
+            for (routes[0..count]) |known| {
+                if (eq(u8, known, route)) break;
+            } else {
+                if (count == routes.len) return &.{};
+                routes[count] = route;
+                count += 1;
+            }
+        }
+        return self.cmd.a.dupe([]const u8, routes[0..count]);
     }
 
     pub fn supplement(self: Git, pr: core.Pull, previous_head: ?[]const u8, requests: []const core.EvidenceRequest) !Supplement {

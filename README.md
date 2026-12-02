@@ -211,6 +211,8 @@ A change limited to `maxCapacity` on a supported Warp route gets a regular revie
 
 Configure a [lightweight model](#route-reviews-by-risk) to enable these requests. A numbered `run-once` preview includes the observations in its JSON output. Scheduled reviews retain the observations and block heights in `status --json`. Unavailable requested evidence limits coverage and blocks automatic approval. The review checks specific claims about live state. A green CI status by itself does not prove those claims.
 
+For same-repository registry PRs that change only Warp route YAML and added changesets, Talos can read the successful `check-warp-deploy` job for the pinned head and base. It supplies the routes whose on-chain check and config-getter sync both passed. A skipped route or unavailable receipt adds no deployment evidence. Reviewers still assess the source, open threads, and any requirements outside the CI check's scope.
+
 ### Review registry pin changes
 
 When a PR in `hyperlane-xyz/hyperlane-monorepo` changes `.registryrc`, Talos reads the old and new pins from the PR merge base and head. It adds a bounded GitHub comparison from `hyperlane-xyz/hyperlane-registry`, so reviewers can see the intended metadata update and other changes pulled in by the same bump. Talos withholds automatic approval when the pins diverge or comparison evidence is incomplete.
