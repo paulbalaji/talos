@@ -12,6 +12,7 @@ pub const schema = @embedFile("review-schema.json");
 pub const review_context_limit = 96 * 1024;
 pub const diff_byte_limit_reason = "The merge base diff exceeded the byte limit.";
 const description_limit = 4000;
+const expanded_description_limit = 8 * 1024;
 
 pub const Engine = enum { codex, claude, kimi };
 pub const engine_count = @typeInfo(Engine).@"enum".field_names.len;
@@ -1394,12 +1395,12 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
             try rendered.appendSlice(a, "\n\nStart with the previous-to-current delta and the latest replies. For an existing finding, check whether the changed source or dependencies could alter the prior verdict. Retain still-valid blockers by thread ID. Review new changes independently, including new entries in generated release metadata.");
         }
     }
-    const evidence = .{
+    var evidence = .{
         .repository = repo.name,
         .number = pr.number,
         .author = pr.author,
         .title = pr.title,
-        .description = pr.body[0..safePrefix(pr.body, description_limit)],
+        .description = pr.body[0..safePrefix(pr.body, expanded_description_limit)],
         .head = pr.headRefOid,
         .base = pr.baseRefOid,
         .base_ref = pr.baseRefName,
@@ -1426,12 +1427,43 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         try rendered.print(a, "\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{f}", .{ inherited.ancestors.len, total, ancestors });
     }
     try rendered.appendSlice(a, review_evidence_heading);
-    if (snap.warp_check) |check| {
-        const encoded = try io.json(a, evidence);
-        defer a.free(encoded);
-        try rendered.print(a, "{{\"warp_deployment_check\":{f},{s}", .{ std.json.fmt(check, .{}), encoded[1..] });
-    } else try rendered.print(a, "{f}", .{std.json.fmt(evidence, .{})});
+    const evidence_start = rendered.items.len;
+    while (true) {
+        if (snap.warp_check) |check| {
+            const encoded = try io.json(a, evidence);
+            defer a.free(encoded);
+            try rendered.print(a, "{{\"warp_deployment_check\":{f},{s}", .{ std.json.fmt(check, .{}), encoded[1..] });
+        } else try rendered.print(a, "{f}", .{std.json.fmt(evidence, .{})});
+        // Source, section guidance and follow-up evidence take priority over a longer description.
+        if (evidence.description.len <= description_limit or rendered.items.len <= review_context_limit - 20 * 1024 - 1024) break;
+        evidence.description = pr.body[0..safePrefix(pr.body, description_limit)];
+        rendered.shrinkRetainingCapacity(evidence_start);
+    }
     return rendered.items;
+}
+
+test "long PR descriptions keep late acceptance context when it fits alongside source" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
+    const tail = "#### Scope\nProduction uses only the pinned entry point.";
+    var pr: Pull = .{
+        .number = 7,
+        .headRefOid = "head",
+        .isDraft = false,
+        .body = io.repeat("a", 5000) ++ "\n" ++ tail,
+    };
+    var snap: Snapshot = .{ .merge_base = "base", .evidence = "Pinned source." };
+    const with_scope = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expect(std.mem.indexOf(u8, with_scope, "Production uses only the pinned entry point.") != null);
+
+    snap.evidence = io.repeat("\"\\", 38 * 1024);
+    const constrained = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    pr.body = pr.body[0..description_limit];
+    const before = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqualStrings(before, constrained);
 }
 
 test "review prompt preserves escaped JSON and section boundaries" {
