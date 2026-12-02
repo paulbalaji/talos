@@ -1466,6 +1466,63 @@ test "long PR descriptions keep late acceptance context when it fits alongside s
     try t.expectEqualStrings(before, constrained);
 }
 
+test "long PR descriptions leave room for author replies in source-only sections" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
+    const header = "diff --git a/file.zig b/file.zig\n--- a/file.zig\n+++ b/file.zig\n";
+    const first = "@@ -1 +1 @@\n+" ++ io.repeat("x", 32_000) ++ "\n";
+    const second = "@@ -20 +20 @@\n+" ++ io.repeat("y", 32_000) ++ "\n";
+    const prefix = "Merge-base diff:\n";
+    const initial = prefix ++ header ++ first;
+    const snap: Snapshot = .{
+        .merge_base = io.repeat("b", 40),
+        .evidence = initial,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = header ++ first ++ second, .start = prefix.len, .end = initial.len },
+    };
+    const large_thread: Thread = .{
+        .id = "unrelated",
+        .isResolved = false,
+        .isOutdated = false,
+        .path = "outside.zig",
+        .line = 1,
+        .replies = &.{.{ .author = .{ .login = "other" }, .body = io.repeat("z", 2400), .url = "thread" }},
+    };
+    const answered: Thread = .{
+        .id = "",
+        .isResolved = false,
+        .isOutdated = false,
+        .path = "file.zig",
+        .line = 20,
+        .replies = &.{
+            .{ .author = .{ .login = "reviewer" }, .body = io.repeat("f", 480), .url = "finding" },
+            .{ .author = .{ .login = "author" }, .body = io.repeat("r", 480), .url = "reply" },
+        },
+    };
+    var threads = @as([32]Thread, @splat(large_thread)) ++ @as([4]Thread, @splat(answered));
+    for (threads[32..], 0..) |*thread, index| thread.id = try io.fmt(a, "answered-{d}", .{index});
+    const comments = @as([6]Reply, @splat(.{ .author = .{ .login = "author" }, .body = io.repeat("\"", 2220), .url = "comment" }));
+    const discussion: Discussion = .{ .threads = &threads, .comments = &comments };
+    const pr: Pull = .{
+        .number = 42,
+        .headRefOid = io.repeat("a", 40),
+        .baseRefOid = snap.merge_base,
+        .isDraft = false,
+        .author = .{ .login = "author" },
+        .body = io.repeat("d", expanded_description_limit),
+    };
+    var scoped = snap;
+    const sections = try prepareSections(a, repo, pr, &scoped, discussion, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), sections.len);
+    try t.expect(sections[1].source_only);
+    try t.expectEqual(@as(usize, 4), sections[1].excerpted_open_threads.len);
+    try t.expectEqualStrings("answered-0", sections[1].excerpted_open_threads[3]);
+}
+
 test "review prompt preserves escaped JSON and section boundaries" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -3210,7 +3267,13 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
             rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
             section_notice = separate_threads;
             if (pr.author) |author| {
-                const budget = @min(8 * 1024, hard_limit -| briefing.len -| prior_threads.len -| rendered.len);
+                // Size the reply budget before spending room on optional description context.
+                const reply_context_len = if (pr.body.len > description_limit) short: {
+                    var short_pr = pr;
+                    short_pr.body = pr.body[0..safePrefix(pr.body, description_limit)];
+                    break :short (try reviewPrompt(scratch, repo, short_pr, scoped, conversation_only, null, null, historical, inherited, options)).len;
+                } else rendered.len;
+                const budget = @min(8 * 1024, hard_limit -| briefing.len -| prior_threads.len -| reply_context_len);
                 const replies = try discussion.repliedInSection(scratch, patch, pr.headRefOid, author.login, repo.login, budget);
                 if (replies.len != 0) {
                     const with_replies: Discussion = .{ .threads = replies, .comments = conversation_only.comments };
