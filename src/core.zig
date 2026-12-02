@@ -302,7 +302,7 @@ pub const Discussion = struct {
     fn compactThreads(self: Discussion, a: A, pr: Pull) !Discussion {
         const threads = try a.dupe(Thread, self.threads);
         for (threads) |*thread| {
-            if (thread.isResolved and thread.currentRightAnchor()) {
+            if (thread.isResolved and keepResolvedAnswer(thread.*, pr.headRefOid)) {
                 if (pr.author) |author| {
                     if (authorReply(thread.*, author.login, true)) |reply| {
                         thread.* = try repliedExcerpt(a, thread.*, reply);
@@ -342,14 +342,21 @@ pub const Discussion = struct {
         return excerpt;
     }
 
-    fn repliedInSection(self: Discussion, a: A, patch: []const u8, author: []const u8, budget: usize) ![]const Thread {
+    fn keepResolvedAnswer(thread: Thread, head: []const u8) bool {
+        if (thread.isOutdated or thread.replies.len == 0) return false;
+        if (thread.currentRightAnchor()) return true;
+        const original = thread.replies[0].originalCommit orelse return false;
+        return eq(u8, original.oid, head);
+    }
+
+    fn repliedInSection(self: Discussion, a: A, patch: []const u8, head: []const u8, author: []const u8, budget: usize) ![]const Thread {
         var remaining = budget;
         var selected: std.ArrayList(Thread) = .empty;
         var index = self.threads.len;
         while (index != 0) {
             index -= 1;
             const thread = self.threads[index];
-            if ((thread.isResolved and !thread.currentRightAnchor()) or
+            if ((thread.isResolved and !keepResolvedAnswer(thread, head)) or
                 thread.replies.len < 2 or !review_sections.includesHeadPath(patch, thread.path)) continue;
             const root = thread.replies[0];
             const reviewer = root.author orelse continue;
@@ -1599,8 +1606,12 @@ fn needsAnswerEvidence(a: A, threads: []const Thread, login: []const u8, author:
         const root = ownThreadRoot(thread, login) orelse continue;
         if (Discussion.authorReply(thread, author, true) == null) continue;
         answered = true;
-        cited = cited or (threadUrl(root.url) and citesThread(finding.body, root.url));
-        const prior = threadFinding(thread, login) orelse continue;
+        const cites_root = threadUrl(root.url) and citesThread(finding.body, root.url);
+        cited = cited or cites_root;
+        const prior = threadFinding(thread, login) orelse {
+            if (!cites_root) return true;
+            continue;
+        };
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
         if (repeatsOpening(prior.body, rendered.items) or repeat_review.paraphrase(prior.body, rendered.items)) return true;
     }
@@ -2911,7 +2922,7 @@ fn prepareSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Disc
             section_notice = separate_threads;
             if (pr.author) |author| {
                 const budget = @min(8 * 1024, hard_limit -| briefing.len -| prior_threads.len -| rendered.len);
-                const replies = try discussion.repliedInSection(scratch, patch, author.login, budget);
+                const replies = try discussion.repliedInSection(scratch, patch, pr.headRefOid, author.login, budget);
                 if (replies.len != 0) {
                     const with_replies: Discussion = .{ .threads = replies, .comments = conversation_only.comments };
                     const candidate_render = try reviewPrompt(scratch, repo, pr, scoped, with_replies, null, null, historical, inherited, options);
@@ -3128,6 +3139,15 @@ test "source-only sections retain the author replies for their own paths" {
     const outdated = threads ++ [_]Thread{resolved};
     const after_move = try prepareSections(a, repo, pr, &snap, .{ .threads = &outdated }, null, null, .{}, .{}, .{});
     try t.expect(std.mem.indexOf(u8, after_move[0].context, opening.body) == null);
+
+    resolved.isOutdated = false;
+    resolved.line = null;
+    resolved.diffSide = null;
+    opening.originalCommit = .{ .oid = pr.headRefOid };
+    resolved.replies = &.{ opening, resolved.replies[1] };
+    const file_level = threads ++ [_]Thread{resolved};
+    const with_file_level = try prepareSections(a, repo, pr, &snap, .{ .threads = &file_level }, null, null, .{}, .{}, .{});
+    try t.expect(std.mem.indexOf(u8, with_file_level[0].context, "Intentional recovery on this head.") != null);
 }
 
 test "source-only section history stays inside its budget and never drops the section" {

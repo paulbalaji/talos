@@ -1365,6 +1365,7 @@ test "rereview holds the answered 10158 repeat at its current anchor and links t
         truncated: bool = false,
         outdated: bool = false,
         another_root: bool = false,
+        opaque_root: bool = false,
     }{
         .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true },
         .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true, .truncated = true },
@@ -1375,6 +1376,7 @@ test "rereview holds the answered 10158 repeat at its current anchor and links t
         .{ .findings = &.{ moved, unrelated }, .comments = 1, .old_head = true, .acknowledged = true },
         .{ .findings = &.{linked_after_push}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true },
         .{ .findings = &.{linked_after_push}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true, .another_root = true },
+        .{ .findings = &.{linked_after_push}, .comments = 0, .old_head = true, .another_root = true, .opaque_root = true },
         .{ .findings = &.{moved}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true, .outdated = true },
         .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .already_acknowledged = true },
         .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .acknowledged = true, .outdated = true },
@@ -1390,6 +1392,7 @@ test "rereview holds the answered 10158 repeat at its current anchor and links t
         prior_thread.isOutdated = case.outdated;
         var other_replies = replies;
         other_replies[0].url = "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4756644149";
+        other_replies[0].truncated = case.opaque_root;
         var other_thread = prior_thread;
         other_thread.id = "older-resolved";
         other_thread.replies = &other_replies;
