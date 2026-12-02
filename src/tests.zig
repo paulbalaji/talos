@@ -1199,6 +1199,169 @@ test "overflow source sections retain full diff coverage without claiming to ass
     }
 }
 
+test "an excerpted thread still reported open prevents approval without starting a new thread" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "diff --git a/watch.rs b/watch.rs\n--- a/watch.rs\n+++ b/watch.rs\n";
+    const first = "@@ -1 +1 @@\n+" ++ io.repeat("a", 22_000) ++ "\n";
+    const last = "@@ -20 +20 @@\n+" ++ io.repeat("b", 50_000) ++ "\n";
+    const prefix = "Merge-base diff:\n";
+    const initial = prefix ++ header ++ first;
+    var replies: [17]core.Reply = @splat(.{
+        .author = .{ .login = "reviewer" },
+        .body = "Complete thread context. " ++ io.repeat("c", 2_270),
+        .url = "history",
+    });
+    replies[replies.len - 1] = .{ .author = .{ .login = "author" }, .body = "The retry is deliberately handled elsewhere.", .url = "reply" };
+    const threads: []const core.Thread = &.{
+        .{ .id = "shown", .isResolved = false, .isOutdated = false, .path = "watch.rs", .line = 20, .replies = &replies },
+        .{ .id = "unshown", .isResolved = false, .isOutdated = false, .path = "watch.rs", .line = 1, .replies = replies[0..1] },
+    };
+    const full =
+        \\{"complete":true,"summary":"Discussed both threads.","findings":[],"existing_open_findings":[],"non_blocking_threads":[{"id":"shown","reason":"The policy is intentional."},{"id":"unshown","reason":"The retry caller handles it."}]}
+    ;
+    const excerpt =
+        \\{"complete":true,"summary":"The issue still applies.","findings":[],"existing_open_findings":["shown","unshown"],"non_blocking_threads":[]}
+    ;
+    var configured = repo;
+    configured.approvals = true;
+    var fake: Fake = .{
+        .a = a,
+        .discussion = threads,
+        .pinned_snapshot = .{
+            .merge_base = base,
+            .evidence = initial,
+            .diff = .{ .patch = header ++ first ++ last, .start = prefix.len, .end = initial.len },
+            .limited = true,
+            .coverage_reasons = &.{core.diff_byte_limit_reason},
+        },
+    };
+    var job: core.Job = .{ .number = 42, .head = head };
+    const prepared = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 2), prepared.sections.len);
+    try t.expect(!prepared.sections[0].source_only and prepared.sections[1].source_only);
+    try t.expect(!prepared.snap.limited);
+    const plan: adaptive.Plan = .{
+        .repo = configured,
+        .providers = prepared.engines,
+        .prepared = prepared,
+        .screen = .{ .ask_model = false, .floor = .{} },
+        .start_limit = 2,
+        .progress = .{ .fingerprint = @splat(0), .sections = .{ .finished_mask = 0, .checkpoint = try .capture(a, configured, prepared) } },
+    };
+    var outcomes: [2]adaptive.SectionOutcome = undefined;
+    for ([2][]const u8{ full, excerpt }, &outcomes, 0..) |raw, *outcome, index| {
+        const results = try a.dupe(core.ReviewerResult, &.{.{ .engine = .codex, .review = try core.parseReview(a, raw) }});
+        try prepared.section(index).recordSectionThreadContext(a, &results[0]);
+        const progress: core.RouteProgress = .{ .fingerprint = @splat(0), .results = results };
+        outcome.* = .{
+            .task = .{ .index = index, .progress = progress },
+            .review = .{ .progress = progress, .report = .{
+                .mode = .fixed,
+                .suggested = .{},
+                .applied = .{},
+                .providers = &.{.codex},
+                .screen_ms = 0,
+                .review_ms = 0,
+            } },
+        };
+    }
+    const merged = try adaptive.mergeParallelSections(a, plan, &outcomes);
+    const result = (try core.finish(a, &fake, configured, &job, prepared, merged.review_results.?)).?;
+    try t.expectEqual(core.Event.COMMENT, result.event);
+    try t.expectEqual(@as(usize, 0), fake.posts);
+    try t.expect(std.mem.indexOf(u8, result.body, "1 existing finding still open.") != null);
+    try t.expectEqualStrings("shown", merged.review_results.?[0].review.existing_open_findings[0]);
+}
+
+test "resumed source sections keep the open thread scope of the reviewer response" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "diff --git a/watch.rs b/watch.rs\n--- a/watch.rs\n+++ b/watch.rs\n";
+    const first = "@@ -1 +1 @@\n+" ++ io.repeat("a", 22_000) ++ "\n";
+    const last = "@@ -20 +20 @@\n+" ++ io.repeat("b", 76_000) ++ "\n";
+    const prefix = "Merge-base diff:\n";
+    const initial = prefix ++ header ++ first;
+    var transcript: [15]core.Reply = @splat(.{ .author = .{ .login = "other" }, .body = io.repeat("p", 2300), .url = "r" });
+    transcript[transcript.len - 1] = .{ .author = .{ .login = "author" }, .body = "The retry is deliberately handled elsewhere.", .url = "reply" };
+    const open: core.Thread = .{ .id = "A", .isResolved = false, .isOutdated = false, .path = "watch.rs", .line = 20, .replies = &transcript };
+    const bot: core.Reply = .{ .author = .{ .login = "robot", .kind = "Bot" }, .body = "See build.", .url = "old" };
+    var expanded = bot;
+    expanded.body = io.repeat("c", 470);
+    const response: core.Reply = .{ .author = .{ .login = "author" }, .body = "We handled that in the previous commit.", .url = "reply" };
+    var resolved: core.Thread = .{ .id = "R", .isResolved = true, .isOutdated = false, .path = "watch.rs", .line = 20, .diffSide = .RIGHT, .replies = &.{ bot, response } };
+    var configured = repo;
+    configured.approvals = true;
+    var fake: Fake = .{
+        .a = a,
+        .discussion = &.{ open, resolved },
+        .pinned_snapshot = .{
+            .merge_base = base,
+            .evidence = initial,
+            .diff = .{ .patch = header ++ first ++ last, .start = prefix.len, .end = initial.len },
+            .limited = true,
+            .coverage_reasons = &.{core.diff_byte_limit_reason},
+        },
+    };
+    var job: core.Job = .{ .number = 42, .head = head };
+    const shown = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+    const short_discussion = fake.discussion;
+    resolved.replies = &.{ expanded, response };
+    const long_discussion: []const core.Thread = &.{ open, resolved };
+    fake.discussion = long_discussion;
+    const hidden = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+    const before = try core.SectionCheckpoint.capture(a, configured, shown);
+    const after = try core.SectionCheckpoint.capture(a, configured, hidden);
+    try t.expect(before.sameSource(after));
+    try t.expectEqual(before.discussion, after.discussion);
+    try t.expect(shown.sections[1].source_only and hidden.sections[1].source_only);
+    try t.expectEqual(@as(usize, 1), shown.sections[1].excerpted_open_threads.len);
+    try t.expectEqual(@as(usize, 0), hidden.sections[1].excerpted_open_threads.len);
+
+    const full_section: core.Review = .{
+        .complete = true,
+        .summary = "Full section review.",
+        .findings = &.{},
+        .existing_open_findings = &.{},
+        .non_blocking_threads = &.{.{ .id = "A", .reason = "The caller handles the retry." }},
+    };
+    const cases = .{
+        .{ .original = shown, .resumed = hidden, .threads = long_discussion, .event = core.Event.COMMENT },
+        .{ .original = hidden, .resumed = shown, .threads = short_discussion, .event = core.Event.APPROVE },
+    };
+    inline for (cases) |trial| {
+        var worker: core.ReviewerResult = .{ .engine = .codex, .review = full_section };
+        worker.review.existing_open_findings = &.{"A"};
+        try trial.original.section(1).recordSectionThreadContext(a, &worker);
+        const queued: core.RouteProgress = .{ .fingerprint = @splat(0), .results = &.{worker} };
+        const resumed = try io.parse(a, core.RouteProgress, try io.json(a, queued));
+        const plan: adaptive.Plan = .{
+            .repo = configured,
+            .providers = trial.resumed.engines,
+            .prepared = trial.resumed,
+            .screen = .{ .ask_model = false, .floor = .{} },
+            .start_limit = 2,
+            .progress = .{ .fingerprint = @splat(0), .sections = .{
+                .checkpoint = try .capture(a, configured, trial.resumed),
+                .finished_mask = 1,
+                .index = 1,
+                .results = &.{.{ .engine = .codex, .review = full_section }},
+            } },
+        };
+        const outcome = try adaptive.mergeParallelSections(a, plan, &.{.{
+            .task = .{ .index = 1, .progress = queued },
+            .review = .{ .progress = resumed, .report = .{ .mode = .fixed, .suggested = .{}, .applied = .{}, .providers = &.{.codex}, .screen_ms = 0, .review_ms = 0 } },
+        }});
+        fake.discussion = trial.threads;
+        job = .{ .number = 42, .head = head };
+        const finished = (try core.finish(a, &fake, configured, &job, trial.resumed, outcome.review_results.?)).?;
+        try t.expectEqual(trial.event, finished.event);
+        try t.expectEqual(@as(usize, @intFromBool(trial.event == .COMMENT)), outcome.review_results.?[0].review.existing_open_findings.len);
+    }
+}
+
 test "publishes one commit-bound comment, verifies it, and deduplicates a second review" {
     var allocator = std.heap.ArenaAllocator.init(t.allocator);
     defer allocator.deinit();
