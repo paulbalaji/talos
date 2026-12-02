@@ -1351,20 +1351,30 @@ test "same-head rereview holds the answered 10158 repeat and links the author's 
         acknowledged: bool = false,
         complete: bool = false,
         already_acknowledged: bool = false,
+        truncated: bool = false,
+        outdated: bool = false,
     }{
         .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true },
+        .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true, .truncated = true },
         .{ .findings = &.{repeated}, .comments = 0 },
         .{ .findings = &.{linked}, .comments = 1, .acknowledged = true, .complete = true },
         .{ .findings = &.{repeated}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true },
         .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .already_acknowledged = true },
+        .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .acknowledged = true, .outdated = true },
     }) |case| {
         pr.headRefOid = if (case.old_head) changed else reviewed_head;
         earlier.submitted_at = if (case.already_acknowledged) "2026-12-02T09:00:00Z" else "2026-12-01T22:13:36Z";
+        var replies = [2]core.Reply{ thread.replies[0], thread.replies[1] };
+        replies[1].truncated = case.truncated;
+        var prior_thread = thread;
+        prior_thread.replies = &replies;
+        prior_thread.truncated = case.truncated;
+        prior_thread.isOutdated = case.outdated;
         var fake: Fake = .{
             .a = a,
             .target = pr,
             .all_anchors = true,
-            .discussion = &.{thread},
+            .discussion = &.{prior_thread},
             .previous_reviews = &.{earlier},
             .result = try io.json(a, core.Review{
                 .complete = true,

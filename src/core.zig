@@ -1538,12 +1538,18 @@ fn answeredFinding(thread: Thread, login: []const u8, author: []const u8) ?Repli
     return .{ .finding = finding, .reply = reply };
 }
 
-fn threadFinding(thread: Thread, login: []const u8) ?Finding {
-    if (thread.isOutdated or thread.diffSide != .RIGHT or thread.replies.len == 0) return null;
-    const line = thread.line orelse return null;
+fn ownThreadRoot(thread: Thread, login: []const u8) ?Reply {
+    if (thread.replies.len == 0) return null;
     const root = thread.replies[0];
     const reviewer = root.author orelse return null;
-    if (!std.ascii.eqlIgnoreCase(reviewer.login, login) or root.truncated) return null;
+    return if (std.ascii.eqlIgnoreCase(reviewer.login, login)) root else null;
+}
+
+fn threadFinding(thread: Thread, login: []const u8) ?Finding {
+    if (thread.isOutdated or thread.diffSide != .RIGHT) return null;
+    const line = thread.line orelse return null;
+    const root = ownThreadRoot(thread, login) orelse return null;
+    if (root.truncated) return null;
     const prefix = "**P3.** ";
     if (root.body.len <= prefix.len or !std.mem.startsWith(u8, root.body, "**") or
         !eq(u8, root.body[4..prefix.len], prefix[4..])) return null;
@@ -1562,11 +1568,12 @@ fn needsAnswerEvidence(a: A, threads: []const Thread, head: []const u8, login: [
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(a);
     for (threads) |thread| {
-        if (!thread.isResolved or thread.line != finding.line or !eq(u8, thread.path, finding.path) or
+        if (!thread.isResolved or thread.diffSide != .RIGHT or thread.line != finding.line or !eq(u8, thread.path, finding.path) or
             !Discussion.rootOnHead(thread, head)) continue;
-        const prior = (answeredFinding(thread, login, author) orelse continue).finding;
-        const url = thread.replies[0].url;
-        if (!threadUrl(url) or std.mem.indexOf(u8, finding.body, url) == null) return true;
+        const root = ownThreadRoot(thread, login) orelse continue;
+        if (Discussion.authorReply(thread, author, true) == null) continue;
+        if (!threadUrl(root.url) or std.mem.indexOf(u8, finding.body, root.url) == null) return true;
+        const prior = threadFinding(thread, login) orelse continue;
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
         if (repeatsOpening(prior.body, rendered.items) or repeat_review.paraphrase(prior.body, rendered.items)) return true;
     }
@@ -1739,16 +1746,17 @@ fn replyAcknowledgement(a: A, pr: Pull, threads: []const Thread, reviews: []cons
     var acknowledgement: std.ArrayList(u8) = .empty;
     var count: usize = 0;
     for (threads) |thread| {
-        const answer = answeredFinding(thread, login, author.login) orelse continue;
-        if (!Discussion.newer(answer.reply, since) or !threadUrl(answer.reply.url)) continue;
+        if (ownThreadRoot(thread, login) == null) continue;
+        const reply = Discussion.authorReply(thread, author.login, true) orelse continue;
+        if (!Discussion.newer(reply, since) or !threadUrl(reply.url)) continue;
         const label = std.fs.path.basename(thread.path);
-        if (label.len > 160 or answer.reply.url.len > 260 or !validPath(thread.path)) continue;
+        if (label.len > 160 or reply.url.len > 260 or !validPath(thread.path)) continue;
         if (count == 3) {
             try acknowledgement.appendSlice(a, ", and other threads");
             break;
         }
         try acknowledgement.appendSlice(a, if (count == 0) reply_acknowledgement_lead else ", ");
-        try appendThreadReference(a, &acknowledgement, thread, answer.reply.url);
+        try appendThreadReference(a, &acknowledgement, thread, reply.url);
         count += 1;
     }
     if (count != 0) try acknowledgement.append(a, '.');
