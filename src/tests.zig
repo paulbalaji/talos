@@ -1289,11 +1289,12 @@ test "replied review paraphrases stay on their original threads across heads" {
     try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, deployments) == null);
 }
 
-test "same-head rereview holds the answered 10158 repeat and links the author's reply" {
+test "rereview holds the answered 10158 repeat at its current anchor and links the reply" {
     var allocator = std.heap.ArenaAllocator.init(t.allocator);
     defer allocator.deinit();
     const a = allocator.allocator();
     const reviewed_head = "082ed08e3fa608d16041e2782e8df9b3c811a88f";
+    const pushed_head = "f853f622f4bcb818148078f8e549c6157b044f1a";
     const path = "rust/main/agents/validator/src/merkle_tree_hook_sync.rs";
     const root_url = "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4761764189";
     const reply_url = "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4766938202";
@@ -1312,6 +1313,14 @@ test "same-head rereview holds the answered 10158 repeat and links the author's 
     };
     var linked = repeated;
     linked.body = "The recovery decision in " ++ root_url ++ " covers a failed session. On a clean shutdown the same spawn can start a new task after cancellation, preventing the supervisor from joining. Check cancellation before spawning recovery.";
+    const moved: core.Finding = .{
+        .severity = .P2,
+        .path = path,
+        .line = 745,
+        .body = "After a WebSocket disconnect or failed connection, the reconnect loop starts RPC indexing whenever no fallback task exists, even when allow_rpc_indexing_fallback is false. A validator configured to leave indexing to Explorer starts sending RPC log queries after its first connection failure. Guard the reconnect fallback start with allow_rpc_indexing_fallback.",
+    };
+    var linked_after_push = linked;
+    linked_after_push.line = moved.line;
     var wrong_link = linked;
     wrong_link.body = "The recovery decision in " ++ root_url ++ "4 covers a failed session. On a clean shutdown the same spawn can start a new task after cancellation, preventing the supervisor from joining. Check cancellation before spawning recovery.";
     const root: core.Reply = .{
@@ -1355,29 +1364,40 @@ test "same-head rereview holds the answered 10158 repeat and links the author's 
         already_acknowledged: bool = false,
         truncated: bool = false,
         outdated: bool = false,
+        another_root: bool = false,
     }{
         .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true },
         .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true, .truncated = true },
         .{ .findings = &.{repeated}, .comments = 0 },
         .{ .findings = &.{wrong_link}, .comments = 0 },
         .{ .findings = &.{linked}, .comments = 1, .acknowledged = true, .complete = true },
-        .{ .findings = &.{repeated}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true },
+        .{ .findings = &.{moved}, .comments = 0, .old_head = true },
+        .{ .findings = &.{ moved, unrelated }, .comments = 1, .old_head = true, .acknowledged = true },
+        .{ .findings = &.{linked_after_push}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true },
+        .{ .findings = &.{linked_after_push}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true, .another_root = true },
+        .{ .findings = &.{moved}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true, .outdated = true },
         .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .already_acknowledged = true },
         .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .acknowledged = true, .outdated = true },
     }) |case| {
-        pr.headRefOid = if (case.old_head) changed else reviewed_head;
+        pr.headRefOid = if (case.old_head) pushed_head else reviewed_head;
         earlier.submitted_at = if (case.already_acknowledged) "2026-12-02T09:00:00Z" else "2026-12-01T22:13:36Z";
         var replies = [2]core.Reply{ thread.replies[0], thread.replies[1] };
         replies[1].truncated = case.truncated;
         var prior_thread = thread;
+        if (case.old_head) prior_thread.line = moved.line;
         prior_thread.replies = &replies;
         prior_thread.truncated = case.truncated;
         prior_thread.isOutdated = case.outdated;
+        var other_replies = replies;
+        other_replies[0].url = "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4756644149";
+        var other_thread = prior_thread;
+        other_thread.id = "older-resolved";
+        other_thread.replies = &other_replies;
         var fake: Fake = .{
             .a = a,
             .target = pr,
             .all_anchors = true,
-            .discussion = &.{prior_thread},
+            .discussion = if (case.another_root) &.{ other_thread, prior_thread } else &.{prior_thread},
             .previous_reviews = &.{earlier},
             .result = try io.json(a, core.Review{
                 .complete = true,
