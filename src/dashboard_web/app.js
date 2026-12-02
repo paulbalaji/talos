@@ -183,7 +183,7 @@ function gitHubLink(repo, number, reviewId = null) {
   if (!repoPattern.test(repo) || !validNumber(number)) return null;
   const path = repo.split("/").map(encodeURIComponent).join("/");
   const fragment = Number.isSafeInteger(reviewId) && reviewId > 0 ? `#pullrequestreview-${reviewId}` : "";
-  const link = element("a", null, fragment ? "Open GitHub review" : "Open pull request");
+  const link = element("a", null, fragment ? "Open GitHub review" : `View pull request #${number}`);
   link.href = `https://github.com/${path}/pull/${number}${fragment}`;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
@@ -375,6 +375,11 @@ function phaseLabel(status) {
   const output = element("div");
   const main = element("span", "phase-text", status.title);
   main.dataset.tone = status.tone || "";
+  if (status.completed) {
+    const check = element("span", null, "✓ ");
+    check.setAttribute("aria-hidden", "true");
+    main.prepend(check);
+  }
   output.append(main);
   if (status.detail) output.append(element("span", "phase-note", status.detail));
   return output;
@@ -782,8 +787,10 @@ function renderFollowups() {
       source.href = row.source_url;
       source.target = "_blank";
       source.rel = "noopener";
+      const merged = !row.paused && row.stage === "merged";
       return [source, row.draft ? gitHubLink(row.repo, row.draft) : "—",
-        phaseLabel({ title: row.paused ? "Paused" : humanize(row.stage), detail: row.note })];
+        phaseLabel({ title: row.paused ? "Paused" : humanize(row.stage), detail: row.note,
+          tone: merged ? "good" : "", completed: merged })];
     }), empty));
   });
 }
