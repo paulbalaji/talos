@@ -183,7 +183,7 @@ function gitHubLink(repo, number, reviewId = null) {
   if (!repoPattern.test(repo) || !validNumber(number)) return null;
   const path = repo.split("/").map(encodeURIComponent).join("/");
   const fragment = Number.isSafeInteger(reviewId) && reviewId > 0 ? `#pullrequestreview-${reviewId}` : "";
-  const link = element("a", null, fragment ? "Open GitHub review" : `View pull request #${number}`);
+  const link = element("a", null, fragment ? "Open GitHub review" : "Open pull request");
   link.href = `https://github.com/${path}/pull/${number}${fragment}`;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
@@ -787,8 +787,10 @@ function renderFollowups() {
       source.href = row.source_url;
       source.target = "_blank";
       source.rel = "noopener";
+      const draft = gitHubLink(row.repo, row.draft);
+      if (draft) draft.textContent = `View pull request #${row.draft}`;
       const merged = !row.paused && row.stage === "merged";
-      return [source, row.draft ? gitHubLink(row.repo, row.draft) : "—",
+      return [source, draft || "—",
         phaseLabel({ title: row.paused ? "Paused" : humanize(row.stage), detail: row.note,
           tone: merged ? "good" : "", completed: merged })];
     }), empty));
