@@ -1504,16 +1504,25 @@ test "optional observations accompany a posted verdict without creating review t
         approvals: bool,
         posted: bool,
         event: core.Event,
+        prior_observation: bool = false,
     }{
         .{ .findings = &.{}, .approvals = false, .posted = false, .event = .COMMENT },
         .{ .findings = valid, .approvals = true, .posted = true, .event = .COMMENT },
         .{ .findings = &.{}, .approvals = true, .posted = true, .event = .APPROVE },
+        .{ .findings = valid, .approvals = true, .posted = true, .event = .COMMENT, .prior_observation = true },
     }) |case| {
         var configured = repo;
         configured.approvals = case.approvals;
         var fake: Fake = .{
             .a = a,
             .all_anchors = true,
+            .previous_reviews = if (case.prior_observation) &.{.{
+                .id = 1,
+                .commit_id = changed,
+                .state = "COMMENTED",
+                .user = .{ .login = repo.login },
+                .body = "**Optional observations**\n- " ++ first ++ "\n\n<!-- talos:review:previous -->",
+            }} else &.{},
             .result = try io.json(a, core.Review{
                 .complete = true,
                 .summary = "Static review.",
@@ -1531,7 +1540,8 @@ test "optional observations accompany a posted verdict without creating review t
         try t.expectEqual(case.findings.len, result.comments.len);
         try t.expect(std.mem.indexOf(u8, body, "**Optional observations**") != null);
         try t.expect(std.mem.indexOf(u8, fake.stack_saved_body, "**Optional observations**") == null);
-        try t.expectEqual(@as(usize, 1), std.mem.count(u8, body, first));
+        try t.expectEqual(@as(usize, if (case.prior_observation) 0 else 1), std.mem.count(u8, body, first));
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, result.body, first));
         try t.expect(std.mem.indexOf(u8, body, second) != null);
         try t.expect(std.mem.indexOf(u8, body, third) != null);
         try t.expect(std.mem.indexOf(u8, body, "Invalid") == null);
