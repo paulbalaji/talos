@@ -1418,7 +1418,8 @@ test "replied review paraphrases stay on their original threads across heads" {
     var job: core.Job = .{ .number = fixture_pull.number, .head = head };
     const mixed = (try core.run(a, &fake, configured, &job, .scheduled)).?;
     try t.expectEqual(@as(usize, 4), fake.posted_result.?.comments.len);
-    for (fake.posted_result.?.comments, findings[2..]) |comment, wanted| {
+    for (fake.posted_result.?.comments, [4]usize{ 4, 5, 2, 3 }) |comment, index| {
+        const wanted = findings[index];
         try t.expectEqualStrings(wanted.path, comment.path);
         try t.expectEqual(wanted.line, comment.line);
     }
@@ -1815,6 +1816,23 @@ test "a bounded inline comment keeps the highest severity findings" {
     const coverage = result.explanation.?.coverage;
     try t.expect(!coverage.complete);
     try t.expectEqual(@as(usize, 3), coverage.omitted_findings);
+}
+
+test "inline publication prioritizes severity while preserving order for ties" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const output =
+        \\{"complete":true,"summary":"Three verified candidates.","findings":[{"severity":"P3","path":"src/watch.rs","line":20,"body":"The first timeout leaves temporary work pending."},{"severity":"P1","path":"src/watch.rs","line":25,"body":"The cursor skips a height."},{"severity":"P3","path":"src/watch.rs","line":21,"body":"The later timeout keeps an unused retry token."}],"existing_open_findings":[],"non_blocking_threads":[]}
+    ;
+    var fake: Fake = .{ .a = a, .result = output, .all_anchors = true };
+    var job: core.Job = .{ .number = 42, .head = head };
+    const result = (try core.run(a, &fake, repo, &job, .scheduled)).?;
+    try t.expectEqual(core.Event.COMMENT, result.event);
+    try t.expectEqual(@as(usize, 3), result.comments.len);
+    try t.expectEqual(@as(u32, 25), result.comments[0].line);
+    try t.expectEqual(@as(u32, 20), result.comments[1].line);
+    try t.expectEqual(@as(u32, 21), result.comments[2].line);
 }
 
 test "every configured reviewer must succeed and report complete coverage for approval" {

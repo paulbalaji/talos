@@ -327,20 +327,43 @@ fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []con
         var updated = pass.review.non_blocking_threads orelse &.{};
         if (fresh_assessment) std.mem.swap(@TypeOf(prior), &prior, &updated);
         review.non_blocking_threads = try mergeUnique(a, std.meta.Child(@TypeOf(prior)), prior, updated, 100);
-        var findings: std.ArrayList(std.meta.Child(@TypeOf(review.findings))) = .empty;
-        try findings.appendSlice(a, review.findings);
-        for (pass.review.findings) |finding| {
-            if (findings.items.len == 32) {
-                review.complete = false;
-                if (combined.complete_before_synthesis != null) combined.complete_before_synthesis = false;
-                review.coverage_gaps = try mergeUnique(a, []const u8, review.coverage_gaps, &.{"Additional findings exceeded the retained review limit."}, 13);
-                break;
-            }
-            try findings.append(a, finding);
+        const retained = try retainSectionFindings(a, review.findings, pass.review.findings);
+        if (retained.omitted) {
+            review.complete = false;
+            if (combined.complete_before_synthesis != null) combined.complete_before_synthesis = false;
+            review.coverage_gaps = try mergeUnique(a, []const u8, review.coverage_gaps, &.{"Additional findings exceeded the retained review limit."}, 13);
         }
-        review.findings = findings.items;
+        review.findings = retained.findings;
     }
     return results.items;
+}
+
+fn retainSectionFindings(a: io.A, earlier: []const core.Finding, current: []const core.Finding) !struct {
+    findings: []const core.Finding,
+    omitted: bool,
+} {
+    const limit = 32;
+    var retained: std.ArrayList(core.Finding) = .empty;
+    var omitted = false;
+    for ([_][]const core.Finding{ earlier, current }) |findings| {
+        next: for (findings) |finding| {
+            var weakest: usize = 0;
+            for (retained.items, 0..) |*known, index| {
+                if (known.sameClaim(finding)) {
+                    if (finding.moreSevereThan(known.*)) known.severity = finding.severity;
+                    continue :next;
+                }
+                if (!known.moreSevereThan(retained.items[weakest])) weakest = index;
+            }
+            if (retained.items.len == limit) {
+                omitted = true;
+                if (!finding.moreSevereThan(retained.items[weakest])) continue;
+                _ = retained.orderedRemove(weakest);
+            }
+            try retained.append(a, finding);
+        }
+    }
+    return .{ .findings = retained.items, .omitted = omitted };
 }
 
 fn mergeUnique(a: io.A, comptime T: type, earlier: []const T, current: []const T, limit: usize) ![]const T {
@@ -1570,11 +1593,15 @@ test "section aggregation only reports synthesis gaps when synthesis recorded on
     try t.expect(!synthesized[0].review.complete);
     try t.expectEqual(@as(?bool, true), synthesized[0].complete_before_synthesis);
 
-    const finding: core.Finding = .{ .severity = .P2, .path = "caller.zig", .line = 8, .body = "Retry loses queued work." };
-    complete.review.findings = &@as([32]core.Finding, @splat(finding));
-    worker.review.findings = &.{finding};
+    var early: [32]core.Finding = @splat(.{ .severity = .P3, .path = "caller.zig", .line = 1, .body = "Retry loses queued work." });
+    for (&early, 1..) |*finding, line| finding.line = @intCast(line);
+    const material: core.Finding = .{ .severity = .P1, .path = "caller.zig", .line = 40, .body = "Retry discards pending work." };
+    complete.review.findings = &early;
+    worker.review.findings = &.{material};
     const capped = try combineSections(a, &.{}, &.{ complete, worker }, .full);
     try t.expectEqual(@as(usize, 32), capped[0].review.findings.len);
+    try t.expect(capped[0].review.findings[31].sameClaim(material));
+    try t.expectEqual(@as(u32, 31), capped[0].review.findings[30].line);
     try t.expect(!capped[0].review.complete);
     try t.expectEqual(@as(?bool, null), capped[0].complete_before_synthesis);
     try t.expectEqualStrings("Additional findings exceeded the retained review limit.", capped[0].review.coverage_gaps[1]);
@@ -1591,6 +1618,32 @@ test "section aggregation only reports synthesis gaps when synthesis recorded on
     restored.progress.sections.synthesis_gap = "Source verification was incomplete.";
     try finishSections(a, sample_plan, &restored);
     try t.expectEqual(@as(?bool, true), restored.review_results.?[0].complete_before_synthesis);
+}
+
+test "identical section findings consume one slot and keep the strongest severity" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repeat: core.Finding = .{ .severity = .P3, .path = "caller.zig", .line = 8, .body = "Retry loses queued work." };
+    var distinct = repeat;
+    distinct.body = "Retry resets the shared deadline.";
+    var escalation = repeat;
+    escalation.severity = .P1;
+    const prior: core.ReviewerResult = .{ .engine = .codex, .review = .{
+        .complete = true,
+        .summary = "",
+        .findings = &@as([32]core.Finding, @splat(repeat)),
+        .existing_open_findings = &.{},
+    } };
+    var next = prior;
+    next.review.findings = &.{ escalation, distinct };
+    const outcome = try combineSections(a, &.{prior}, &.{next}, .full);
+    try t.expectEqual(@as(usize, 2), outcome[0].review.findings.len);
+    try t.expect(outcome[0].review.findings[0].sameClaim(repeat));
+    try t.expectEqual(escalation.severity, outcome[0].review.findings[0].severity);
+    try t.expect(outcome[0].review.findings[1].sameClaim(distinct));
+    try t.expect(outcome[0].review.complete);
 }
 
 test "an ordinary provider failure tries a configured fallback within the start limit" {
