@@ -72,7 +72,7 @@ const Assessment = struct {
 const Judgments = struct { summary: []const u8, assessments: []const Assessment };
 const CheckedClaim = struct {
     finding: Finding,
-    representative: usize,
+    strongest_severity: @FieldType(Finding, "severity"),
     assessment: ?Assessment = null,
     source_backed: bool = false,
 };
@@ -231,7 +231,7 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
     var index: usize = 0;
     for (results) |result| {
         for (result.review.findings) |finding| {
-            claims[index] = .{ .finding = finding, .representative = index };
+            claims[index] = .{ .finding = finding, .strongest_severity = finding.severity };
             index += 1;
         }
     }
@@ -248,15 +248,15 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
     }
     // A duplicate decision establishes root identity, not that the original
     // wording of the duplicate has been independently verified.
-    for (claims, 0..) |entry, claim_id| {
+    for (claims) |entry| {
         if (!entry.source_backed) continue;
         const root = entry.assessment.?.same_root_as orelse continue;
         if (root >= count) continue;
         const primary = &claims[root];
         if (primary.assessment.?.disposition != .verified or !primary.source_backed) continue;
         if (io.eq(u8, entry.finding.body, primary.finding.body) and
-            entry.finding.moreSevereThan(claims[primary.representative].finding))
-            primary.representative = claim_id;
+            @backingInt(entry.finding.severity) < @backingInt(primary.strongest_severity))
+            primary.strongest_severity = entry.finding.severity;
     }
 
     var unresolved: usize = 0;
@@ -266,7 +266,6 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
         var findings: std.ArrayList(Finding) = .empty;
         var open = result.review.existing_open_findings;
         for (result.review.findings) |finding| {
-            const claim_id = claim;
             const entry = claims[claim];
             const assessment = entry.assessment.?;
             claim += 1;
@@ -287,8 +286,6 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
                         unresolved += 1;
                     } else if (finding.moreSevereThan(primary.finding) and !io.eq(u8, finding.body, primary.finding.body)) {
                         unresolved += 1;
-                    } else if (primary.representative == claim_id) {
-                        try findings.append(a, finding);
                     }
                 } else {
                     const previous = retained[root - count];
@@ -300,7 +297,11 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
                     }
                 }
             }
-            if (assessment.disposition == .verified and entry.representative == claim_id) try findings.append(a, finding);
+            if (assessment.disposition == .verified) {
+                var verified = finding;
+                verified.severity = entry.strongest_severity;
+                try findings.append(a, verified);
+            }
         }
         result.review.findings = try findings.toOwnedSlice(a);
         result.review.existing_open_findings = open;
@@ -492,7 +493,7 @@ test "discussion synthesis keeps one copy of a retained finding and preserves di
     try t.expectEqual(@as(usize, 0), (try synthesisInput(a, source, &.{discussion}, &.{earlier}, null)).retained.len);
 }
 
-test "synthesis keeps the strongest supported member of a duplicate group" {
+test "synthesis keeps the verified anchor and strongest severity of identical claims" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -516,8 +517,10 @@ test "synthesis keeps the strongest supported member of a duplicate group" {
         \\{"claim":0,"disposition":"verified","reason":"Pops without committing.","source_quote":"pending.pop()","same_root_as":null}]}
     ;
     const checked = try verify(a, output, results, source, "", &.{});
-    try t.expectEqualSlices(Finding, &.{unrelated}, checked.results[0].review.findings);
-    try t.expectEqualSlices(Finding, &.{stronger}, checked.results[1].review.findings);
+    var escalated = primary;
+    escalated.severity = stronger.severity;
+    try t.expectEqualSlices(Finding, &.{ escalated, unrelated }, checked.results[0].review.findings);
+    try t.expectEqual(@as(usize, 0), checked.results[1].review.findings.len);
     try t.expect(!checked.results[1].review.complete);
     try t.expectEqualStrings("The pinned source could not resolve 2 candidate findings.", checked.summary);
 }
