@@ -56,6 +56,7 @@ pub fn countUnits(patch: []const u8, end: usize) Counts {
 pub const Splitter = struct {
     patch: []const u8,
     standalone_limit: usize,
+    target_bytes: usize = bytes_per_section,
     offset: usize = 0,
     file_header: []const u8 = "",
     omitted: bool = false,
@@ -77,7 +78,7 @@ pub const Splitter = struct {
                 self.omitted = true;
                 continue;
             }
-            if (section.items.len != 0 and section.items.len + header.len + block.len > bytes_per_section) {
+            if (section.items.len != 0 and section.items.len + header.len + block.len > self.target_bytes) {
                 self.offset = item.start;
                 break;
             }
