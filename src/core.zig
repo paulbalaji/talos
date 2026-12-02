@@ -1564,17 +1564,31 @@ fn repeatsOpening(prior: []const u8, rendered: []const u8) bool {
         (rendered.len == prior.len or (std.mem.endsWith(u8, prior, ".") and rendered[prior.len] == ' '));
 }
 
+fn citationBoundary(byte: u8) bool {
+    // Accept Markdown punctuation and ordinary prose around the citation.
+    // Keep URL and thread ID continuation bytes inside the reference.
+    return byte >= 0x80 or std.mem.indexOfScalar(u8, " \t\r\n()<>[]{}'\"\x60.,;:!?*~|", byte) != null;
+}
+
 fn citesThread(body: []const u8, reference: []const u8) bool {
     if (reference.len == 0) return false;
-    const delimiters = " \t\r\n()<>[]{}'\"\x60.,;:!?";
     var offset: usize = 0;
     while (std.mem.indexOfPos(u8, body, offset, reference)) |start| {
         const end = start + reference.len;
-        if ((start == 0 or std.mem.indexOfScalar(u8, delimiters, body[start - 1]) != null) and
-            (end == body.len or std.mem.indexOfScalar(u8, delimiters, body[end]) != null)) return true;
+        if ((start == 0 or citationBoundary(body[start - 1])) and
+            (end == body.len or citationBoundary(body[end]))) return true;
         offset = end;
     }
     return false;
+}
+
+test "thread citations accept surrounding markup and distinguish adjacent IDs" {
+    const url = "https://github.com/example/repo/pull/42#discussion_r12";
+    try std.testing.expect(citesThread("**" ++ url ++ "** explains the old case.", url));
+    try std.testing.expect(citesThread("Earlier " ++ url ++ "—the new caller is different.", url));
+    try std.testing.expect(citesThread("[Earlier discussion](" ++ url ++ ")", url));
+    try std.testing.expect(!citesThread("https://github.com/example/repo/pull/42#discussion_r124", url));
+    try std.testing.expect(!citesThread("PRRT_abc_def", "PRRT_abc"));
 }
 
 fn needsAnswerEvidence(a: A, threads: []const Thread, head: []const u8, login: []const u8, author: []const u8, finding: Finding) !bool {
