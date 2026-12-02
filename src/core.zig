@@ -1564,6 +1564,19 @@ fn repeatsOpening(prior: []const u8, rendered: []const u8) bool {
         (rendered.len == prior.len or (std.mem.endsWith(u8, prior, ".") and rendered[prior.len] == ' '));
 }
 
+fn citesThread(body: []const u8, reference: []const u8) bool {
+    if (reference.len == 0) return false;
+    const delimiters = " \t\r\n()<>[]{}'\"\x60.,;:!?";
+    var offset: usize = 0;
+    while (std.mem.indexOfPos(u8, body, offset, reference)) |start| {
+        const end = start + reference.len;
+        if ((start == 0 or std.mem.indexOfScalar(u8, delimiters, body[start - 1]) != null) and
+            (end == body.len or std.mem.indexOfScalar(u8, delimiters, body[end]) != null)) return true;
+        offset = end;
+    }
+    return false;
+}
+
 fn needsAnswerEvidence(a: A, threads: []const Thread, head: []const u8, login: []const u8, author: []const u8, finding: Finding) !bool {
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(a);
@@ -1572,7 +1585,7 @@ fn needsAnswerEvidence(a: A, threads: []const Thread, head: []const u8, login: [
             !Discussion.rootOnHead(thread, head)) continue;
         const root = ownThreadRoot(thread, login) orelse continue;
         if (Discussion.authorReply(thread, author, true) == null) continue;
-        if (!threadUrl(root.url) or std.mem.indexOf(u8, finding.body, root.url) == null) return true;
+        if (!threadUrl(root.url) or !citesThread(finding.body, root.url)) return true;
         const prior = threadFinding(thread, login) orelse continue;
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
         if (repeatsOpening(prior.body, rendered.items) or repeat_review.paraphrase(prior.body, rendered.items)) return true;
@@ -1589,9 +1602,9 @@ fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: 
         if (@backingInt(finding.severity) < @backingInt(prior.severity)) continue;
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
         if (rendered.items.len > prior.body.len and repeatsOpening(prior.body, rendered.items) and
-            (std.mem.indexOf(u8, finding.body, thread.id) != null or
-                (threadUrl(thread.replies[0].url) and std.mem.indexOf(u8, finding.body, thread.replies[0].url) != null))) return thread.id;
-        if (Discussion.authorReply(thread, author, false) != null and repeat_review.paraphrase(prior.body, rendered.items)) return thread.id;
+            (citesThread(finding.body, thread.id) or
+                (threadUrl(thread.replies[0].url) and citesThread(finding.body, thread.replies[0].url)))) return thread.id;
+        if (Discussion.authorReply(thread, author, true) != null and repeat_review.paraphrase(prior.body, rendered.items)) return thread.id;
     }
     return null;
 }

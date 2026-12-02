@@ -1234,7 +1234,7 @@ test "replied review paraphrases stay on their original threads across heads" {
         } },
         .{ .id = "fixture-thread", .isResolved = false, .isOutdated = false, .diffSide = .RIGHT, .path = fixture, .line = 117, .replies = &.{
             .{ .author = .{ .login = repo.login }, .originalCommit = .{ .oid = changed }, .url = "original-fixture", .body = "**P3.** If setOwner succeeds but balance restoration or impersonation cleanup fails, a rerun sees the deployer as owner and skips the unfinished cleanup. Retry failed cleanup RPCs while the previous owner and balance are still available." },
-            .{ .author = .{ .login = "author" }, .url = "reply-fixture", .body = "Keeping the fixture simple. The suite restores the earlier snapshot and cleanup failures are visible." },
+            .{ .author = .{ .login = "author" }, .url = "reply-fixture", .body = "Keeping the fixture simple. The suite restores the earlier snapshot and cleanup failures are visible. [reply truncated]", .truncated = true },
         } },
     };
     const findings: []const core.Finding = &.{
@@ -1312,6 +1312,8 @@ test "same-head rereview holds the answered 10158 repeat and links the author's 
     };
     var linked = repeated;
     linked.body = "The recovery decision in " ++ root_url ++ " covers a failed session. On a clean shutdown the same spawn can start a new task after cancellation, preventing the supervisor from joining. Check cancellation before spawning recovery.";
+    var wrong_link = linked;
+    wrong_link.body = "The recovery decision in " ++ root_url ++ "4 covers a failed session. On a clean shutdown the same spawn can start a new task after cancellation, preventing the supervisor from joining. Check cancellation before spawning recovery.";
     const root: core.Reply = .{
         .author = .{ .login = repo.login },
         .body = "**P2.** A WebSocket connection failure or disconnect starts RPC indexing even when \\`allow\\_rpc\\_indexing\\_fallback\\` is false because the restart condition accepts an absent fallback task. Gate the restart on \\`allow\\_rpc\\_indexing\\_fallback\\`.",
@@ -1357,6 +1359,7 @@ test "same-head rereview holds the answered 10158 repeat and links the author's 
         .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true },
         .{ .findings = &.{ repeated, unrelated }, .comments = 1, .acknowledged = true, .truncated = true },
         .{ .findings = &.{repeated}, .comments = 0 },
+        .{ .findings = &.{wrong_link}, .comments = 0 },
         .{ .findings = &.{linked}, .comments = 1, .acknowledged = true, .complete = true },
         .{ .findings = &.{repeated}, .comments = 1, .old_head = true, .acknowledged = true, .complete = true },
         .{ .findings = &.{unrelated}, .comments = 1, .complete = true, .already_acknowledged = true },
