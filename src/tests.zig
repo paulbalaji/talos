@@ -1483,6 +1483,58 @@ test "corroborating an open finding on 10123 does not create another inline thre
     try t.expect(std.mem.indexOf(u8, result.body, "1 existing finding still open.") != null);
 }
 
+test "optional observations accompany a posted verdict without creating review threads" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "Consider measuring retry overhead during long backfills.";
+    const second = "The existing timeout intentionally bounds a single candidate.";
+    const third = "Historical and live publication each have a concurrency limit.";
+    const valid: []const core.Finding = &.{.{
+        .severity = .P2,
+        .path = "src/watch.rs",
+        .line = 20,
+        .body = "The cursor skips a height.",
+    }};
+    for ([_]struct {
+        findings: []const core.Finding,
+        approvals: bool,
+        posted: bool,
+        event: core.Event,
+    }{
+        .{ .findings = &.{}, .approvals = false, .posted = false, .event = .COMMENT },
+        .{ .findings = valid, .approvals = true, .posted = true, .event = .COMMENT },
+        .{ .findings = &.{}, .approvals = true, .posted = true, .event = .APPROVE },
+    }) |case| {
+        var configured = repo;
+        configured.approvals = case.approvals;
+        var fake: Fake = .{
+            .a = a,
+            .all_anchors = true,
+            .result = try io.json(a, core.Review{
+                .complete = true,
+                .summary = "Static review.",
+                .findings = case.findings,
+                .observations = &.{ first, first, "Invalid\nsecond line.", second, third, "A fourth observation." },
+                .existing_open_findings = &.{},
+                .non_blocking_threads = &.{},
+            }),
+        };
+        var job: core.Job = .{ .number = 42, .head = head };
+        const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+        try t.expectEqual(case.event, result.event);
+        try t.expectEqual(@as(usize, @intFromBool(case.posted)), fake.posts);
+        const body = if (fake.posted_result) |posted| posted.body else result.body;
+        try t.expectEqual(case.findings.len, result.comments.len);
+        try t.expect(std.mem.indexOf(u8, body, "**Optional observations**") != null);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, body, first));
+        try t.expect(std.mem.indexOf(u8, body, second) != null);
+        try t.expect(std.mem.indexOf(u8, body, third) != null);
+        try t.expect(std.mem.indexOf(u8, body, "Invalid") == null);
+        try t.expect(std.mem.indexOf(u8, body, "A fourth observation.") == null);
+    }
+}
+
 test "multiple reviewers produce one verified review with one comment per anchor" {
     var allocator = std.heap.ArenaAllocator.init(t.allocator);
     defer allocator.deinit();
