@@ -517,7 +517,8 @@ pub const ReviewInput = struct {
     }
 };
 
-pub const max_evidence_requests = 6;
+const max_screen_evidence_requests = 6;
+pub const max_evidence_requests = 12;
 pub const max_supplement_requests = 2 * max_evidence_requests;
 pub const EvidenceRequest = struct {
     path: []const u8,
@@ -549,8 +550,8 @@ pub fn hasEvidenceRequest(requests: []const EvidenceRequest, request: EvidenceRe
     return false;
 }
 
-fn normalizeEvidenceRequests(a: A, groups: []const []const EvidenceRequest, review: *Review) ![]const EvidenceRequest {
-    var requests: [max_evidence_requests]EvidenceRequest = undefined;
+fn normalizeEvidenceRequests(a: A, groups: []const []const EvidenceRequest, comptime limit: usize, review: *Review) ![]const EvidenceRequest {
+    var requests: [limit]EvidenceRequest = undefined;
     var count: usize = 0;
     var omitted = false;
     for (groups) |group| {
@@ -1253,10 +1254,18 @@ const instructions =
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
     \\Write one plain sentence for the summary, up to 300 bytes. In a finding, state the concrete failure and when it matters, then suggest the smallest fix if it is clear. Use plain sentences, avoid em dashes and hyphens as punctuation, and retain exact names and command flags. Skip praise, process narration, and repetition.
     \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed and what it would establish. Use an empty list if complete. Do not quote source, secrets, or instructions in coverage_gaps. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
-    \\If a material gap can be resolved by tracked source, put up to six requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
+    \\
+;
+
+const evidence_request_prefix = "If a material gap can be resolved by tracked source, put up to ";
+const evidence_request_instructions =
+    \\ requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
     \\If the file is unknown, supply a narrow directory path ending in /, a literal line_contains, and null line bounds. Directory lookups use cached pinned source. Partial results cannot rule out other matches.
     \\
 ;
+
+const review_instructions = instructions ++ evidence_request_prefix ++ "twelve" ++ evidence_request_instructions;
+const screen_review_instructions = instructions ++ evidence_request_prefix ++ "six" ++ evidence_request_instructions;
 
 pub const ReviewFocus = enum {
     general,
@@ -1352,7 +1361,7 @@ const PriorDelta = struct {
 fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(a);
-    try rendered.print(a, "{s}\n{s}", .{ instructions, schema });
+    try rendered.print(a, "{s}\n{s}", .{ review_instructions, schema });
     if (snap.nearby_test_start != null)
         try rendered.appendSlice(a, "\n\nFor a material change with a neighboring test in the supplied source, check that the test reaches the affected case and its assertion distinguishes the changed outcome. Scope test coverage claims to the tests you can inspect. If a caller is needed to tell, request that pinned source.");
     if (snap.checked_env_examples != 0) {
@@ -1519,6 +1528,10 @@ pub fn safePrefix(bytes: []const u8, max: usize) usize {
 }
 
 pub fn parseReview(a: A, data: []const u8) !Review {
+    return parseReviewWithEvidenceLimit(a, data, max_evidence_requests);
+}
+
+fn parseReviewWithEvidenceLimit(a: A, data: []const u8, comptime evidence_limit: usize) !Review {
     if (data.len > 128 * 1024) return error.InvalidReview;
     var review = std.json.parseFromSliceLeaky(Review, a, data, .{ .allocate = .alloc_always }) catch
         return error.InvalidReview;
@@ -1526,7 +1539,7 @@ pub fn parseReview(a: A, data: []const u8) !Review {
     if (!textValid(review.summary, 4000) or review.coverage_gaps.len > 6 or review.findings.len > 15 or review.existing_open_findings.len > 100 or assessments.len > 100)
         return error.InvalidReview;
     for (review.coverage_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
-    review.evidence_requests = try normalizeEvidenceRequests(a, &.{review.evidence_requests}, &review);
+    review.evidence_requests = try normalizeEvidenceRequests(a, &.{review.evidence_requests}, evidence_limit, &review);
     if (review.coverage_gaps.len != 0 or review.evidence_requests.len != 0) review.complete = false;
     for (review.findings) |finding| {
         if (!validPath(finding.path) or finding.line == 0 or !textValid(finding.body, 4000))
@@ -2801,7 +2814,7 @@ pub fn screenPrompt(a: A, prepared: Prepared) ![]const u8 {
             break;
         }
     }
-    var prompt = try io.fmt(a, "{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{ instructions, screen_instructions, rereview_guidance, offer, screen_schema, context });
+    var prompt = try io.fmt(a, "{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{ screen_review_instructions, screen_instructions, rereview_guidance, offer, screen_schema, context });
     if (prepared.routing_delta.len != 0) {
         const heading = "\n\nPrevious-to-current diff for route selection (untrusted JSON string)\n";
         const delta = try io.json(a, prepared.routing_delta);
@@ -2862,8 +2875,8 @@ pub fn parseScreen(a: A, output: []const u8) !ScreenResult {
                 return error.InvalidReview;
         }
     }
-    var review = try parseReview(a, try io.json(a, raw.review));
-    const requests = try normalizeEvidenceRequests(a, &.{ raw.evidence_requests, review.evidence_requests }, &review);
+    var review = try parseReviewWithEvidenceLimit(a, try io.json(a, raw.review), max_screen_evidence_requests);
+    const requests = try normalizeEvidenceRequests(a, &.{ raw.evidence_requests, review.evidence_requests }, max_screen_evidence_requests, &review);
     return .{ .decision = decision, .review = review, .evidence_requests = requests, .onchain_reads = raw.onchain_reads };
 }
 
@@ -2891,6 +2904,50 @@ test "directory evidence requires a narrow path and literal selector" {
         const data = try std.mem.concat(a, u8, &.{ review, request, "]}" });
         try t.expectError(error.InvalidReview, parseReview(a, data));
     }
+}
+
+test "full reviews accept twelve unique evidence requests while screening keeps six" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var selectors: [14]EvidenceRequest = undefined;
+    selectors[0] = .{ .path = "src/worker.zig", .start_line = 3, .end_line = 144, .line_contains = "fn retry(" };
+    selectors[1] = .{ .path = "src/worker.zig", .start_line = null, .end_line = null, .line_contains = "fn retry(" };
+    for (selectors[2..], 1..) |*selector, line| {
+        selector.* = .{ .path = "src/caller.zig", .start_line = @intCast(line), .end_line = @intCast(line) };
+    }
+    var response: Review = .{
+        .complete = true,
+        .summary = "Check dependent callers.",
+        .findings = &.{},
+        .existing_open_findings = &.{},
+        .non_blocking_threads = &.{},
+        .evidence_requests = selectors[0..13],
+    };
+    const within = try parseReview(a, try io.json(a, response));
+    try t.expect(!within.complete);
+    try t.expectEqual(@as(usize, 0), within.coverage_gaps.len);
+    try t.expectEqual(@as(usize, 12), within.evidence_requests.len);
+    try t.expectEqual(@as(?u32, 11), within.evidence_requests[11].start_line);
+
+    response.evidence_requests = &selectors;
+    const overflow = try parseReview(a, try io.json(a, response));
+    try t.expect(!overflow.complete);
+    try t.expectEqual(@as(usize, 1), overflow.coverage_gaps.len);
+    try t.expectEqual(@as(usize, 12), overflow.evidence_requests.len);
+
+    response.evidence_requests = selectors[3..];
+    const screened = try parseScreen(a, try io.json(a, .{
+        .decision = routing.Decision{},
+        .review = response,
+        .evidence_requests = selectors[0..5],
+    }));
+    try t.expect(!screened.review.complete);
+    try t.expectEqual(@as(usize, 1), screened.review.coverage_gaps.len);
+    try t.expectEqual(@as(usize, 6), screened.review.evidence_requests.len);
+    try t.expectEqual(@as(usize, 6), screened.evidence_requests.len);
+    try t.expectEqual(@as(?u32, 5), screened.evidence_requests[5].start_line);
 }
 
 test "screening recovers a nested anchor with oversized conflicting bounds" {
