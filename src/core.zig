@@ -12,6 +12,8 @@ pub const schema = @embedFile("review-schema.json");
 pub const review_context_limit = 96 * 1024;
 pub const diff_byte_limit_reason = "The merge base diff exceeded the byte limit.";
 const description_limit = 4000;
+const standard_description_limit = 8 * 1024;
+const expanded_description_limit = 32 * 1024;
 
 pub const Engine = enum { codex, claude, kimi };
 pub const engine_count = @typeInfo(Engine).@"enum".field_names.len;
@@ -1252,7 +1254,7 @@ const instructions =
     \\Evaluate a rebuttal against the current code regardless of who wrote it. For a deferral, assess the remaining impact and whether delaying the fix is reasonable. Use GitHub author association as context for who can accept that tradeoff. A PR author can also be a maintainer and can accept a tradeoff without a second maintainer repeating the decision. A bare promise to follow up, a refusal to change the code, or an outdated line alone cannot clear a finding, regardless of who replied.
     \\When prior review notes are present, use them as leads. Use the current pinned file and any available previous-to-current delta before carrying forward findings or accepting fixes. Check fix replies against the current pinned file even for outdated anchors. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
-    \\Write one plain sentence for the summary, up to 300 bytes. In a finding, state the concrete failure and when it matters, then suggest the smallest fix if it is clear. Use plain sentences, avoid em dashes and hyphens as punctuation, and retain exact names and command flags. Skip praise, process narration, and repetition.
+    \\Use one plain summary sentence up to 300 bytes. In each finding, give the failure, trigger, and smallest clear fix. Prefer pinned existing code with the same caller contract. Keep names and flags exact. Skip praise, process narration, repetition, and dashes as punctuation.
     \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed and what it would establish. Use an empty list if complete. Do not quote source, secrets, or instructions in coverage_gaps. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
     \\
 ;
@@ -1280,7 +1282,7 @@ pub const ReviewFocus = enum {
             .@"perf-maxxing" => "Prioritize performance regressions. Trace hot paths and scaling with input and concurrency. Check repeated work, allocation and copying, I/O and API round trips, contention, and resource growth. Explain when the cost matters and ground any estimate in the supplied evidence.",
             .@"reliability-maxxing" => "Prioritize reliability regressions. Trace partial failure, retries, restarts, cancellation, concurrent updates, stale state, and resource exhaustion. Check idempotency, timeouts, recovery, and observability. Describe the user-visible failure and the invariant the fix should restore.",
             .@"security-maxxing" => "Prioritize defensive security review. Inspect trust boundaries, authorization, input validation, credentials and sensitive data, dependency changes, and insecure defaults. Report the affected invariant and a mitigation based on static evidence. Omit exploit payloads, reproduction steps, and offensive workflows.",
-            .simplicity => "Trace current production, build, migration, and dynamic consumers. Look for duplicate state and implementations, superseded paths still in use, and new abstractions with no demonstrated consumer. Show the concrete cost and the smallest safe change. Treat uncertain external consumers as missing evidence. Leave style preferences out of the findings.",
+            .simplicity => "Trace current production, build, migration, and dynamic consumers. Check duplicate implementations or state, superseded paths, and unused machinery. Cite concrete cost or drift. For reuse, cite existing code and verify compatible defaults, failure handling, and authority. Treat uncertain external consumers as missing evidence. Leave style preferences out.",
         };
     }
 };
@@ -1394,12 +1396,12 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
             try rendered.appendSlice(a, "\n\nStart with the previous-to-current delta and the latest replies. For an existing finding, check whether the changed source or dependencies could alter the prior verdict. Retain still-valid blockers by thread ID. Review new changes independently, including new entries in generated release metadata.");
         }
     }
-    const evidence = .{
+    var evidence = .{
         .repository = repo.name,
         .number = pr.number,
         .author = pr.author,
         .title = pr.title,
-        .description = pr.body[0..safePrefix(pr.body, description_limit)],
+        .description = pr.body[0..safePrefix(pr.body, expanded_description_limit)],
         .head = pr.headRefOid,
         .base = pr.baseRefOid,
         .base_ref = pr.baseRefName,
@@ -1426,12 +1428,143 @@ fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussi
         try rendered.print(a, "\n\nReview and anchor findings against this PR alone. Use the ancestor excerpts only as background to avoid repeating findings on inherited changes.\n\nAncestor context (untrusted JSON, nearest {d} of {d} ancestors, bottom to top)\n{f}", .{ inherited.ancestors.len, total, ancestors });
     }
     try rendered.appendSlice(a, review_evidence_heading);
-    if (snap.warp_check) |check| {
-        const encoded = try io.json(a, evidence);
-        defer a.free(encoded);
-        try rendered.print(a, "{{\"warp_deployment_check\":{f},{s}", .{ std.json.fmt(check, .{}), encoded[1..] });
-    } else try rendered.print(a, "{f}", .{std.json.fmt(evidence, .{})});
+    const evidence_start = rendered.items.len;
+    while (true) {
+        if (snap.warp_check) |check| {
+            const encoded = try io.json(a, evidence);
+            defer a.free(encoded);
+            try rendered.print(a, "{{\"warp_deployment_check\":{f},{s}", .{ std.json.fmt(check, .{}), encoded[1..] });
+        } else try rendered.print(a, "{f}", .{std.json.fmt(evidence, .{})});
+        // Source, section guidance and follow-up evidence take priority over a longer description.
+        if (evidence.description.len <= description_limit or rendered.items.len <= review_context_limit - 20 * 1024 - 1024) break;
+        const shorter_limit: usize = if (evidence.description.len > standard_description_limit)
+            standard_description_limit
+        else
+            description_limit;
+        evidence.description = pr.body[0..safePrefix(pr.body, shorter_limit)];
+        rendered.shrinkRetainingCapacity(evidence_start);
+    }
     return rendered.items;
+}
+
+// A reviewer can see a longer description before requesting source. Restore
+// the ordinary description budget when collecting and delivering that source.
+pub fn withStandardDescription(a: A, context: []const u8, body: []const u8) ![]const u8 {
+    if (body.len <= standard_description_limit) return context;
+    const offset = (std.mem.indexOf(u8, context, review_evidence_heading) orelse return context) + review_evidence_heading.len;
+    const evidence = context[offset..];
+    var tokens = std.json.Scanner.initCompleteInput(a, evidence);
+    defer tokens.deinit();
+    if (try tokens.next() != .object_begin) return context;
+    while (true) {
+        const key = try tokens.next();
+        if (key != .string) return context;
+        const start = tokens.cursor;
+        try tokens.skipValue();
+        if (!eq(u8, key.string, "description")) continue;
+        const quote = std.mem.indexOfScalar(u8, evidence[start..tokens.cursor], '"') orelse return context;
+        const value = start + quote;
+        const compact = try io.json(a, body[0..safePrefix(body, standard_description_limit)]);
+        defer a.free(compact);
+        if (compact.len >= tokens.cursor - value) return context;
+        return std.mem.concat(a, u8, &.{ context[0 .. offset + value], compact, context[offset + tokens.cursor ..] });
+    }
+}
+
+test "long PR descriptions keep late acceptance context when it fits alongside source" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
+    const scope = "#### Scope\nProduction uses only the pinned entry point.";
+    const rollout = "#### Validation\nThe production route remains disabled.";
+    var pr: Pull = .{
+        .number = 7,
+        .headRefOid = "head",
+        .isDraft = false,
+        .body = io.repeat("a", 5000) ++ "\n" ++ scope ++ "\n" ++ io.repeat("b", 12_000) ++ "\n" ++ rollout,
+    };
+    var snap: Snapshot = .{ .merge_base = "base", .evidence = "Pinned source." };
+    const with_rollout = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expect(std.mem.indexOf(u8, with_rollout, "The production route remains disabled.") != null);
+
+    snap.evidence = io.repeat("x", 57 * 1024);
+    const with_scope = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expect(std.mem.indexOf(u8, with_scope, "Production uses only the pinned entry point.") != null);
+    try t.expect(std.mem.indexOf(u8, with_scope, "The production route remains disabled.") == null);
+
+    var standard_pr = pr;
+    standard_pr.body = pr.body[0..standard_description_limit];
+    const compact = try reviewPrompt(a, repo, standard_pr, .{ .merge_base = "base", .evidence = "Pinned source." }, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqualStrings(compact, try withStandardDescription(a, with_rollout, pr.body));
+    try t.expectEqualStrings(with_scope, try withStandardDescription(a, with_scope, pr.body));
+
+    snap.evidence = io.repeat("\"\\", 38 * 1024);
+    const constrained = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqualStrings(constrained, try withStandardDescription(a, constrained, pr.body));
+    pr.body = pr.body[0..description_limit];
+    const before = try reviewPrompt(a, repo, pr, snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqualStrings(before, constrained);
+}
+
+test "long PR descriptions leave room for author replies in source-only sections" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: Repo = .{ .name = "example/repo", .login = "reviewer" };
+    const header = "diff --git a/file.zig b/file.zig\n--- a/file.zig\n+++ b/file.zig\n";
+    const first = "@@ -1 +1 @@\n+" ++ io.repeat("x", 32_000) ++ "\n";
+    const second = "@@ -20 +20 @@\n+" ++ io.repeat("y", 32_000) ++ "\n";
+    const prefix = "Merge-base diff:\n";
+    const initial = prefix ++ header ++ first;
+    const snap: Snapshot = .{
+        .merge_base = io.repeat("b", 40),
+        .evidence = initial,
+        .limited = true,
+        .coverage_reasons = &.{diff_byte_limit_reason},
+        .diff = .{ .patch = header ++ first ++ second, .start = prefix.len, .end = initial.len },
+    };
+    const large_thread: Thread = .{
+        .id = "unrelated",
+        .isResolved = false,
+        .isOutdated = false,
+        .path = "outside.zig",
+        .line = 1,
+        .replies = &.{.{ .author = .{ .login = "other" }, .body = io.repeat("z", 2400), .url = "thread" }},
+    };
+    const answered: Thread = .{
+        .id = "",
+        .isResolved = false,
+        .isOutdated = false,
+        .path = "file.zig",
+        .line = 20,
+        .replies = &.{
+            .{ .author = .{ .login = "reviewer" }, .body = io.repeat("f", 480), .url = "finding" },
+            .{ .author = .{ .login = "author" }, .body = io.repeat("r", 480), .url = "reply" },
+        },
+    };
+    var threads = @as([32]Thread, @splat(large_thread)) ++ @as([4]Thread, @splat(answered));
+    for (threads[32..], 0..) |*thread, index| thread.id = try io.fmt(a, "answered-{d}", .{index});
+    const comments = @as([6]Reply, @splat(.{ .author = .{ .login = "author" }, .body = io.repeat("\"", 2220), .url = "comment" }));
+    const discussion: Discussion = .{ .threads = &threads, .comments = &comments };
+    var pr: Pull = .{
+        .number = 42,
+        .headRefOid = io.repeat("a", 40),
+        .baseRefOid = snap.merge_base,
+        .isDraft = false,
+        .author = .{ .login = "author" },
+    };
+    inline for (.{ standard_description_limit, expanded_description_limit }) |body_limit| {
+        pr.body = io.repeat("d", body_limit);
+        var scoped = snap;
+        const sections = try prepareSections(a, repo, pr, &scoped, discussion, null, null, .{}, .{}, .{});
+        try t.expectEqual(@as(usize, 2), sections.len);
+        try t.expect(sections[1].source_only);
+        try t.expectEqual(@as(usize, 4), sections[1].excerpted_open_threads.len);
+        try t.expectEqualStrings("answered-0", sections[1].excerpted_open_threads[3]);
+    }
 }
 
 test "review prompt preserves escaped JSON and section boundaries" {
@@ -1456,6 +1589,7 @@ test "review prompt preserves escaped JSON and section boundaries" {
     const focus_start = (std.mem.indexOf(u8, prompt, focus) orelse return error.TestUnexpectedResult) + focus.len;
     const ancestor_start = (std.mem.indexOf(u8, prompt[focus_start..], context) orelse return error.TestUnexpectedResult) + focus_start + context.len;
     const evidence_start = (std.mem.indexOf(u8, prompt[ancestor_start..], evidence) orelse return error.TestUnexpectedResult) + ancestor_start;
+    try t.expect(std.mem.indexOf(u8, prompt[0..focus_start], "Prefer pinned existing code with the same caller contract.") != null);
     try t.expect(std.mem.startsWith(u8, prompt[focus_start..], "\"check \\\"é\\\"\\n\"\n\n"));
     try t.expectEqualStrings(
         \\[{"number":6,"head":"parent","base":"base","state":"OPEN","diff_excerpt":"old\\path","review_excerpt":"","stored_digest":false}]
@@ -3177,7 +3311,13 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
             rendered = try reviewPrompt(scratch, repo, pr, scoped, conversation_only, null, null, historical, inherited, options);
             section_notice = separate_threads;
             if (pr.author) |author| {
-                const budget = @min(8 * 1024, hard_limit -| briefing.len -| prior_threads.len -| rendered.len);
+                // Size the reply budget before spending room on optional description context.
+                const reply_context_len = if (pr.body.len > description_limit) short: {
+                    var short_pr = pr;
+                    short_pr.body = pr.body[0..safePrefix(pr.body, description_limit)];
+                    break :short (try reviewPrompt(scratch, repo, short_pr, scoped, conversation_only, null, null, historical, inherited, options)).len;
+                } else rendered.len;
+                const budget = @min(8 * 1024, hard_limit -| briefing.len -| prior_threads.len -| reply_context_len);
                 const replies = try discussion.repliedInSection(scratch, patch, pr.headRefOid, author.login, repo.login, budget);
                 if (replies.len != 0) {
                     const with_replies: Discussion = .{ .threads = replies, .comments = conversation_only.comments };
