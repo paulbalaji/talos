@@ -70,6 +70,12 @@ const Assessment = struct {
     same_root_as: ?u32,
 };
 const Judgments = struct { summary: []const u8, assessments: []const Assessment };
+const CheckedClaim = struct {
+    finding: Finding,
+    strongest_severity: @FieldType(Finding, "severity"),
+    assessment: ?Assessment = null,
+    source_backed: bool = false,
+};
 
 pub const Synthesis = struct { results: []const core.ReviewerResult, summary: []const u8 };
 
@@ -221,17 +227,36 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
     var count: usize = 0;
     for (results) |result| count += result.review.findings.len;
     if (judgments.assessments.len != count or (count == 0 and !use_provider_summary)) return error.InvalidSynthesis;
-    const assessments = try a.alloc(?Assessment, count);
-    @memset(assessments, null);
+    const claims = try a.alloc(CheckedClaim, count);
+    var index: usize = 0;
+    for (results) |result| {
+        for (result.review.findings) |finding| {
+            claims[index] = .{ .finding = finding, .strongest_severity = finding.severity };
+            index += 1;
+        }
+    }
     for (judgments.assessments) |assessment| {
         // The reason is never rendered. The response size already bounds it.
-        if (assessment.claim >= count or assessments[assessment.claim] != null or !validText(assessment.reason, output.len))
+        if (assessment.claim >= count or claims[assessment.claim].assessment != null or !validText(assessment.reason, output.len))
             return error.InvalidSynthesis;
         if (assessment.disposition == .unresolved and assessment.source_quote != null) return error.InvalidSynthesis;
         if (assessment.same_root_as) |root| {
             if (assessment.disposition != .duplicate or root >= count + retained.len or root == assessment.claim) return error.InvalidSynthesis;
         } else if (assessment.disposition == .duplicate) return error.InvalidSynthesis;
-        assessments[assessment.claim] = assessment;
+        claims[assessment.claim].assessment = assessment;
+        claims[assessment.claim].source_backed = assessment.disposition != .unresolved and sourceBacked(assessment, source, additional);
+    }
+    // A duplicate decision establishes root identity, not that the original
+    // wording of the duplicate has been independently verified.
+    for (claims) |entry| {
+        if (!entry.source_backed) continue;
+        const root = entry.assessment.?.same_root_as orelse continue;
+        if (root >= count) continue;
+        const primary = &claims[root];
+        if (primary.assessment.?.disposition != .verified or !primary.source_backed) continue;
+        if (io.eq(u8, entry.finding.body, primary.finding.body) and
+            @backingInt(entry.finding.severity) < @backingInt(primary.strongest_severity))
+            primary.strongest_severity = entry.finding.severity;
     }
 
     var unresolved: usize = 0;
@@ -241,22 +266,25 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
         var findings: std.ArrayList(Finding) = .empty;
         var open = result.review.existing_open_findings;
         for (result.review.findings) |finding| {
-            const assessment = assessments[claim].?;
+            const entry = claims[claim];
+            const assessment = entry.assessment.?;
             claim += 1;
             if (assessment.disposition == .unresolved) {
                 unresolved += 1;
                 continue;
             }
-            if (!sourceBacked(assessment, source, additional)) {
+            if (!entry.source_backed) {
                 if (!use_provider_summary) return error.InvalidSynthesis;
                 unresolved += 1;
                 continue;
             }
             if (assessment.same_root_as) |root| {
                 if (root < count) {
-                    const primary = assessments[root].?;
-                    if (primary.disposition != .verified or !sourceBacked(primary, source, additional)) {
+                    const primary = claims[root];
+                    if (primary.assessment.?.disposition != .verified or !primary.source_backed) {
                         if (!use_provider_summary) return error.InvalidSynthesis;
+                        unresolved += 1;
+                    } else if (finding.moreSevereThan(primary.finding) and !io.eq(u8, finding.body, primary.finding.body)) {
                         unresolved += 1;
                     }
                 } else {
@@ -269,7 +297,11 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
                     }
                 }
             }
-            if (assessment.disposition == .verified) try findings.append(a, finding);
+            if (assessment.disposition == .verified) {
+                var verified = finding;
+                verified.severity = entry.strongest_severity;
+                try findings.append(a, verified);
+            }
         }
         result.review.findings = try findings.toOwnedSlice(a);
         result.review.existing_open_findings = open;
@@ -459,6 +491,38 @@ test "discussion synthesis keeps one copy of a retained finding and preserves di
     discussion.review.findings = &.{another_line};
     earlier.review.findings = &.{original};
     try t.expectEqual(@as(usize, 0), (try synthesisInput(a, source, &.{discussion}, &.{earlier}, null)).retained.len);
+}
+
+test "synthesis keeps the verified anchor and strongest severity of identical claims" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const primary: Finding = .{ .severity = .P3, .path = "runner.zig", .line = 12, .body = "The default path can lose the queued item." };
+    const stronger: Finding = .{ .severity = .P1, .path = "queue.zig", .line = 31, .body = primary.body };
+    const unrelated: Finding = .{ .severity = .P2, .path = "queue.zig", .line = 31, .body = "The retry discards the original error." };
+    const unsupported: Finding = .{ .severity = .P0, .path = "queue.zig", .line = 31, .body = "Unproven impact." };
+    const changed_claim: Finding = .{ .severity = .P0, .path = "queue.zig", .line = 31, .body = "The default path can lose the queued item and every committed job in storage." };
+    const results: []const core.ReviewerResult = &.{
+        .{ .engine = .claude, .review = .{ .complete = true, .summary = "", .findings = &.{ primary, unrelated }, .existing_open_findings = &.{} } },
+        .{ .engine = .codex, .review = .{ .complete = true, .summary = "", .findings = &.{ stronger, unsupported, changed_claim }, .existing_open_findings = &.{} } },
+    };
+    const source = "return pending.pop();\nreturn error.RetryFailed;";
+    const output =
+        \\{"summary":"One queue-loss root and an independent error-handling issue.","assessments":[
+        \\{"claim":2,"disposition":"duplicate","reason":"Same queue loss.","source_quote":"pending.pop()","same_root_as":0},
+        \\{"claim":3,"disposition":"duplicate","reason":"Additional severity is unproven.","source_quote":"line absent from source","same_root_as":0},
+        \\{"claim":4,"disposition":"duplicate","reason":"Same dequeue line, but the claimed impact is different.","source_quote":"pending.pop()","same_root_as":0},
+        \\{"claim":1,"disposition":"verified","reason":"Retry loses the cause.","source_quote":"return error.RetryFailed","same_root_as":null},
+        \\{"claim":0,"disposition":"verified","reason":"Pops without committing.","source_quote":"pending.pop()","same_root_as":null}]}
+    ;
+    const checked = try verify(a, output, results, source, "", &.{});
+    var escalated = primary;
+    escalated.severity = stronger.severity;
+    try t.expectEqualSlices(Finding, &.{ escalated, unrelated }, checked.results[0].review.findings);
+    try t.expectEqual(@as(usize, 0), checked.results[1].review.findings.len);
+    try t.expect(!checked.results[1].review.complete);
+    try t.expectEqualStrings("The pinned source could not resolve 2 candidate findings.", checked.summary);
 }
 
 test "an author-replied thread absorbs a rewording and keeps distinct claims at its anchor" {
