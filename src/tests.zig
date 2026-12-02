@@ -1492,7 +1492,8 @@ test "optional observations accompany a posted verdict without creating review t
     const a = arena.allocator();
     const first = "Consider measuring retry overhead during long backfills.";
     const second = "The existing timeout intentionally bounds a single candidate.";
-    const third = "Historical and live publication each have a concurrency limit.";
+    const existing = "Historical and live publication each have a concurrency limit.";
+    const third = existing ++ " Measuring backend queue depth would clarify their combined cost.";
     const valid: []const core.Finding = &.{.{
         .severity = .P2,
         .path = "src/watch.rs",
@@ -1547,6 +1548,31 @@ test "optional observations accompany a posted verdict without creating review t
         try t.expect(std.mem.indexOf(u8, body, "Invalid") == null);
         try t.expect(std.mem.indexOf(u8, body, "A fourth observation.") == null);
     }
+    var fake = Fake{
+        .a = a,
+        .all_anchors = true,
+        .discussion = &.{.{
+            .id = "older-comment",
+            .path = "src/watch.rs",
+            .line = 20,
+            .diffSide = .RIGHT,
+            .isResolved = true,
+            .isOutdated = false,
+            .replies = &.{.{ .author = .{ .login = repo.login }, .body = "**P3.** " ++ existing, .url = "previous" }},
+        }},
+        .result = try io.json(a, core.Review{
+            .complete = true,
+            .summary = "Static review.",
+            .findings = &.{},
+            .observations = &.{ existing, third },
+            .existing_open_findings = &.{},
+            .non_blocking_threads = &.{},
+        }),
+    };
+    var job: core.Job = .{ .number = 42, .head = head };
+    const result = (try core.run(a, &fake, repo, &job, .scheduled)).?;
+    try t.expect(std.mem.indexOf(u8, result.body, third) != null);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, result.body, existing));
 }
 
 test "multiple reviewers produce one verified review with one comment per anchor" {

@@ -1991,7 +1991,7 @@ fn renderObservations(a: A, results: []const ReviewerResult, threads: []const Th
             try reviewProse(a, &rendered, note);
             for (threads) |thread| {
                 const prior = threadFinding(thread, login) orelse continue;
-                if (repeatsOpening(prior.body, rendered.items)) continue :next_note;
+                if (eq(u8, prior.body, rendered.items)) continue :next_note;
             }
             for (results) |source| {
                 for (source.review.findings) |finding| {
