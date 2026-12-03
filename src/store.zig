@@ -363,16 +363,16 @@ fn loadState(db: sqlite.Db, a: A) !State {
 
 fn saveState(db: sqlite.Db, state: *const State) !void {
     try validate(state.*);
-    const a = std.heap.page_allocator;
+    var json: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer json.deinit();
     const settings: StateSettings = .{
         .version = state.version,
         .default_engines = state.default_engines,
         .queue_budget = state.queue_budget,
         .followups = state.followups,
     };
-    const encoded = try io.json(a, settings);
-    defer a.free(encoded);
-    try db.setSetting(state_key, encoded);
+    std.json.Stringify.value(settings, .{}, &json.writer) catch return error.OutOfMemory;
+    try db.setSetting(state_key, json.written());
 
     // Preserve queue order and remove only missing keys. Unchanged rows are
     // not rewritten, even when the coordinator saves a full in-memory view.
@@ -398,14 +398,14 @@ fn saveState(db: sqlite.Db, state: *const State) !void {
         try live_repo.run(.{entry.repo.name});
         var repo = entry;
         repo.jobs = &.{};
-        const payload = try io.json(a, repo);
-        defer a.free(payload);
-        try repo_stmt.run(.{ entry.repo.name, index, payload });
+        json.clearRetainingCapacity();
+        std.json.Stringify.value(repo, .{}, &json.writer) catch return error.OutOfMemory;
+        try repo_stmt.run(.{ entry.repo.name, index, json.written() });
         for (entry.jobs, 0..) |job, position| {
             try live_job.run(.{ entry.repo.name, job.number, job.head });
-            const data = try io.json(a, job);
-            defer a.free(data);
-            try job_stmt.run(.{ entry.repo.name, job.number, job.head, position, data });
+            json.clearRetainingCapacity();
+            std.json.Stringify.value(job, .{}, &json.writer) catch return error.OutOfMemory;
+            try job_stmt.run(.{ entry.repo.name, job.number, job.head, position, json.written() });
         }
     }
     try db.exec(
