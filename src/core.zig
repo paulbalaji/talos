@@ -3287,15 +3287,17 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
         }
         const first = sections.items.len == 0;
         const patch = part.patch;
-        const diff = try std.mem.concat(scratch, u8, &.{ "Merge-base diff:\n", patch });
+        const diff_heading = "Merge-base diff:\n";
+        var patch_start = if (first) large.start else diff_heading.len;
         scoped.evidence = if (first)
             try std.mem.concat(scratch, u8, &.{ snap.evidence[0..large.start], patch, snap.evidence[large.end..] })
         else
-            diff;
+            try std.mem.concat(scratch, u8, &.{ diff_heading, patch });
         var section_discussion = discussion;
         var rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         if (first and briefing.len + rendered.len > limit) {
-            scoped.evidence = try std.mem.concat(scratch, u8, &.{ snap.thread_evidence, diff });
+            patch_start = snap.thread_evidence.len + diff_heading.len;
+            scoped.evidence = try std.mem.concat(scratch, u8, &.{ snap.thread_evidence, diff_heading, patch });
             rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
         if (briefing.len + rendered.len > limit) {
@@ -3304,7 +3306,8 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
             rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
         if (first and snap.thread_evidence.len != 0 and briefing.len + rendered.len > limit) {
-            scoped.evidence = diff;
+            patch_start = diff_heading.len;
+            scoped.evidence = try std.mem.concat(scratch, u8, &.{ diff_heading, patch });
             rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
         // A standalone hunk can use some of the supplemental budget. Its
@@ -3347,10 +3350,11 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
         // Keep the original first section and its surrounding snapshot evidence.
         splitter.target_bytes = target_bytes;
         has_thread_section = has_thread_section or section_notice.len == 0;
+        const evidence = try a.dupe(u8, scoped.evidence);
         try sections.append(a, .{
-            .evidence = try a.dupe(u8, scoped.evidence),
+            .evidence = evidence,
             .context = try std.mem.concat(a, u8, &.{ briefing, section_notice, rendered }),
-            .patch = try a.dupe(u8, patch),
+            .patch = evidence[patch_start..][0..patch.len],
             .units = part.units,
             .source_only = section_notice.len != 0,
             .excerpted_open_threads = excerpted_open_threads.items,
@@ -3438,6 +3442,41 @@ test "a large hunk that fits the rendered prompt counts toward coverage" {
     try t.expectEqual(@as(usize, 2), sections.len);
     try t.expectEqualStrings(header ++ last, sections[1].patch);
     try t.expect(!snap.limited);
+}
+
+test "section patch slices follow first-section evidence fallbacks" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n";
+    const first = "@@ -1 +1 @@\n+" ++ io.repeat("x", 32_000) ++ "\n";
+    const last = "@@ -3 +3 @@\n+" ++ io.repeat("y", 32_000) ++ "\n";
+    const diff_heading = "Merge-base diff:\n";
+    const initial = diff_heading ++ header ++ first;
+    const evidence = initial ++ "\nOver-budget optional source\n" ++ io.repeat("s", 46_000);
+    const snap: Snapshot = .{
+        .merge_base = io.repeat("b", 40),
+        .evidence = evidence,
+        .diff = .{ .patch = header ++ first ++ last, .start = diff_heading.len, .end = initial.len },
+        .thread_evidence = "Pinned thread anchor\n",
+    };
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = snap.merge_base, .isDraft = false };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    var scoped = snap;
+    const threaded = try prepareSections(a, repo, pr, &scoped, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), threaded.len);
+    try t.expectEqualStrings("Pinned thread anchor\n" ++ initial, threaded[0].evidence);
+    try t.expectEqualStrings(header ++ first, threaded[0].patch);
+    try t.expectEqualStrings(header ++ last, threaded[1].patch);
+
+    scoped = snap;
+    scoped.thread_evidence = io.repeat("t", 46_000);
+    const diff_only = try prepareSections(a, repo, pr, &scoped, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), diff_only.len);
+    try t.expectEqualStrings(initial, diff_only[0].evidence);
+    try t.expectEqualStrings(header ++ first, diff_only[0].patch);
+    try t.expectEqualStrings(header ++ last, diff_only[1].patch);
 }
 
 test "a section that fails rendering leaves the next section its slot and initial evidence" {
