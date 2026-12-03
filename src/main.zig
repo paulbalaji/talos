@@ -607,19 +607,39 @@ const ReviewWorker = struct {
         return digest;
     }
 
-    fn rebind(self: *ReviewWorker, a: A, state: *store.State) !bool {
-        const entry = state.find(self.adapter.repo.name) orelse return false;
-        if (entry.isIgnored(self.prepared.pr.number)) return false;
+    const RebindRejection = enum {
+        repository_missing,
+        ignored,
+        job_missing,
+        head_changed,
+        repository_config_changed,
+        job_changed,
+    };
+
+    fn rebind(self: *ReviewWorker, a: A, state: *store.State) !?RebindRejection {
+        const entry = state.find(self.adapter.repo.name) orelse return .repository_missing;
+        if (entry.isIgnored(self.prepared.pr.number)) return .ignored;
+        var head_changed = false;
         for (entry.jobs) |*job| {
-            if (job.number != self.prepared.pr.number or !eq(u8, job.head, self.prepared.pr.headRefOid)) continue;
-            if (!eq(u8, &self.job_key, &(try jobKey(a, entry.repo, job.*)))) return false;
+            if (job.number != self.prepared.pr.number) continue;
+            if (!eq(u8, job.head, self.prepared.pr.headRefOid)) {
+                head_changed = true;
+                continue;
+            }
+            if (!eq(u8, &self.job_key, &(try jobKey(a, entry.repo, job.*)))) {
+                const before = try io.json(a, self.adapter.repo);
+                defer a.free(before);
+                const after = try io.json(a, entry.repo);
+                defer a.free(after);
+                return if (eq(u8, before, after)) .job_changed else .repository_config_changed;
+            }
             self.job = job;
             self.adapter.entry = entry;
             self.adapter.state = state;
             self.adapter.db.a = a;
-            return true;
+            return null;
         }
-        return false;
+        return if (head_changed) .head_changed else .job_missing;
     }
 
     fn publicationBlocked(self: *const ReviewWorker, budget: queue.Budget) bool {
@@ -1545,7 +1565,15 @@ const Main = struct {
                 };
                 state.queue_budget.noteFailure(io.timestamp(), err);
             }
-            if (!try work.rebind(self.a, state)) continue;
+            if (try work.rebind(self.a, state)) |reason| {
+                if (work.counts.reviewer_starts != 0) {
+                    std.log.warn("discarded review worker for {s}#{d} at {s} ({s}, {d} reviewer starts)", .{
+                        work.adapter.repo.name, work.prepared.pr.number,     work.prepared.pr.headRefOid,
+                        @tagName(reason),       work.counts.reviewer_starts,
+                    });
+                }
+                continue;
+            }
             self.finishJob(state, work) catch |err| switch (err) {
                 error.ReviewerBusy, error.ReviewerCoolingDown, error.ProviderBudgetReached => {},
                 error.ReviewTargetClosed => {
@@ -1853,7 +1881,15 @@ const Main = struct {
         if (saved) |prior| {
             if (same_source or (prior_checkpoint == null and eq(u8, &prior.fingerprint, &fingerprint))) {
                 progress = prior;
-            } else job.route_progress = null;
+            } else {
+                prior.logDiscard(repo.name, job.number, prepared.pr.headRefOid, prepared.pr.baseRefOid, if (prior_checkpoint == null)
+                    .review_input_changed
+                else if (checkpoint == null)
+                    .section_plan_removed
+                else
+                    .section_source_changed);
+                job.route_progress = null;
+            }
         }
         progress.base = .fromPull(prepared.pr);
         if (same_source) {
@@ -3255,10 +3291,63 @@ test "an in-flight review binds to the reloaded job and discards a superseded jo
     var reloaded = [_]core.Job{ original, .{ .number = 43, .head = head } };
     var entries = [_]core.Entry{.{ .repo = repo, .jobs = &reloaded }};
     var state: store.State = .{ .entries = &entries };
-    try t.expect(try work.rebind(a, &state));
+    try t.expectEqual(@as(?ReviewWorker.RebindRejection, null), try work.rebind(a, &state));
     try t.expect(work.job == &reloaded[0]);
     reloaded[0].options.focus = .simplicity;
-    try t.expect(!try work.rebind(a, &state));
+    try t.expectEqual(.job_changed, (try work.rebind(a, &state)).?);
+    entries[0].repo.interval += 1;
+    try t.expectEqual(.repository_config_changed, (try work.rebind(a, &state)).?);
+    reloaded[0].head = io.repeat("b", 40);
+    try t.expectEqual(.head_changed, (try work.rebind(a, &state)).?);
+    entries[0].jobs = reloaded[1..];
+    try t.expectEqual(.job_missing, (try work.rebind(a, &state)).?);
+    state.entries = &.{};
+    try t.expectEqual(.repository_missing, (try work.rebind(a, &state)).?);
+}
+
+test "stack pin refresh can supersede a worker on the same child head" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: core.Repo = .{ .name = "example/review", .login = "reviewer" };
+    var parent: stack.Pin = .{
+        .number = 41,
+        .headRefOid = io.repeat("a", 40),
+        .baseRefOid = io.repeat("b", 40),
+        .headRefName = "parent",
+        .baseRefName = "main",
+        .headRepository = .{ .nameWithOwner = repo.name },
+        .state = .OPEN,
+        .isDraft = false,
+    };
+    var child = parent;
+    child.number = 42;
+    child.headRefOid = io.repeat("c", 40);
+    child.baseRefOid = parent.headRefOid;
+    child.headRefName = "child";
+    child.baseRefName = parent.headRefName;
+
+    var entries = [_]core.Entry{.{ .repo = repo }};
+    const entry = &entries[0];
+    const pulls = [_]core.Pull{ parent.pull(), child.pull() };
+    try entry.discover(a, &pulls, false);
+    try stack.autogroup(entry, a, &pulls);
+    entry.jobs[0].phase = .complete;
+    entry.jobs[0].receipt = 7;
+    const job = &entry.jobs[1];
+    job.route_progress = .{ .fingerprint = @splat(1), .sections = .{ .index = 1 } };
+    var state: store.State = .{ .entries = &entries };
+    var work: ReviewWorker = .{ .job = job, .batch = undefined };
+    work.adapter.repo = repo;
+    work.prepared.pr = child.pull();
+    work.job_key = try ReviewWorker.jobKey(a, repo, job.*);
+
+    parent.baseRefOid = io.repeat("d", 40);
+    try stack.refresh(entry, a, &.{ parent, child });
+    try t.expectEqualStrings(child.headRefOid, job.head);
+    try t.expect(job.route_progress == null);
+    try t.expectEqual(.job_changed, (try work.rebind(a, &state)).?);
 }
 
 test "same-source review keeps checkpoints after bot threads and queues a focused pass for human input" {
@@ -3733,7 +3822,7 @@ test "a worker admitted before an ignore cannot finish or post its review" {
     worker.prepared.pr.number = 42;
     worker.prepared.pr.headRefOid = head;
     worker.job_key = try ReviewWorker.jobKey(a, repo, jobs[0]);
-    try t.expect(!try worker.rebind(a, &state));
+    try t.expectEqual(.ignored, (try worker.rebind(a, &state)).?);
 
     worker.adapter.entry = &entries[0];
     try t.expectError(error.IgnoredPullRequest, worker.adapter.post(42, undefined));
