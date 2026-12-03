@@ -582,11 +582,11 @@ pub const Client = struct {
     }
 
     const thread_query =
-        \\query($owner: String!, $name: String!, $number: Int!, $cursor: String, $includeDescription: Boolean!) {
+        \\query($owner: String!, $name: String!, $number: Int!, $cursor: String, $includeDescription: Boolean!, $includeConversation: Boolean!) {
         \\  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
         \\    title @include(if: $includeDescription)
         \\    body @include(if: $includeDescription)
-        \\    comments(first: 50) { pageInfo { hasNextPage endCursor }
+        \\    comments(first: 50) @include(if: $includeConversation) { pageInfo { hasNextPage endCursor }
         \\      nodes { author { login kind: __typename } body url updatedAt association: authorAssociation }
         \\    }
         \\    reviewThreads(first: 50, after: $cursor) { pageInfo { hasNextPage endCursor }
@@ -715,11 +715,13 @@ pub const Client = struct {
         var comments: []const core.Reply = &.{};
         var cursor: ?[]const u8 = null;
         while (true) {
-            const description = if (observed != null and cursor == null) "includeDescription=true" else "includeDescription=false";
-            const query_fields = fields ++ [_][]const u8{ "-F", description };
+            const first_page = cursor == null;
+            const description = if (observed != null and first_page) "includeDescription=true" else "includeDescription=false";
+            const conversation_field = if (first_page) "includeConversation=true" else "includeConversation=false";
+            const query_fields = fields ++ [_][]const u8{ "-F", description, "-F", conversation_field };
             const data = try self.graph(Data, thread_query, &query_fields, cursor);
             const pr_data = data.repository.pullRequest;
-            if (cursor == null) {
+            if (first_page) {
                 if (observed) |target| {
                     target.title = pr_data.title orelse return error.GitHubThreadsFailed;
                     target.body = pr_data.body orelse return error.GitHubThreadsFailed;
