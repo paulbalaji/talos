@@ -191,11 +191,13 @@ const Fake = struct {
         if (self.db) |db| try db.save(self.state.?);
     }
 
-    pub fn saveResult(self: *Fake, _: u32, result: core.Result) !void {
+    pub fn saveResultAndState(self: *Fake, number: u32, result: core.Result) !void {
+        if (self.db) |db| return db.saveResultAndState(repo.name, number, result, self.state.?);
         self.saved_result = result;
     }
 
-    pub fn confirmResult(self: *Fake, _: u32, commit: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
+    pub fn confirmResultAndState(self: *Fake, number: u32, commit: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
+        if (self.db) |db| return db.confirmResultAndState(repo.name, number, commit, followup_id, event, id, self.state.?);
         if (self.saved_result) |*result| {
             try t.expectEqualStrings(commit, result.commit_id);
             try t.expectEqualStrings(followup_id, result.followupId());
@@ -1915,12 +1917,11 @@ test "restart reconciles an ambiguous post or failed readback without sending a 
     var allocator = std.heap.ArenaAllocator.init(t.allocator);
     defer allocator.deinit();
     const a = allocator.allocator();
-    const dir_path = try io.temp(a);
-    defer std.Io.Dir.cwd().deleteTree(io.system(), dir_path) catch {};
-    var db = try store.Store.open(a, dir_path);
-    defer db.dir.close(io.system());
-
     for ([_]bool{ true, false }) |lose_response| {
+        const dir_path = try io.temp(a);
+        defer std.Io.Dir.cwd().deleteTree(io.system(), dir_path) catch {};
+        const db = try store.Store.open(a, dir_path);
+        defer db.dir.close(io.system());
         var entry = core.Entry{ .repo = repo };
         try entry.queue(a, fixture_pull, null);
         var state: store.State = .{};
@@ -1942,9 +1943,14 @@ test "restart reconciles an ambiguous post or failed readback without sending a 
         const job = &restart.entries[0].jobs[0];
         try t.expectEqual(.uncertain, job.phase);
         try t.expectEqual(if (lose_response) @as(?u64, null) else 55, job.receipt);
+        const pending = (try db.loadResult(repo.name, job.number)).?.explanation.?;
+        try t.expectEqual(.pending, pending.publication);
         _ = try core.run(a, &remote, repo, job, .scheduled);
         try t.expectEqual(@as(usize, 1), remote.posts);
         try t.expectEqual(.complete, (try db.load()).entries[0].jobs[0].phase);
+        const verified = (try db.loadResult(repo.name, job.number)).?.explanation.?;
+        try t.expectEqual(.verified, verified.publication);
+        try t.expectEqual(@as(?u64, 55), verified.github_review_id);
     }
 }
 

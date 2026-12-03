@@ -218,7 +218,7 @@ pub const Store = struct {
         return readResultRow(db, self.a, repo, number);
     }
 
-    pub fn result(self: Store, repo: []const u8, number: u32, candidate: core.Result) !void {
+    fn result(self: Store, repo: []const u8, number: u32, candidate: core.Result) !void {
         const db = try self.connect();
         defer db.close();
         try db.beginWrite();
@@ -240,7 +240,7 @@ pub const Store = struct {
         try db.commit();
     }
 
-    pub fn confirmResult(self: Store, repo: []const u8, number: u32, head: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
+    fn confirmResult(self: Store, repo: []const u8, number: u32, head: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
         const db = try self.connect();
         defer db.close();
         try db.beginWrite();

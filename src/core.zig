@@ -2594,19 +2594,8 @@ fn completeJob(a: A, adapter: anytype, repo: Repo, job: *Job, candidate: Job, id
     }
     if (pending_event) |event| {
         const followup_id = try followupId(a, job.*) orelse "";
-        if (@hasDecl(std.meta.Child(@TypeOf(adapter)), "confirmResultAndState")) {
-            return adapter.confirmResultAndState(job.number, job.head, followup_id, event, id);
-        }
-        try adapter.confirmResult(job.number, job.head, followup_id, event, id);
+        return adapter.confirmResultAndState(job.number, job.head, followup_id, event, id);
     }
-    try adapter.persist();
-}
-
-fn saveResultAndState(adapter: anytype, number: u32, candidate: Result) !void {
-    if (@hasDecl(std.meta.Child(@TypeOf(adapter)), "saveResultAndState")) {
-        return adapter.saveResultAndState(number, candidate);
-    }
-    try adapter.saveResult(number, candidate);
     try adapter.persist();
 }
 
@@ -4212,7 +4201,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
             }
             job.expected_inline = anchors;
         }
-        try saveResultAndState(adapter, job.number, saved);
+        try adapter.saveResultAndState(job.number, saved);
         committed = true;
         const id = try adapter.post(pr.number, public);
         job.receipt = id;
@@ -4228,7 +4217,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.outcome = "saved local review";
     job.phase = .complete;
     job.last_failure = null;
-    try saveResultAndState(adapter, job.number, saved);
+    try adapter.saveResultAndState(job.number, saved);
     committed = true;
     return saved;
 }
