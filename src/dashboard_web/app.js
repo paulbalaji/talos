@@ -772,7 +772,7 @@ function renderHistory() {
     stateUnavailable ? "History unavailable. Retrying…" : "Loading saved verdicts…";
   update("history", ordered.length ? ordered : [empty], () => {
     replace(byId("history-results"), renderTable(["Pull request", "Verdict", "Depth", "Coverage", ["Saved", "time-cell"]], ordered.map((item) => [
-      reviewKey(item, item.head), historyVerdict(item), humanize(item.route) || "—",
+      reviewKey(item, item.head, true, null, gitHubLink(item.repo, item.number)), historyVerdict(item), humanize(item.route) || "—",
       item.complete === true ? "Complete" : item.complete === false ? "Limited" : "—", date(item.at),
     ]), empty));
   });
