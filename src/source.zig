@@ -359,7 +359,7 @@ pub const Git = struct {
             var scraper_bytes: usize = @min(scraper_context_limit, remaining);
             const budget = scraper_bytes;
             for (scraperEvidenceRequests(files, patch)) |request| {
-                _ = self.appendExcerpt(path, pr.headRefOid, request, null, &evidence, &scraper_bytes) catch |err| switch (err) {
+                _ = self.appendExcerpt(path, pr.headRefOid, request, &evidence, &scraper_bytes) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => continue,
                 };
@@ -743,7 +743,7 @@ pub const Git = struct {
             .{ .path = "rust/main/helm/hyperlane-agent/templates/scraper-proxy-deployment.yaml", .start_line = 1, .end_line = 90 },
         };
         for (deployment_sources) |request| {
-            _ = self.appendExcerpt(path, head, request, null, evidence, &excerpt_bytes) catch |err| switch (err) {
+            _ = self.appendExcerpt(path, head, request, evidence, &excerpt_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => continue,
             };
@@ -1027,28 +1027,40 @@ pub const Git = struct {
     }
 
     fn appendThreadExcerpts(self: Git, cache_path: []const u8, head: []const u8, files: []const github.File, threads: []const core.Thread, diff_complete: bool, evidence: *std.ArrayList(u8), remaining: *usize) !usize {
-        var seen: [max_thread_excerpts]struct { path: []const u8, line: ?u32 } = undefined;
+        var seen: [max_thread_excerpts]struct { path: []const u8, line: ?u32, text: ?[]const u8 = null } = undefined;
         var attempted: usize = 0;
         var missing: usize = 0;
         var thread_remaining: usize = @min(thread_context_limit, remaining.*);
         for (threads) |thread| {
             if (thread.isResolved or thread.isOutdated or thread.diffSide != .RIGHT) continue;
             const line = thread.line orelse continue;
+            var cached: ?[]const u8 = null;
             const duplicate = for (seen[0..attempted]) |target| {
-                if (target.line == line and eq(u8, target.path, thread.path)) break true;
+                if (!eq(u8, target.path, thread.path)) continue;
+                if (target.line == line) break true;
+                cached = cached orelse target.text;
             } else false;
             if (duplicate) continue;
             if (line != 0 and attempted < seen.len and thread_remaining > thread.path.len + 160 and
                 core.validPath(thread.path) and !sensitive(thread.path))
             {
-                seen[attempted] = .{ .path = thread.path, .line = line };
+                const attempt = &seen[attempted];
+                attempt.* = .{ .path = thread.path, .line = line };
                 attempted += 1;
                 const budget: usize = @min(thread_remaining, thread_excerpt_limit);
                 var left: usize = budget;
                 const request: core.EvidenceRequest = .{ .path = thread.path, .start_line = @max(1, line -| 8), .end_line = line +| 8 };
-                const complete = self.appendExcerpt(cache_path, head, request, line, evidence, &left) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => false,
+                const complete = render: {
+                    // Share validated text at the pinned head. Each anchor still gets its own window and byte budget.
+                    const blob = cached orelse self.pinnedFileText(cache_path, head, thread.path, excerpt_source_limit) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => break :render false,
+                    };
+                    attempt.text = blob;
+                    break :render self.appendTextExcerpt(request, blob, line, evidence, &left) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => false,
+                    };
                 };
                 thread_remaining -= budget - left;
                 remaining.* -= budget - left;
@@ -1062,15 +1074,18 @@ pub const Git = struct {
         for (threads) |thread| {
             if (attempted == seen.len or thread_remaining <= 160) break;
             if (thread.isResolved or (!thread.isOutdated and thread.line != null) or core.Discussion.automatedThread(thread)) continue;
+            var cached: ?[]const u8 = null;
             const duplicate = for (seen[0..attempted]) |target| {
-                if (target.line == null and eq(u8, target.path, thread.path)) break true;
+                if (!eq(u8, target.path, thread.path)) continue;
+                if (target.line == null) break true;
+                cached = cached orelse target.text;
             } else false;
             if (duplicate) continue;
             seen[attempted] = .{ .path = thread.path, .line = null };
             attempted += 1;
             const budget = @min(thread_remaining, thread_excerpt_limit);
             var left: usize = budget;
-            if (try self.appendSmallEvidence(cache_path, head, thread.path, null, evidence, &left)) {
+            if (try self.appendSmallEvidence(cache_path, head, thread.path, if (cached) |blob| blob else null, evidence, &left)) {
                 thread_remaining -= budget - left;
                 remaining.* -= budget - left;
             }
@@ -1284,7 +1299,7 @@ pub const Git = struct {
             } else if (cached_read) |read| result: {
                 const blob = read catch |err| break :result err;
                 break :result self.appendTextExcerpt(request, blob, null, &evidence, &remaining);
-            } else exact_git.appendExcerpt(cache_path, head, request, null, &evidence, &remaining);
+            } else exact_git.appendExcerpt(cache_path, head, request, &evidence, &remaining);
             if (result) |complete| {
                 requests_incomplete = requests_incomplete or !complete;
                 if (directory_coverage != .complete) {
@@ -1517,11 +1532,11 @@ pub const Git = struct {
         return true;
     }
 
-    fn appendExcerpt(self: Git, cache_path: []const u8, head: []const u8, request: core.EvidenceRequest, anchor_line: ?u32, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
+    fn appendExcerpt(self: Git, cache_path: []const u8, head: []const u8, request: core.EvidenceRequest, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
         if (!core.validPath(request.path) or sensitive(request.path)) return error.DisallowedExcerptPath;
         if (remaining.* <= request.path.len + 160) return error.ExcerptBudget;
         const blob = try self.pinnedFileText(cache_path, head, request.path, excerpt_source_limit);
-        return self.appendTextExcerpt(request, blob, anchor_line, evidence, remaining);
+        return self.appendTextExcerpt(request, blob, null, evidence, remaining);
     }
 
     fn appendTextExcerpt(self: Git, request: core.EvidenceRequest, blob: []const u8, anchor_line: ?u32, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
@@ -2681,7 +2696,28 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, evidence.items, "active anchor"));
     try t.expect(std.mem.indexOf(u8, evidence.items, "DO NOT PRESENT") == null);
     try t.expectError(error.ExcerptTooLarge, git.pinnedBlob(path, docs_blob));
+
+    const trace_file = "thread-excerpts.trace";
+    try env.put("GIT_TRACE", try std.fs.path.join(a, &.{ path, trace_file }));
+    var first = current;
+    first.path = docs;
+    first.line = 10;
+    var second = first;
+    second.line = 50;
     evidence.clearRetainingCapacity();
+    remaining = 560;
+    try t.expectEqual(@as(usize, 1), try git.appendThreadExcerpts(path, new_head, &files, &.{ first, second }, false, &evidence, &remaining));
+    const expected = "\nPinned head file #doc.md, lines 2-18:\n" ++ io.repeat("large docs\n", 17).* ++
+        "\n\nPinned head file #doc.md, lines 42-56 (excerpt clipped by budget):\n" ++ io.repeat("large docs\n", 15).* ++ "\n";
+    try t.expectEqualStrings(expected, evidence.items);
+    try t.expectEqual(560 - expected.len, remaining);
+    const trace = try io.readFile(dir, a, trace_file, 64 * 1024);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "built-in: git ls-tree"));
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "built-in: git cat-file"));
+    _ = env.swapRemove("GIT_TRACE");
+
+    evidence.clearRetainingCapacity();
+    remaining = context_limit;
     var outdated = current;
     outdated.isOutdated = true;
     outdated.path = "change.zig";
@@ -2694,7 +2730,7 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
         .path = docs,
         .start_line = 20000,
         .end_line = 20000,
-    }, null, &evidence, &remaining));
+    }, &evidence, &remaining));
     try t.expect(std.mem.indexOf(u8, evidence.items, "lines 20000-20000:\nlarge docs\n") != null);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, evidence.items, "large docs"));
 }
