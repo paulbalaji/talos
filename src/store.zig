@@ -153,6 +153,14 @@ pub const Store = struct {
         return state;
     }
 
+    pub fn loadFollowups(self: Store) ![]const followup.Job {
+        const db = try self.connect();
+        defer db.close();
+        const settings = (try loadSettings(db, self.a)) orelse return &.{};
+        if (settings.version != 1) return error.UnsupportedStateVersion;
+        return settings.followups;
+    }
+
     pub fn save(self: Store, state: *const State) !void {
         const db = try self.connect();
         defer db.close();
@@ -332,10 +340,14 @@ fn validate(state: State) !void {
     try state.queue_budget.validate(state.entries);
 }
 
-fn loadState(db: sqlite.Db, a: A) !State {
-    const raw = (try db.setting(a, state_key)) orelse return .{};
+fn loadSettings(db: sqlite.Db, a: A) !?StateSettings {
+    const raw = (try db.setting(a, state_key)) orelse return null;
     defer a.free(raw);
-    const settings = try io.parse(a, StateSettings, raw);
+    return try io.parse(a, StateSettings, raw);
+}
+
+fn loadState(db: sqlite.Db, a: A) !State {
+    const settings = (try loadSettings(db, a)) orelse return .{};
     var entries: std.ArrayList(core.Entry) = .empty;
     const repos = try db.prepare("SELECT name, payload FROM repository ORDER BY position");
     defer repos.close();

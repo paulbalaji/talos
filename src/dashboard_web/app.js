@@ -49,6 +49,9 @@ const labelNames = {
 
 let view = "queue";
 let snapshot = null;
+let historySnapshot = null;
+let historyTruncated = false;
+let followupsSnapshot = null;
 let stateUnavailable = false;
 let queueRenderVersion = 0;
 let stateRequest = null;
@@ -354,7 +357,7 @@ function chooseStage(job, now) {
   if (job.wait === "receipt_exhausted") {
     return { title: "Publication unconfirmed", tone: "warning", detail: "Retries exhausted" };
   }
-  if (job.wait === "paused" || stage === "Paused" || snapshot?.repos?.some((repo) => sameRepo(repo.name, job.repo) && repo.paused)) {
+  if (job.wait === "paused" || stage === "Paused") {
     return { title: "Paused", tone: "warning" };
   }
   const eligible = job.eligible_at ?? job.next_at;
@@ -779,8 +782,8 @@ function renderHistory() {
 }
 
 function renderFollowups() {
-  const rows = list(snapshot?.followups);
-  const empty = snapshot ? "No tracked follow-ups." : stateUnavailable ? "Follow-ups unavailable. Retrying…" : "Loading follow-ups…";
+  const rows = list(followupsSnapshot);
+  const empty = followupsSnapshot ? "No tracked follow-ups." : stateUnavailable ? "Follow-ups unavailable. Retrying…" : "Loading follow-ups…";
   update("followups", rows.length ? rows : [empty], () => {
     replace(byId("followup-results"), renderTable(["Source", "Follow-up PR", "State"], rows.map((row) => {
       const source = element("a", null, `${row.repo} #${row.source_pr}`);
@@ -1243,7 +1246,7 @@ function renderDetail(data, target) {
   const job = data.job;
   const result = reviewVerdict(data.result, target);
   const top = element("div", "detail-heading");
-  const jobsLabel = job ? phaseLabel(chooseStage(job, snapshot?.at || Math.floor(Date.now() / 1000))) :
+  const jobsLabel = job ? phaseLabel(chooseStage(job, Math.floor(Date.now() / 1000))) :
     element("span", "minor", data.tracked ? "Tracked" : "No queue entry");
   const link = gitHubLink(target.repo, target.number, result?.explanation?.github_review_id ?? target.reviewId);
   top.append(jobsLabel);
@@ -1540,7 +1543,7 @@ async function queueReview(event) {
     note(message, queued.message || `Queued ${description} in ${payload.repo}.`);
     input.value = "";
     syncTarget();
-    await refreshState();
+    if (view === "queue") await refreshState();
   } catch (error) {
     note(message, error.message, "error");
     if (wholeStack && error.status === 409) syncTarget(true);
@@ -1551,39 +1554,37 @@ async function queueReview(event) {
   }
 }
 
-let historySnapshot = null;
-let historyTruncated = false;
-
 function refreshState() {
-  const wantsHistory = view === "history";
-  if (stateRequest?.history === wantsHistory) return stateRequest.promise;
-  const flight = { history: wantsHistory, promise: null };
+  if (stateRequest?.view === view) return stateRequest.promise;
+  const flight = { view, promise: null };
   stateRequest = flight;
   syncRefreshIndicator();
-  const path = wantsHistory ? "/api/state?history=1" : "/api/state";
+  const path = view === "queue" ? "/api/state" : `/api/${view}`;
   flight.promise = request(path).then((data) => {
-    if (stateRequest !== flight) return;
-    const animateQueue = snapshot !== null;
-    snapshot = data;
+    if (stateRequest !== flight || view !== flight.view) return;
     stateUnavailable = false;
-    if (wantsHistory) {
-      historySnapshot = list(data.history);
-      historyTruncated = data.history_truncated === true;
-    }
     setConnection(true);
     if (view === "queue") {
-      renderQueue({ animate: animateQueue });
+      const animate = snapshot !== null;
+      snapshot = data;
+      renderQueue({ animate });
       renderRepos();
+    } else if (view === "history") {
+      historySnapshot = list(data.rows);
+      historyTruncated = data.truncated === true;
+      renderHistory();
+    } else {
+      followupsSnapshot = list(data);
+      renderFollowups();
     }
-    if (view === "history") renderHistory();
-    if (view === "followups") renderFollowups();
   }).catch(() => {
-    if (stateRequest !== flight) return;
+    if (stateRequest !== flight || view !== flight.view) return;
     stateUnavailable = true;
-    setConnection(false, snapshot ? "Connection lost. Showing the last saved dashboard state." : "Talos could not be reached. Retrying shortly.");
-    if (view === "queue" && !snapshot) renderQueue();
-    if (view === "history" && !historySnapshot) renderHistory();
-    if (view === "followups" && !snapshot) renderFollowups();
+    const saved = view === "queue" ? snapshot : view === "history" ? historySnapshot : followupsSnapshot;
+    setConnection(false, saved ? "Connection lost. Showing the last saved dashboard state." : "Talos could not be reached. Retrying shortly.");
+    if (view === "queue" && !saved) renderQueue();
+    if (view === "history" && !saved) renderHistory();
+    if (view === "followups" && !saved) renderFollowups();
   }).finally(() => {
     if (stateRequest === flight) {
       stateRequest = null;
@@ -1603,11 +1604,13 @@ function refreshMetrics() {
   request(`/api/metrics?days=${days}`).then((data) => {
     if (metricsRequest !== flight || view !== "usage") return;
     metricsSnapshot = data;
+    setConnection(true);
     if (data.truncated) note(byId("metrics-notice"), "This range exceeds the history query limit. Choose a shorter range or use the Talos CLI to query an older period.");
     else note(byId("metrics-notice"), "");
     renderMetrics();
   }).catch((error) => {
     if (metricsRequest !== flight || view !== "usage") return;
+    setConnection(false, metricsSnapshot ? "Connection lost. Showing the last saved usage." : "Talos could not be reached. Retrying shortly.");
     note(byId("metrics-notice"), error.message);
   }).finally(() => {
     if (metricsRequest === flight) {
@@ -1620,8 +1623,8 @@ function refreshMetrics() {
 function poll() {
   clearTimeout(pollTimer);
   if (document.hidden) return;
-  refreshState();
   if (view === "usage") refreshMetrics();
+  else refreshState();
   refreshDetail();
   const interval = view === "usage" ? 20000 : view === "history" ? 12000 : 6000;
   pollTimer = setTimeout(poll, detailSelection ? Math.min(interval, 6000) : interval);

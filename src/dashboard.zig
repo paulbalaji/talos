@@ -8,7 +8,7 @@ const eq = std.ascii.eqlIgnoreCase;
 pub const default_port: u16 = 8749;
 
 pub const Request = struct {
-    route: enum { state, metrics, review, queue, queue_target },
+    route: enum { state, history, followups, metrics, review, queue, queue_target },
     query: []const u8,
     body: []const u8,
 };
@@ -120,6 +120,8 @@ const destinations = std.StaticStringMap(Destination).initComptime(.{
     .{ "/fonts/doto-talos.woff2", .doto },
     .{ "/fonts/LICENSE.txt", .font_licenses },
     .{ "/api/state", Destination{ .api = .state } },
+    .{ "/api/history", Destination{ .api = .history } },
+    .{ "/api/followups", Destination{ .api = .followups } },
     .{ "/api/metrics", Destination{ .api = .metrics } },
     .{ "/api/review", Destination{ .api = .review } },
     .{ "/api/queue", Destination{ .api = .queue } },
@@ -362,6 +364,10 @@ test "dashboard routes same-origin reads and queue requests" {
     const request = try parseHead("GET /api/review?repo=owner%2Frepo&number=4 HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts);
     try t.expectEqual(.review, request.destination.api);
     try t.expectEqualStrings("repo=owner%2Frepo&number=4", request.query);
+    const history = try parseHead("GET /api/history HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts);
+    try t.expectEqual(.history, history.destination.api);
+    const followups = try parseHead("GET /api/followups HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts);
+    try t.expectEqual(.followups, followups.destination.api);
     const queue = try parseHead("POST /api/queue HTTP/1.1\r\n" ++ queue_headers ++ "Content-Length: 15\r\n\r\n", test_hosts);
     try t.expectEqual(.queue, queue.destination.api);
     try t.expectEqual(@as(usize, 15), queue.body_len);
