@@ -405,14 +405,6 @@ const Adapter = struct {
         try self.db.save(self.state);
     }
 
-    pub fn saveResult(self: *Adapter, number: u32, result: core.Result) !void {
-        try self.db.result(self.repo.name, number, result);
-    }
-
-    pub fn confirmResult(self: *Adapter, number: u32, head: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
-        try self.db.confirmResult(self.repo.name, number, head, followup_id, event, id);
-    }
-
     pub fn saveResultAndState(self: *Adapter, number: u32, candidate: core.Result) !void {
         return self.db.saveResultAndState(self.repo.name, number, candidate, self.state);
     }
