@@ -3555,7 +3555,7 @@ test "an unavailable GitHub identity does not delay the next scan past the repo 
     try std.testing.expectEqual(core.delay(7), Main.scanRetryDelay(entry, error.GitHubRateLimited));
 }
 
-test "thread queries set the description flag on every page" {
+test "thread queries fetch the conversation once for discovery and direct reviews" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -3566,15 +3566,22 @@ test "thread queries set the description flag on every page" {
     try writeExecutable(scratch.dir, "gh",
         \\#!/bin/sh
         \\case " $* " in
-        \\  *" cursor=next "*) include=false; page='"hasNextPage":false,"endCursor":null' ;;
-        \\  *) include=$TALOS_EXPECT_DESCRIPTION; page='"hasNextPage":true,"endCursor":"next"' ;;
+        \\  *" cursor=next "*) include=false; conversation=false; page='"hasNextPage":false,"endCursor":null' ;;
+        \\  *) include=$TALOS_EXPECT_DESCRIPTION; conversation=true; page='"hasNextPage":true,"endCursor":"next"' ;;
         \\esac
         \\case " $* " in
-        \\  *" includeDescription=$include "*) ;;
+        \\  *" includeDescription=$include "*" includeConversation=$conversation "*) ;;
+        \\  *) exit 1 ;;
+        \\esac
+        \\case " $* " in
+        \\  *'comments(first: 50) @include(if: $includeConversation)'*) ;;
         \\  *) exit 1 ;;
         \\esac
         \\details=
-        \\if [ "$include" = true ]; then details='"title":"Updated title","body":"Full description",'; fi
+        \\if [ "$conversation" = true ]; then
+        \\  details='"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"author":null,"body":"Top-level comment","url":""}]},'
+        \\fi
+        \\if [ "$include" = true ]; then details=$details'"title":"Updated title","body":"Full description",'; fi
         \\printf '{"data":{"repository":{"pullRequest":{%s"reviewThreads":{"pageInfo":{%s},"nodes":[]}}}}}' "$details" "$page"
     );
     var env = std.process.Environ.Map.init(a);
@@ -3586,8 +3593,10 @@ test "thread queries set the description flag on every page" {
         .repo = "example/repo",
         .calls = &calls,
     };
-    _ = try client.discussion(7);
+    const direct = try client.discussion(7);
     try t.expectEqual(@as(u32, 2), calls);
+    try t.expectEqual(@as(usize, 1), direct.comments.len);
+    try t.expectEqualStrings("Top-level comment", direct.comments[0].body);
 
     try env.put("TALOS_EXPECT_DESCRIPTION", "true");
     var observed: core.Pull = .{
@@ -3597,8 +3606,9 @@ test "thread queries set the description flag on every page" {
         .title = "Initial title",
         .isDraft = false,
     };
-    _ = try client.discoveryDiscussion(&observed);
+    const discovery = try client.discoveryDiscussion(&observed);
     try t.expectEqual(@as(u32, 4), calls);
+    try t.expectEqualStrings(try io.json(a, direct), try io.json(a, discovery));
     try t.expectEqualStrings("Updated title", observed.title);
     try t.expectEqualStrings("Full description", observed.body);
 }
