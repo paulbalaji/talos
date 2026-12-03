@@ -56,11 +56,9 @@ jobs:
           key: zig-build-v1-${{ matrix.os }}-${{ steps.zig.outputs.image_version }}-${{ matrix.zig_sha256 }}-${{ hashFiles('build.zig', 'build.zig.zon', 'src/**') }}
       - name: Check formatting
         run: zig fmt --check build.zig src
-      - name: Run tests
-        run: zig build test -Doptimize=safe --test-timeout 60s --summary all
-      - name: Build
+      - name: Build and test
         run: |
-          zig build -Doptimize=safe
+          zig build test install -Doptimize=safe --test-timeout 60s --summary all
           zig-out/bin/talos --help
 
   conventions:
