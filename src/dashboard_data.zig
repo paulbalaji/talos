@@ -5,6 +5,7 @@ const queue = @import("queue.zig");
 const stack = @import("stack.zig");
 const store = @import("store.zig");
 const telemetry = @import("telemetry.zig");
+const followup = @import("followup.zig");
 const usage = @import("usage.zig");
 
 const A = io.A;
@@ -587,6 +588,36 @@ const FollowupRow = struct {
     paused: bool,
 };
 
+fn historyPage(a: A, db: store.Store, now: i64) !History {
+    const history = try getHistory(a, db, now - detail_days * day_seconds, now);
+    return .{
+        .rows = history.rows[0..@min(history.rows.len, history_limit)],
+        .truncated = history.truncated or history.rows.len > history_limit,
+    };
+}
+
+pub fn historyJson(a: A, db: store.Store, now: i64) ![]const u8 {
+    return io.json(a, try historyPage(a, db, now));
+}
+
+fn followupRows(a: A, followups: []const followup.Job) ![]const FollowupRow {
+    const rows = try a.alloc(FollowupRow, followups.len);
+    for (rows, followups) |*row, job| row.* = .{
+        .repo = job.source.repo,
+        .source_pr = job.source.pr,
+        .source_url = try job.source.url(a),
+        .draft = job.pr,
+        .stage = @tagName(job.stage),
+        .note = job.note,
+        .paused = job.paused,
+    };
+    return rows;
+}
+
+pub fn followupsJson(a: A, db: store.Store) ![]const u8 {
+    return io.json(a, try followupRows(a, try db.loadFollowups()));
+}
+
 pub fn stateJson(a: A, db: store.Store, include_history: bool, now: i64) ![]const u8 {
     const state = try db.load();
     const ledger = try usage.load(a, db.dir, now);
@@ -645,25 +676,15 @@ pub fn stateJson(a: A, db: store.Store, include_history: bool, now: i64) ![]cons
             try stacks.append(a, .{ .repo = entry.repo.name, .number = item.native_number, .name = item.name, .members = members });
         }
     }
-    const history = if (include_history) try getHistory(a, db, now - detail_days * day_seconds, now) else History{};
-    const followups = try a.alloc(FollowupRow, state.followups.len);
-    for (followups, state.followups) |*row, job| row.* = .{
-        .repo = job.source.repo,
-        .source_pr = job.source.pr,
-        .source_url = try job.source.url(a),
-        .draft = job.pr,
-        .stage = @tagName(job.stage),
-        .note = job.note,
-        .paused = job.paused,
-    };
+    const history = if (include_history) try historyPage(a, db, now) else History{};
     return io.json(a, .{
         .at = now,
         .repos = repos.items,
         .jobs = jobs.items,
         .stacks = stacks.items,
-        .followups = followups,
-        .history = history.rows[0..@min(history.rows.len, history_limit)],
-        .history_truncated = history.truncated or history.rows.len > history_limit,
+        .followups = try followupRows(a, state.followups),
+        .history = history.rows,
+        .history_truncated = history.truncated,
     });
 }
 
@@ -1251,6 +1272,8 @@ test "history retains imported verdicts without telemetry records" {
         try t.expectEqual(if (first) core.Event.COMMENT else .APPROVE, row.event);
     }
     try t.expect(history.rows[0].number != history.rows[1].number);
+    const page = try io.parse(a, History, try historyJson(a, db, now));
+    try t.expectEqualDeep(history, page);
 }
 
 test "queue reflects case-insensitive repository pauses and resumes" {
@@ -1283,4 +1306,35 @@ test "queue reflects case-insensitive repository pauses and resumes" {
     const resumed = try io.parse(a, State, try stateJson(a, db, false, now));
     try t.expect(!resumed.repos[0].paused);
     try t.expectEqual(@as(?JobWait, null), resumed.jobs[0].wait);
+}
+
+test "follow-up projection preserves the queue snapshot rows" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
+    var db = try store.Store.open(a, root);
+    defer db.dir.close(io.system());
+
+    try t.expectEqualStrings("[]", try followupsJson(a, db));
+    var saved = [_]followup.Job{.{
+        .source = .{ .repo = "example/repo", .pr = 7, .comment = 42 },
+        .login = "reviewer",
+        .thread = "thread-42",
+        .path = "build.zig",
+        .base = "main",
+        .pr = 8,
+        .stage = .merged,
+        .note = "Merged on GitHub.",
+    }};
+    try db.save(&.{ .followups = &saved });
+    const now = io.timestamp();
+    const state = try io.parse(a, struct { followups: []const FollowupRow }, try stateJson(a, db, false, now));
+    const followups = try io.parse(a, []const FollowupRow, try followupsJson(a, db));
+    try t.expectEqualDeep(state.followups, followups);
+    try t.expectEqual(@as(usize, 1), followups.len);
+    try t.expectEqualStrings("https://github.com/example/repo/pull/7#discussion_r42", followups[0].source_url);
+    try t.expectEqualStrings("merged", followups[0].stage);
 }

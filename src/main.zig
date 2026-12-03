@@ -2505,6 +2505,14 @@ const Main = struct {
                 if (query.repo != null or query.number != null or query.days != null) return error.InvalidDashboardQuery;
                 return dashboard_data.stateJson(self.a, self.db, query.history orelse false, now);
             },
+            .history => {
+                if (request.query.len != 0) return error.InvalidDashboardQuery;
+                return dashboard_data.historyJson(self.a, self.db, now);
+            },
+            .followups => {
+                if (request.query.len != 0) return error.InvalidDashboardQuery;
+                return dashboard_data.followupsJson(self.a, self.db);
+            },
             .metrics => {
                 if (query.repo != null or query.number != null or query.history != null) return error.InvalidDashboardQuery;
                 return dashboard_data.metricsJson(self.a, self.db, query.days orelse 30, 0, now);
