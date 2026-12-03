@@ -1057,7 +1057,10 @@ pub const Entry = struct {
                             checkpoint.semantic_source != null and eq(u8, previous.ref, base.?.ref)
                         else
                             false;
-                        if (!previous.same(base.?) and !could_reuse) current.route_progress = null;
+                        if (!previous.same(base.?) and !could_reuse) {
+                            progress.logDiscard(self.repo.name, job.number, job.head, base.?.oid, .discovery_base_changed);
+                            current.route_progress = null;
+                        }
                     }
                 }
             }
@@ -2720,6 +2723,20 @@ pub const RouteProgress = struct {
     review_ms: u64 = 0,
     all_models: bool = false,
     sections: SectionProgress = .{},
+
+    pub fn logDiscard(self: RouteProgress, repo: []const u8, number: u32, head: []const u8, new_base: []const u8, reason: enum {
+        review_input_changed,
+        section_plan_removed,
+        section_source_changed,
+        discovery_base_changed,
+        stack_pin_changed,
+    }) void {
+        if (self.sections.index == 0 and self.sections.pending.len == 0 and self.results.len == 0 and self.screen_result == null) return;
+        std.log.warn("reset review checkpoint for {s}#{d} at {s} ({s}, {d} completed sections, {d} pending sections, base {s} to {s})", .{
+            repo,                                          number,   head, @tagName(reason), self.sections.index, self.sections.pending.len,
+            if (self.base) |base| base.oid else "unknown", new_base,
+        });
+    }
 
     pub fn requiredReviewers(self: RouteProgress, repo: Repo, decision: routing.Decision) usize {
         if (self.all_models) return repo.providerCount();

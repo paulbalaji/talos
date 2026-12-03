@@ -574,10 +574,16 @@ pub fn queueNative(entry: *core.Entry, a: io.A, group: NativeGroup, options: ?co
 
 fn refreshJob(entry: *core.Entry, a: io.A, pin: Pin, automatic: bool) !void {
     if (!pin.reviewable() or entry.ignoresPull(pin.pull())) return;
-    if (matchingJob(entry.jobs, pin)) |job| {
+    const previous = matchingJob(entry.jobs, pin);
+    if (previous) |job| {
         if (job.phase == .uncertain) return;
     } else if (automatic) return;
+    const saved = if (previous) |job| job.route_progress else null;
     try entry.queue(a, pin.pull(), null);
+    if (saved) |progress| {
+        if (matchingJob(entry.jobs, pin).?.route_progress == null)
+            progress.logDiscard(entry.repo.name, pin.number, pin.headRefOid, pin.baseRefOid, .stack_pin_changed);
+    }
 }
 
 const fixture_repo = core.Repo{ .name = "example/repo", .login = "author" };
