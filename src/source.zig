@@ -1263,6 +1263,12 @@ pub const Git = struct {
             };
             const full = if (group.count() > 1 and !tried_whole.isSet(index)) full: {
                 tried_whole.setUnion(group);
+                if (cached_read) |read| {
+                    if (read) |blob| {
+                        if (try exact_git.appendCombinedRanges(request.path, blob, bounded, group, &evidence, &remaining))
+                            break :full true;
+                    } else |_| {}
+                }
                 break :full try exact_git.appendSmallEvidence(cache_path, head, request.path, cached_read, &evidence, &remaining);
             } else false;
             if (full) {
@@ -1460,6 +1466,38 @@ pub const Git = struct {
         }
         if (batch.len != 0) return error.InvalidGitBatch;
         return directory;
+    }
+
+    fn appendCombinedRanges(self: Git, path: []const u8, blob: []const u8, requests: []const core.EvidenceRequest, group: std.StaticBitSet(max_requests), evidence: *std.ArrayList(u8), remaining: *usize) !bool {
+        // Prefer focused ranges when this group would otherwise substitute the
+        // whole file. Large files already retain each requested range.
+        if (blob.len > @min(max_blob_size, remaining.* -| (path.len + 160))) return false;
+        var first: u32 = std.math.maxInt(u32);
+        var last: u32 = 0;
+        var last_start: u32 = 0;
+        var positions = group.iterator(.{});
+        while (positions.next()) |index| {
+            const request = requests[index];
+            if (request.line_contains != null) return false;
+            const start = request.start_line orelse return false;
+            const end = request.end_line orelse return false;
+            if (start == 0 or end < start) return false;
+            first = @min(first, start);
+            last = @max(last, end);
+            last_start = @max(last_start, start);
+        }
+        const combined = try excerptRange(first, last);
+        if (combined.clipped) return false;
+        const start_offset = evidence.items.len;
+        const prior_remaining = remaining.*;
+        const complete = self.appendExcerptRange(path, blob, combined, last_start, evidence, remaining) catch |err| switch (err) {
+            error.ExcerptBudget, error.ExcerptPastEnd => return false,
+            else => return err,
+        };
+        if (complete) return true;
+        evidence.shrinkRetainingCapacity(start_offset);
+        remaining.* = prior_remaining;
+        return false;
     }
 
     fn appendSmallEvidence(self: Git, cache_path: []const u8, head: []const u8, name: []const u8, cached: ?anyerror![]const u8, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
@@ -2549,6 +2587,17 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
     for ([_][]const u8{ "DO NOT PRESENT", "over-budget.zig" }) |part| {
         try t.expect(std.mem.indexOf(u8, result.evidence, part) == null);
     }
+    const nearby = [_]core.EvidenceRequest{
+        .{ .path = "caller.zig", .start_line = 2, .end_line = 2 },
+        .{ .path = "caller.zig", .start_line = 3, .end_line = 3 },
+    };
+    const combined = try git.readSupplement(path, commits[1], null, exact_source_seconds, &nearby);
+    try t.expect(!combined.limited);
+    try t.expectEqual(@as(usize, 1), combined.excerpts.len);
+    try t.expect(combined.excerpts[0].complete);
+    for (nearby) |request| try t.expect(core.hasEvidenceRequest(combined.excerpts[0].requests, request));
+    try t.expectEqualStrings("\nPinned head file caller.zig, lines 2-3:\ncaller evidence\nskip too\n\n", combined.evidence);
+
     const stale_range = try git.readSupplement(path, commits[1], null, exact_source_seconds, &.{.{
         .path = "caller.zig",
         .start_line = 20,
