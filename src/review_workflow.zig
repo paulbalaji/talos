@@ -86,8 +86,11 @@ pub fn hasClaims(results: []const core.ReviewerResult) bool {
 
 pub fn waitsForSynthesis(repo: core.Repo, progress: core.RouteProgress) bool {
     const decision = progress.decision orelse return false;
-    return (progress.all_models or (repo.routing_mode == .adaptive and decision.depth == .multi)) and
-        progress.results.len >= progress.requiredReviewers(repo, decision) and hasClaims(progress.results);
+    if (progress.results.len < progress.requiredReviewers(repo, decision)) return false;
+    if (progress.all_models or (repo.routing_mode == .adaptive and decision.depth == .multi)) return hasClaims(progress.results);
+    const checkpoint = progress.sections.checkpoint orelse return false;
+    return checkpoint.update_discussion and progress.sections.index == checkpoint.section_count and
+        hasRetainedOverlap(progress.results, progress.sections.results);
 }
 
 const RetainedFinding = struct { finding: Finding, thread_id: ?[]const u8 = null };
@@ -97,6 +100,19 @@ pub const PriorDiscussion = struct { threads: []const core.Thread, reviewer: []c
 fn canUseRetainedRoot(finding: Finding, retained: Finding) bool {
     return finding.line == retained.line and io.eq(u8, finding.path, retained.path) and
         @backingInt(finding.severity) >= @backingInt(retained.severity);
+}
+
+pub fn hasRetainedOverlap(results: []const core.ReviewerResult, earlier: []const core.ReviewerResult) bool {
+    for (results) |result| {
+        for (result.review.findings) |finding| {
+            for (earlier) |section| {
+                for (section.review.findings) |retained| {
+                    if (canUseRetainedRoot(finding, retained) and !finding.sameClaim(retained)) return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 const RetainedRoots = struct {
@@ -217,16 +233,17 @@ fn currentLineContains(source: []const u8, quote: []const u8) bool {
     return false;
 }
 
-pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult, source: []const u8, additional: []const u8, retained: []const RetainedFinding) !Synthesis {
+fn checkClaims(a: io.A, output: []const u8, results: []const core.ReviewerResult, source: []const u8, additional: []const u8, retained: []const RetainedFinding) !struct {
+    claims: []CheckedClaim,
+    summary: []const u8,
+} {
     if (output.len > 128 * 1024) return error.InvalidSynthesis;
     const judgments = std.json.parseFromSliceLeaky(Judgments, a, output, .{ .allocate = .alloc_always }) catch
         return error.InvalidSynthesis;
-    // Replace display text only when the dispositions pass their evidence checks.
-    const use_provider_summary = validText(judgments.summary, 300);
 
     var count: usize = 0;
     for (results) |result| count += result.review.findings.len;
-    if (judgments.assessments.len != count or (count == 0 and !use_provider_summary)) return error.InvalidSynthesis;
+    if (judgments.assessments.len != count or (count == 0 and !validText(judgments.summary, 300))) return error.InvalidSynthesis;
     const claims = try a.alloc(CheckedClaim, count);
     var index: usize = 0;
     for (results) |result| {
@@ -246,6 +263,41 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
         claims[assessment.claim].assessment = assessment;
         claims[assessment.claim].source_backed = assessment.disposition != .unresolved and sourceBacked(assessment, source, additional);
     }
+    return .{ .claims = claims, .summary = judgments.summary };
+}
+
+pub fn removeRetainedDuplicates(a: io.A, output: []const u8, results: []const core.ReviewerResult, source: []const u8, additional: []const u8, retained: []const RetainedFinding) ![]const core.ReviewerResult {
+    const checked = try checkClaims(a, output, results, source, additional, retained);
+    var filtered: ?[]core.ReviewerResult = null;
+    var index: usize = 0;
+    for (results, 0..) |result, result_index| {
+        var findings: std.ArrayList(Finding) = .empty;
+        var removed = false;
+        for (result.review.findings, 0..) |finding, finding_index| {
+            const claim = checked.claims[index];
+            index += 1;
+            const root = claim.assessment.?.same_root_as;
+            if (claim.source_backed and root != null and root.? >= checked.claims.len and
+                canUseRetainedRoot(finding, retained[root.? - checked.claims.len].finding))
+            {
+                if (!removed) try findings.appendSlice(a, result.review.findings[0..finding_index]);
+                removed = true;
+            } else if (removed) try findings.append(a, finding);
+        }
+        if (removed) {
+            if (filtered == null) filtered = try a.dupe(core.ReviewerResult, results);
+            filtered.?[result_index].review.findings = findings.items;
+        }
+    }
+    return filtered orelse results;
+}
+
+pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult, source: []const u8, additional: []const u8, retained: []const RetainedFinding) !Synthesis {
+    const checked_claims = try checkClaims(a, output, results, source, additional, retained);
+    const claims = checked_claims.claims;
+    const count = claims.len;
+    // Replace display text only when the dispositions pass their evidence checks.
+    const use_provider_summary = validText(checked_claims.summary, 300);
     // A duplicate decision establishes root identity, not that the original
     // wording of the duplicate has been independently verified.
     for (claims) |entry| {
@@ -313,7 +365,7 @@ pub fn verify(a: io.A, output: []const u8, results: []const core.ReviewerResult,
     const summary = if (unresolved != 0)
         try io.fmt(a, "The pinned source could not resolve {d} candidate findings.", .{unresolved})
     else if (use_provider_summary)
-        judgments.summary
+        checked_claims.summary
     else if (hasClaims(checked))
         "The pinned source supports the verified findings."
     else
