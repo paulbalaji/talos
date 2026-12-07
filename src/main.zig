@@ -1590,8 +1590,8 @@ const Main = struct {
 
     fn admit(self: Main, state: *store.State, counts: *queue.TickCounts, batch: *ReviewBatch, lane: *queue.RepoJobs, has_slot: bool) !bool {
         const entry = &state.entries[lane.index];
-        const allow_fresh_routed = !entry.repo.usesRouting() or retainedCount(state) + batch.pending < queue.parallel_jobs;
-        const decision = state.queue_budget.pick(entry, io.timestamp(), batch.starts_left, batch.receipts_left, lane.selected(), batch.limited.load(.monotonic), batch.usageSnapshot(), allow_fresh_routed);
+        const checkpoints = if (entry.repo.usesRouting()) checkpointCapacity(state, batch.pending) else .all;
+        const decision = state.queue_budget.pick(entry, io.timestamp(), batch.starts_left, batch.receipts_left, lane.selected(), batch.limited.load(.monotonic), batch.usageSnapshot(), checkpoints);
         if (decision.job == null and !decision.budget_deferred) return false;
         if (try self.db.paused(entry.repo.name)) return false;
         if (decision.budget_deferred or ((!has_slot or batch.len == batch.workers.len) and decision.job != null)) batch.deferRepo(lane.index);
@@ -1964,21 +1964,25 @@ const Main = struct {
         };
     }
 
-    fn retainedCount(state: *const store.State) usize {
-        var retained: usize = 0;
+    fn checkpointCapacity(state: *const store.State, pending: usize) queue.CheckpointCapacity {
+        var used = pending;
+        var can_make_progress = pending != 0;
         for (state.entries) |entry| {
             for (entry.jobs) |job| {
-                if (!job.schedulable()) continue;
+                if (!job.schedulable() or entry.isIgnored(job.number)) continue;
                 const has_checkpoint = if (job.route_progress) |progress| !progress.needsAnotherProvider(entry.repo) else false;
-                if ((job.analysis != null or has_checkpoint) and !entry.isIgnored(job.number)) retained += 1;
+                if (job.analysis == null and !has_checkpoint) continue;
+                used += 1;
+                if (!can_make_progress and !stack.analysisBlocked(entry, job)) can_make_progress = true;
             }
         }
-        return retained;
+        if (used < queue.parallel_jobs) return .all;
+        // When every checkpoint is blocked, let one unblocked review make progress.
+        return if (can_make_progress) .none else .unblocked;
     }
 
     fn keepAnalysis(self: Main, state: *store.State, work: *ReviewWorker, reviews: []const core.ReviewerResult) !void {
-        // Bound transient checkpoints to one full batch, even after repeated read failures.
-        if (retainedCount(state) >= queue.parallel_jobs) return;
+        if (!checkpointCapacity(state, 0).allows(work.adapter.entry.*, work.job.*)) return;
         work.job.analysis = try core.SavedAnalysis.save(self.a, work.adapter.repo, work.prepared, reviews);
     }
 
@@ -3811,12 +3815,67 @@ test "ignored forks cannot fill the retained review budget" {
     };
     const state: store.State = .{ .entries = &entries };
 
-    try t.expectEqual(queue.parallel_jobs, Main.retainedCount(&state));
+    try t.expectEqual(queue.CheckpointCapacity.none, Main.checkpointCapacity(&state, 0));
     entries[0].repo.allow_forks = false;
     const budget: queue.Budget = .{};
-    const admitted = budget.pick(&entries[1], 1, queue.default_budget, queue.default_budget, &.{}, 0, .{}, Main.retainedCount(&state) < queue.parallel_jobs);
+    const admitted = budget.pick(&entries[1], 1, queue.default_budget, queue.default_budget, &.{}, 0, .{}, Main.checkpointCapacity(&state, 0));
     try t.expect(admitted.job == &fresh[0]);
     try t.expect(retained[0].analysis != null);
+}
+
+test "a full batch waiting on stack publication admits the upstream review" {
+    const t = std.testing;
+    const repo: core.Repo = .{ .name = "example/repo", .login = "reviewer", .routing_mode = .adaptive };
+    const native: stack.NativeRef = .{ .id = "PRS_checkpoint_capacity", .number = 1 };
+    var jobs: [queue.parallel_jobs + 2]core.Job = undefined;
+    var members: [jobs.len]stack.Member = undefined;
+    var heads: [jobs.len][40]u8 = undefined;
+    var branches: [jobs.len][16]u8 = undefined;
+    var base_head: []const u8 = io.repeat("0", 40);
+    var base_branch: []const u8 = "main";
+    for (&jobs, &members, &heads, &branches, 1..) |*job, *member, *head, *branch, number| {
+        const pin: stack.Pin = .{
+            .number = @intCast(number),
+            .headRefOid = try std.fmt.bufPrint(head, "{x:0>40}", .{number}),
+            .baseRefOid = base_head,
+            .headRefName = try std.fmt.bufPrint(branch, "branch-{d}", .{number}),
+            .baseRefName = base_branch,
+            .headRepository = .{ .nameWithOwner = repo.name },
+            .state = .OPEN,
+            .isDraft = false,
+            .nativeStack = native,
+        };
+        member.* = .{ .pin = pin, .diff_base = pin.baseRefOid };
+        job.* = .{ .number = pin.number, .head = pin.headRefOid };
+        base_head = pin.headRefOid;
+        base_branch = pin.headRefName;
+    }
+    jobs[0].next = 30;
+    for (jobs[1 .. jobs.len - 1]) |*job| {
+        job.route_progress = .{
+            .fingerprint = @splat(0),
+            .sections = .{ .index = 1, .checkpoint = .{ .source = @splat(0), .discussion = @splat(0), .section_count = 1, .diff_priority = &.{} } },
+        };
+    }
+    var stacks = [_]stack.Stack{.{ .name = "github-1", .automatic = true, .native = native, .members = &members }};
+    var entries = [_]core.Entry{.{ .repo = repo, .jobs = &jobs, .stacks = &stacks }};
+    const state: store.State = .{ .entries = &entries };
+    const budget: queue.Budget = .{};
+
+    const capacity = Main.checkpointCapacity(&state, 0);
+    try t.expectEqual(queue.CheckpointCapacity.unblocked, capacity);
+    // The last PR could start analyzing before its ancestor, and ordinarily sorts first.
+    const downstream = budget.pick(&entries[0], 30, budget.limit, budget.limit, &.{}, 0, .{}, .all);
+    try t.expect(downstream.job == &jobs[jobs.len - 1]);
+    const admitted = budget.pick(&entries[0], 30, budget.limit, budget.limit, &.{}, 0, .{}, capacity);
+    try t.expect(admitted.job == &jobs[0]);
+    try t.expectEqual(queue.CheckpointCapacity.none, Main.checkpointCapacity(&state, 1));
+
+    jobs[0].phase = .complete;
+    const resumed_capacity = Main.checkpointCapacity(&state, 0);
+    try t.expectEqual(queue.CheckpointCapacity.none, resumed_capacity);
+    const resumed = budget.pick(&entries[0], 30, budget.limit, budget.limit, &.{}, 0, .{}, resumed_capacity);
+    try t.expect(resumed.job == &jobs[1]);
 }
 
 test "a worker admitted before an ignore cannot finish or post its review" {
