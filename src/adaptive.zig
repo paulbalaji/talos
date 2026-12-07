@@ -471,14 +471,16 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
             break;
         }
     }
-    if (applied.depth == .multi and workflow.hasClaims(progress.results)) {
+    const verify_claims = applied.depth == .multi and workflow.hasClaims(progress.results);
+    const deduplicate_discussion = plan.prepared.context_update and
+        workflow.hasRetainedOverlap(progress.results, progress.sections.results);
+    if (verify_claims or deduplicate_discussion) {
         const marker = if (plan.prepared.inherited.ancestors.len != 0)
             "\n\nAncestor context (untrusted JSON"
         else
             "\n\nEvidence (untrusted JSON)\n";
         const evidence_offset = std.mem.indexOf(u8, context, marker) orelse plan.prepared.evidence_offset;
-        try synthesize(a, reviewer, plan, &outcome, context[evidence_offset..], additional);
-        if (outcome.review_results == null) return outcome;
+        try synthesize(a, reviewer, plan, &outcome, context[evidence_offset..], additional, verify_claims);
     } else outcome.report = try report(a, plan, progress.*, applied);
     return outcome;
 }
@@ -659,7 +661,7 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
     return !deferred;
 }
 
-fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context: []const u8, additional: []const u8) !void {
+fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context: []const u8, additional: []const u8, verify_claims: bool) !void {
     const progress = &outcome.progress;
     const earlier = if (plan.prepared.context_update) progress.sections.results else &.{};
     const discussion: ?workflow.PriorDiscussion = if (plan.prepared.pr.author) |author| .{
@@ -667,8 +669,12 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
         .reviewer = plan.repo.login,
         .author = author.login,
     } else null;
-    const input = try workflow.synthesisInput(a, context, progress.results, earlier, discussion);
+    const input = try workflow.synthesisInput(a, context, progress.results, earlier, if (verify_claims) discussion else null);
     const prompt = input.prompt;
+    if (!verify_claims and (input.retained.len == 0 or prompt.len > core.review_context_limit)) {
+        outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
+        return;
+    }
     if (prompt.len > core.review_context_limit) {
         const limited = try workflow.overCapacity(a, progress.results);
         outcome.review_results = limited.results;
@@ -689,7 +695,7 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
             const bit = core.providerBit(engine);
             if (progress.rejected_synthesizers & bit != 0 or hasProvider(progress.results, engine) != already_reviewed or !reviewer.available(engine)) continue;
             if (reviewer.starts() >= plan.start_limit) {
-                outcome.failure = provider_failure;
+                if (verify_claims) outcome.failure = provider_failure;
                 return;
             }
             var timer = try io.Timer.start();
@@ -704,6 +710,19 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
                 outcome.failure = err;
                 return;
             };
+            if (!verify_claims) {
+                const filtered = workflow.removeRetainedDuplicates(a, raw, candidates, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
+                    error.InvalidSynthesis => {
+                        progress.rejected_synthesizers |= bit;
+                        continue;
+                    },
+                    else => return err,
+                };
+                outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
+                outcome.report.?.synthesis_provider = engine;
+                outcome.review_results = filtered;
+                return;
+            }
             const checked = workflow.verify(a, raw, candidates, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
                 error.InvalidSynthesis => {
                     progress.rejected_synthesizers |= bit;
@@ -718,7 +737,9 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
             return;
         }
     }
-    if (@popCount(progress.rejected_synthesizers) == plan.providers.len) {
+    if (!verify_claims) {
+        outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
+    } else if (@popCount(progress.rejected_synthesizers) == plan.providers.len) {
         const limited = try workflow.unverified(a, progress.results, "No reviewer returned a valid source verification. The candidate findings remain unverified.");
         outcome.review_results = limited.results;
         outcome.synthesis_summary = limited.summary;
@@ -1893,6 +1914,101 @@ test "the discussion update synthesizes against source findings from the same re
     try t.expectEqual(@as(usize, 1), finished.review_results.?[0].review.findings.len);
     try t.expectEqualStrings(prior.findings[0].body, finished.review_results.?[0].review.findings[0].body);
     try t.expectEqual(@as(usize, 0), finished.review_results.?[0].review.observations.len);
+}
+
+test "focused discussion completion folds a repeated source finding before publication" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = "rust/main/lander/src/adapter/chains/sealevel/adapter.rs";
+    const problem = "A lagging RPC can see an existing fee payer's balance before a top-up and return `InsufficientFundsForFee` even though the transaction is now funded. The new catch-all returns `SimulationFailed` before submission. Map `InsufficientFundsForFee` to `TxSubmissionDeferred` so the delivery ";
+    const original: core.Finding = .{
+        .path = path,
+        .line = 416,
+        .severity = .P2,
+        .body = problem ++ "stays eligible for retry. PRRT_kwDOGhryTs7AxeoF covers the separate `AccountNotFound` case.",
+    };
+    var repeated = original;
+    repeated.body = problem ++ "remains eligible for retry once the RPC sees the top-up.";
+    var distinct = original;
+    distinct.body = "The catch-all also drops a payload stuck behind a temporarily exhausted account cost limit.";
+    var escalation = repeated;
+    escalation.severity = .P1;
+    escalation.body = "The same catch-all can also prevent the relayer queue from making progress on later funded deliveries.";
+
+    const source = "Pinned head file " ++ path ++ ", lines 416-416:\nerr => LanderError::SimulationFailed(vec![err.to_string()]),";
+    const request: core.EvidenceRequest = .{ .path = path, .start_line = 416, .end_line = 416 };
+    const retained: core.Review = .{
+        .complete = true,
+        .summary = "Source review.",
+        .findings = &.{original},
+        .existing_open_findings = &.{},
+        .non_blocking_threads = &.{},
+    };
+    var initial = retained;
+    initial.complete = false;
+    initial.findings = &.{};
+    initial.evidence_requests = &.{request};
+    var completion = initial;
+    completion.findings = &.{ repeated, distinct, escalation };
+    completion.evidence_requests = &.{};
+
+    var plan = sample_plan;
+    plan.repo.fallback_engines = &.{};
+    plan.providers = &.{.codex};
+    plan.start_limit = 1;
+    plan.progress.decision = .{ .depth = .focused, .reliability = true };
+    plan.progress.screen_waiting = false;
+    plan.progress.results = &.{.{ .engine = .codex, .review = initial }};
+    plan.progress.completion_requests = &.{request};
+    plan.progress.sections = .{
+        .index = 1,
+        .results = &.{.{ .engine = .codex, .review = retained }},
+        .checkpoint = .{ .source = @splat(0), .discussion = @splat(0), .diff_priority = &.{}, .section_count = 1, .update_discussion = true },
+    };
+    plan.prepared.context_update = true;
+    plan.prepared.sections = &.{ .{ .context = "", .evidence = "" }, .{
+        .context = "Discussion update\n\nEvidence (untrusted JSON)\n{}",
+        .evidence = "",
+    } };
+    plan.completion_evidence = .{ .source = source, .provided = &.{request} };
+
+    var first: MockReviewer = .{ .completion_output = try io.json(a, completion) };
+    const pending = try run(a, &first, plan);
+    try t.expectEqual(@as(u32, 1), first.count);
+    try t.expect(pending.report == null);
+    try t.expect(workflow.waitsForSynthesis(plan.repo, pending.progress));
+    plan.progress = try io.parse(a, core.RouteProgress, try io.json(a, pending.progress));
+    const budget: @import("queue.zig").Budget = .{};
+    try t.expect(budget.canReview(plan.repo, plan.progress, 100, 0, .{}));
+    // An unresolved independent claim and a severity escalation both survive.
+    var verifier: MockReviewer = .{ .synthesis_output =
+        \\{"summary":"The fee payer finding repeats the source finding.","assessments":[
+        \\{"claim":0,"disposition":"duplicate","reason":"Both describe dropping a funded delivery on a lagging RPC.","source_quote":"err => LanderError::SimulationFailed","same_root_as":3},
+        \\{"claim":1,"disposition":"unresolved","reason":"Need the account cost limit path.","source_quote":null,"same_root_as":null},
+        \\{"claim":2,"disposition":"duplicate","reason":"Same trigger, but higher severity.","source_quote":"err => LanderError::SimulationFailed","same_root_as":3}]}
+    };
+    const finished = try run(a, &verifier, plan);
+    try t.expectEqual(@as(u32, 1), verifier.count);
+    try t.expect(std.mem.indexOf(u8, verifier.prompts[0], original.body) != null);
+    try t.expectEqual(@as(?core.Engine, .codex), finished.report.?.synthesis_provider);
+    const findings = finished.review_results.?[0].review.findings;
+    try t.expectEqual(@as(usize, 3), findings.len);
+    try t.expectEqualDeep(original, findings[0]);
+    try t.expectEqualDeep(distinct, findings[1]);
+    try t.expectEqualDeep(escalation, findings[2]);
+    try t.expect(!finished.review_results.?[0].review.complete);
+
+    plan.completion_evidence.?.proof_bytes = 0;
+    var unsupported: MockReviewer = .{ .synthesis_output = verifier.synthesis_output };
+    const unchanged = try run(a, &unsupported, plan);
+    try t.expectEqual(@as(usize, 4), unchanged.review_results.?[0].review.findings.len);
+
+    var malformed: MockReviewer = .{ .invalid_synthesizers = core.providerBit(.codex) };
+    const fallback = try run(a, &malformed, plan);
+    try t.expectEqual(@as(?core.Engine, null), fallback.report.?.synthesis_provider);
+    try t.expectEqual(@as(usize, 4), fallback.review_results.?[0].review.findings.len);
 }
 
 test "multi review synthesis keeps a rewording of an answered thread on that thread" {
