@@ -10,6 +10,20 @@ pub const parallel_jobs = jobs_per_repo * active_repos;
 pub const parallel_sections = 3;
 pub const default_budget = parallel_jobs;
 
+pub const CheckpointCapacity = enum {
+    all,
+    unblocked,
+    none,
+
+    pub fn allows(self: CheckpointCapacity, entry: core.Entry, job: core.Job) bool {
+        return switch (self) {
+            .all => true,
+            .unblocked => !stack.blocked(entry, job),
+            .none => false,
+        };
+    }
+};
+
 pub const RepoJobs = struct {
     index: usize,
     numbers: [jobs_per_repo]u32 = undefined,
@@ -176,15 +190,15 @@ pub const Budget = struct {
         return next;
     }
 
-    pub fn pick(self: Budget, entry: *core.Entry, now: i64, remaining: u32, receipts: u32, selected: []const u32, limited: u8, current: usage.Snapshot, allow_fresh_routed: bool) Pick {
+    pub fn pick(self: Budget, entry: *core.Entry, now: i64, remaining: u32, receipts: u32, selected: []const u32, limited: u8, current: usage.Snapshot, checkpoints: CheckpointCapacity) Pick {
         var result: Pick = .{};
         if (self.github.until > now) return result;
         for (entry.jobs) |*job| {
             if (job.next > now or std.mem.indexOfScalar(u32, selected, job.number) != null) continue;
             const at = self.eligibleAt(entry.*, job.*, now, limited, current) orelse continue;
             if (at > now) continue;
-            if (!allow_fresh_routed and entry.repo.usesRouting() and
-                job.phase == .pending and job.route_progress == null and job.analysis == null)
+            if (entry.repo.usesRouting() and job.phase == .pending and
+                job.route_progress == null and job.analysis == null and !checkpoints.allows(entry.*, job.*))
             {
                 result.budget_deferred = true;
                 continue;
@@ -226,14 +240,14 @@ test "queue selection accounts for reviewer count and leaves receipt lookup elig
     const budget: Budget = .{};
     try t.expectError(error.ReviewBudgetTooSmall, (Budget{ .limit = 2 }).validate(&.{entry}));
     const limited = engineBit(.claude);
-    const cooled = budget.pick(&entry, 100, budget.limit, budget.limit, &.{}, limited, .{}, true);
+    const cooled = budget.pick(&entry, 100, budget.limit, budget.limit, &.{}, limited, .{}, .all);
     try t.expect(!cooled.budget_deferred);
     try t.expectEqual(@as(u32, 2), cooled.job.?.number);
-    const receipt = budget.pick(&entry, 100, 0, budget.limit, &.{}, 0, .{}, true);
+    const receipt = budget.pick(&entry, 100, 0, budget.limit, &.{}, 0, .{}, .all);
     try t.expect(receipt.budget_deferred);
     try t.expectEqual(@as(u32, 2), receipt.job.?.number);
-    try t.expect(budget.pick(&entry, 100, 0, 0, &.{}, 0, .{}, true).job == null);
-    const next = budget.pick(&entry, 100, budget.limit, budget.limit, &.{}, 0, .{}, true);
+    try t.expect(budget.pick(&entry, 100, 0, 0, &.{}, 0, .{}, .all).job == null);
+    const next = budget.pick(&entry, 100, budget.limit, budget.limit, &.{}, 0, .{}, .all);
     try t.expect(!next.budget_deferred);
     try t.expectEqual(@as(u32, 1), next.job.?.number);
     try t.expectEqual(@as(u32, 3), budget.nextEligible(entry, 100, .{}).?.reviewer_starts);
@@ -248,10 +262,10 @@ test "a batch excludes multiple heads of the same PR" {
     var entry: core.Entry = .{ .repo = .{ .name = "owner/repo", .login = "user" }, .jobs = &jobs };
     var lane: RepoJobs = .{ .index = 0 };
     const budget: Budget = .{};
-    const first = budget.pick(&entry, 100, 3, 3, lane.selected(), 0, .{}, true).job.?;
+    const first = budget.pick(&entry, 100, 3, 3, lane.selected(), 0, .{}, .all).job.?;
     try std.testing.expectEqualStrings("old", first.head);
     lane.add(first.number);
-    const next = budget.pick(&entry, 100, 3, 3, lane.selected(), 0, .{}, true).job.?;
+    const next = budget.pick(&entry, 100, 3, 3, lane.selected(), 0, .{}, .all).job.?;
     try std.testing.expectEqual(@as(u32, 2), next.number);
 }
 
@@ -267,11 +281,11 @@ test "checkpoint saturation leaves saved passes and receipts selectable" {
         .jobs = &jobs,
     };
     const budget: Budget = .{};
-    try t.expectEqual(@as(u32, 1), budget.pick(&entry, 100, 2, 2, &.{}, 0, .{}, true).job.?.number);
-    const saturated = budget.pick(&entry, 100, 2, 2, &.{}, 0, .{}, false);
+    try t.expectEqual(@as(u32, 1), budget.pick(&entry, 100, 2, 2, &.{}, 0, .{}, .all).job.?.number);
+    const saturated = budget.pick(&entry, 100, 2, 2, &.{}, 0, .{}, .none);
     try t.expect(saturated.budget_deferred);
     try t.expectEqual(@as(u32, 2), saturated.job.?.number);
-    try t.expectEqual(@as(u32, 3), budget.pick(&entry, 100, 2, 2, &.{2}, 0, .{}, false).job.?.number);
+    try t.expectEqual(@as(u32, 3), budget.pick(&entry, 100, 2, 2, &.{2}, 0, .{}, .none).job.?.number);
 }
 
 test "a retargeted head can leave a route waiting for more providers" {
@@ -320,14 +334,14 @@ test "transport cooldowns block only affected starts and stay bounded" {
         .{ .number = 1, .head = "next", .attempts = 1, .next = 130 },
     };
     var entry: core.Entry = .{ .repo = .{ .name = "owner/repo", .login = "user", .additional_engines = &.{.claude} }, .jobs = &jobs };
-    try t.expect(budget.pick(&entry, 130, 2, 2, &.{}, 0, .{}, true).job == null);
+    try t.expect(budget.pick(&entry, 130, 2, 2, &.{}, 0, .{}, .all).job == null);
     try t.expectEqual(@as(i64, 160), budget.nextEligible(entry, 130, .{}).?.at);
-    try t.expect(budget.pick(&entry, 160, 2, 2, &.{}, 0, .{}, true).job != null);
+    try t.expect(budget.pick(&entry, 160, 2, 2, &.{}, 0, .{}, .all).job != null);
     entry.jobs[0].phase = .uncertain;
-    try t.expect(budget.pick(&entry, 130, 0, 2, &.{}, 0, .{}, true).job != null);
+    try t.expect(budget.pick(&entry, 130, 0, 2, &.{}, 0, .{}, .all).job != null);
     budget.noteFailure(130, error.GitHubRateLimited);
     try t.expect(!budget.canScan(131));
-    try t.expect(budget.pick(&entry, 131, 0, 2, &.{}, 0, .{}, true).job == null);
+    try t.expect(budget.pick(&entry, 131, 0, 2, &.{}, 0, .{}, .all).job == null);
     for (0..15) |_| budget.noteFailure(budget.github.until, error.GitHubRateLimited);
     try t.expectEqual(@as(u8, 5), budget.github.attempts);
 }
