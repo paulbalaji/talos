@@ -23,7 +23,8 @@ const thread_context_limit = 12 * 1024;
 const thread_excerpt_limit = 2 * 1024;
 const max_thread_excerpts = 12;
 pub const max_requests = core.max_supplement_requests;
-const supplement_limit = 32 * 1024;
+// Encoded bytes of requested excerpts and omission lines. Prompt capacity usually binds first.
+const supplement_limit = 64 * 1024;
 const scraper_context_limit = 10 * 1024;
 const delta_limit = 12 * 1024;
 const excerpt_blob_limit = 128 * 1024;
@@ -229,6 +230,8 @@ pub const Git = struct {
     github_calls: ?*u32 = null,
     diff_priority: ?[]const []const u8 = null,
     exact_deadline: ?std.Io.Timestamp = null,
+    // The encoded byte capacity the adapter fits requested evidence into.
+    evidence_capacity: usize = supplement_limit,
 
     pub fn git(self: Git, path: []const u8, args: []const []const u8, input: []const u8) ![]const u8 {
         return self.gitWithin(path, args, input, 180);
@@ -1220,11 +1223,15 @@ pub const Git = struct {
                 try coverage.append(a, "The previous diff was unavailable.");
             }
         }
-        var remaining: usize = supplement_limit;
         var requests_incomplete = requests.len > max_requests;
         var excerpts: std.ArrayList(EvidenceExcerpt) = .empty;
         var omissions: std.ArrayList(u8) = .empty;
         const bounded = requests[0..@min(requests.len, max_requests)];
+        // Budget what Adapter.fitEvidence keeps: encoded excerpts, then omission lines,
+        // inside one JSON string. Each request holds room for its omission line until delivered whole.
+        var held: usize = if (requests.len > max_requests) encodedLen(request_budget_omission) else 0;
+        for (bounded) |request| held += omissionRoom(request);
+        var remaining: usize = @min(self.evidence_capacity -| 2, supplement_limit) -| held;
         var order: [max_requests]usize = undefined;
         var exact: usize = 0;
         var directories = bounded.len;
@@ -1286,9 +1293,11 @@ pub const Git = struct {
                 }
                 break :full try exact_git.appendSmallEvidence(cache_path, head, request.path, cached_read, &evidence, &remaining);
             } else false;
-            if (full) {
+            // An encoded overrun falls back to this request's own excerpt.
+            if (full and chargeEncoded(&evidence, start_offset, &remaining)) {
                 try appendSharedExcerpt(a, &excerpts, bounded, group, start_offset, evidence.items.len);
                 served.setUnion(group);
+                remaining += heldRoom(bounded, group);
                 continue;
             }
             var directory_coverage: DirectoryCoverage = .complete;
@@ -1300,8 +1309,13 @@ pub const Git = struct {
                 const blob = read catch |err| break :result err;
                 break :result self.appendTextExcerpt(request, blob, null, &evidence, &remaining);
             } else exact_git.appendExcerpt(cache_path, head, request, &evidence, &remaining);
-            if (result) |complete| {
+            const fitted = if (result) |complete|
+                if (chargeEncoded(&evidence, start_offset, &remaining)) complete else error.ExcerptBudget
+            else |err|
+                err;
+            if (fitted) |complete| {
                 requests_incomplete = requests_incomplete or !complete;
+                if (complete) remaining += omissionRoom(request);
                 if (directory_coverage != .complete) {
                     const reason = if (directory_coverage == .source_byte_limited) error.DirectorySourceBudget else error.DirectorySearchIncomplete;
                     try omissions.print(a, "Evidence request {d} for {s} was partial ({s}).\n", .{ index + 1, request.path, excerptOmission(reason) });
@@ -1320,10 +1334,12 @@ pub const Git = struct {
                 }
                 if (!tried_whole.isSet(index) and
                     (err == error.ExcerptAnchorMissing or err == error.ExcerptPastEnd) and
-                    try exact_git.appendSmallEvidence(cache_path, head, request.path, cached_read, &evidence, &remaining))
+                    try exact_git.appendSmallEvidence(cache_path, head, request.path, cached_read, &evidence, &remaining) and
+                    chargeEncoded(&evidence, start_offset, &remaining))
                 {
                     try appendSharedExcerpt(a, &excerpts, bounded, group, start_offset, evidence.items.len);
                     served.setUnion(group);
+                    remaining += heldRoom(bounded, group);
                     continue;
                 }
                 try omissions.print(a, "Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(err) });
@@ -1331,7 +1347,7 @@ pub const Git = struct {
             }
         }
         if (requests.len > max_requests) {
-            try omissions.appendSlice(a, "Remaining evidence requests omitted (request budget).\n");
+            try omissions.appendSlice(a, request_budget_omission);
         }
         try evidence.appendSlice(a, omissions.items);
         if (requests_incomplete) try coverage.append(a, "Some requested pinned source excerpts were omitted or clipped.");
@@ -1708,6 +1724,41 @@ fn directoryFiles(a: A, tree: []const u8, scope: []const u8) !DirectoryContents 
     }
     result.files = try files.toOwnedSlice(a);
     return result;
+}
+
+/// JSON string bytes for text, as io.json encodes it, without the delimiters.
+pub fn encodedLen(text: []const u8) usize {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    std.json.Stringify.encodeJsonStringChars(text, .{}, &counter.writer) catch unreachable;
+    return @intCast(counter.fullCount());
+}
+
+const request_budget_omission = "Remaining evidence requests omitted (request budget).\n";
+
+// Upper bound for one "Evidence request N for PATH ... (reason)." line.
+fn omissionRoom(request: core.EvidenceRequest) usize {
+    return encodedLen(request.path) + 160;
+}
+
+fn heldRoom(requests: []const core.EvidenceRequest, group: std.StaticBitSet(max_requests)) usize {
+    var room: usize = 0;
+    var positions = group.iterator(.{});
+    while (positions.next()) |index| room += omissionRoom(requests[index]);
+    return room;
+}
+
+// Collection helpers charge raw bytes. Charge the JSON escapes of one excerpt too,
+// or drop it here so the fit never drops it silently.
+fn chargeEncoded(evidence: *std.ArrayList(u8), start: usize, remaining: *usize) bool {
+    const raw = evidence.items[start..];
+    const escapes = encodedLen(raw) - raw.len;
+    if (escapes <= remaining.*) {
+        remaining.* -= escapes;
+        return true;
+    }
+    remaining.* += raw.len;
+    evidence.shrinkRetainingCapacity(start);
+    return false;
 }
 
 fn appendSharedExcerpt(a: A, excerpts: *std.ArrayList(EvidenceExcerpt), requests: []const core.EvidenceRequest, group: std.StaticBitSet(max_requests), start: usize, end: usize) !void {
@@ -2733,6 +2784,54 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
     }, &evidence, &remaining));
     try t.expect(std.mem.indexOf(u8, evidence.items, "lines 20000-20000:\nlarge docs\n") != null);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, evidence.items, "large docs"));
+}
+
+test "requested evidence fits its encoded capacity instead of being dropped after collection" {
+    const t = std.testing;
+    const bin = "/usr/bin/git";
+    std.Io.Dir.accessAbsolute(io.system(), bin, .{}) catch return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), path, .{});
+    defer dir.close(io.system());
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    var git: Git = .{
+        .cmd = .{ .a = a, .env = &env, .cwd = path, .dir = dir },
+        .bin = bin,
+        .gh = "/bin/false",
+        .object_cache = .{ .a = a, .root = dir, .repo = .{ .name = "example/repo", .login = "reviewer" } },
+    };
+    _ = try git.cmd.run(&.{ bin, "init", "--bare", "--template=", path }, "", 10);
+    // Tabs, quotes and newlines nearly double in the JSON prompt string.
+    const quoted = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, io.repeat("\t\"value\",\n", 100)), "\n");
+    const small = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, "keep();\n"), "\n");
+    const input = try io.fmt(a, "100644 blob {s}\tquoted.zig\n100644 blob {s}\tsmall.zig\n", .{ quoted, small });
+    const tree = io.trim(u8, try git.git(path, &.{"mktree"}, input), "\n");
+    const head = io.trim(u8, try git.git(path, &.{ "commit-tree", tree, "-m", "fixture" }, ""), "\n");
+    const requests = [_]core.EvidenceRequest{
+        .{ .path = "quoted.zig", .start_line = 1, .end_line = 100 },
+        .{ .path = "small.zig", .start_line = 1, .end_line = 1 },
+    };
+
+    const whole = try git.readSupplement(path, head, null, exact_source_seconds, &requests);
+    try t.expect(!whole.limited and whole.excerpts.len == 2);
+    const raw = whole.excerpts[0].end_offset - whole.excerpts[0].start_offset;
+    // The raw excerpt fits this capacity. Its encoded form does not.
+    git.evidence_capacity = 2 + omissionRoom(requests[0]) + omissionRoom(requests[1]) + raw + requests[0].path.len + 160;
+    const squeezed = try git.readSupplement(path, head, null, exact_source_seconds, &requests);
+    try t.expect(squeezed.limited);
+    try t.expectEqual(@as(usize, 1), squeezed.excerpts.len);
+    try t.expectEqualStrings("small.zig", squeezed.excerpts[0].requests[0].path);
+    try t.expectEqualStrings("Evidence request 1 for quoted.zig omitted (byte budget).\n", squeezed.omissions);
+    var encoded = encodedLen(squeezed.omissions);
+    for (squeezed.excerpts) |excerpt| encoded += encodedLen(squeezed.evidence[excerpt.start_offset..excerpt.end_offset]);
+    try t.expect(encoded <= git.evidence_capacity - 2);
 }
 
 test "example verification requires identical complete single-line assignments" {

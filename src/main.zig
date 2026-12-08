@@ -220,7 +220,9 @@ const Adapter = struct {
 
     fn reviewEvidence(self: *Adapter, pr: core.Pull, requests: []const core.EvidenceRequest, capacity: usize) !adaptive.PinnedEvidence {
         if (capacity == 0) return .{ .limited = true };
-        return fitEvidence(self.db.a, try self.supplement(pr, null, requests), capacity);
+        var git = self.git_source;
+        git.evidence_capacity = capacity;
+        return fitEvidence(self.db.a, try git.supplement(pr, null, requests), capacity);
     }
 
     fn fitEvidence(a: A, supplement_result: source.Supplement, capacity: usize) !adaptive.PinnedEvidence {
@@ -231,13 +233,12 @@ const Adapter = struct {
         var partial: std.ArrayList(core.EvidenceRequest) = .empty;
         for (supplement_result.excerpts) |provided_excerpt| {
             const excerpt = supplement_result.evidence[provided_excerpt.start_offset..provided_excerpt.end_offset];
-            const encoded = try io.json(a, excerpt);
-            defer a.free(encoded);
-            if (encoded.len - 2 > remaining) {
+            const size = source.encodedLen(excerpt);
+            if (size > remaining) {
                 limited = true;
                 continue;
             }
-            remaining -= encoded.len - 2;
+            remaining -= size;
             try excerpts.appendSlice(a, excerpt);
             if (provided_excerpt.complete) {
                 try provided.appendSlice(a, provided_excerpt.requests);
@@ -249,11 +250,7 @@ const Adapter = struct {
             }
         }
         const proof_bytes = excerpts.items.len;
-        if (supplement_result.omissions.len != 0) {
-            const encoded = try io.json(a, supplement_result.omissions);
-            defer a.free(encoded);
-            if (encoded.len - 2 <= remaining) try excerpts.appendSlice(a, supplement_result.omissions);
-        }
+        if (source.encodedLen(supplement_result.omissions) <= remaining) try excerpts.appendSlice(a, supplement_result.omissions);
         return .{
             .source = excerpts.items,
             .proof_bytes = proof_bytes,
