@@ -47,11 +47,6 @@ pub const trim = std.mem.trim;
 const default_output_limit = 32 * 1024 * 1024;
 const output_check_ns = 50 * std.time.ns_per_ms;
 
-fn commandInstant() std.Io.Timestamp {
-    // Remote requests and subprocess leases age while the system sleeps.
-    return std.Io.Clock.boot.now(system());
-}
-
 // Wake on child exit while still checking output growth and the deadline
 // on a timer. Kernels without exit notification use the regular poll loop.
 const ExitWatch = struct {
@@ -227,6 +222,14 @@ pub const Transport = enum {
     claude,
     kimi,
 
+    fn timeoutClock(transport: ?Transport) std.Io.Clock {
+        // On macOS, charge reviewers only for time the Mac is awake.
+        return switch (transport orelse .github) {
+            .github => .boot,
+            .codex, .claude, .kimi => Timer.clock,
+        };
+    }
+
     fn rateLimit(self: Transport, diagnostic: []const u8) ?anyerror {
         var lines = std.mem.tokenizeScalar(u8, diagnostic, '\n');
         while (lines.next()) |line| {
@@ -316,7 +319,8 @@ pub const Command = struct {
         defer stderr.close(system());
         try stdin.writePositionalAll(system(), input, 0);
 
-        const started = commandInstant();
+        const clock = Transport.timeoutClock(self.transport);
+        const started = clock.now(system());
         const pid = c.fork();
         if (pid < 0) return error.SpawnFailed;
         if (pid == 0) {
@@ -349,8 +353,7 @@ pub const Command = struct {
                 break;
             }
             if (result < 0 and std.posix.errno(-1) != .INTR) return error.WaitFailed;
-            const now = commandInstant();
-            const elapsed = @as(u64, @intCast(@max(0, started.durationTo(now).nanoseconds)));
+            const elapsed: u64 = @intCast(@max(0, started.untilNow(system(), clock).nanoseconds));
             if (elapsed >= deadline) return error.SubprocessTimeout;
             if (try stdout.length(system()) > self.output_limit or try stderr.length(system()) > self.output_limit)
                 return error.SubprocessOutputLimit;
@@ -379,6 +382,15 @@ pub const Command = struct {
         return readFileOutput(stdout, a, self.output_limit);
     }
 };
+
+test "macOS reviewer deadlines exclude sleep while GitHub and utility deadlines include it" {
+    const t = std.testing;
+    for ([_]Transport{ .codex, .claude, .kimi }) |transport| {
+        try t.expectEqual(if (builtin.os.tag == .linux) std.Io.Clock.boot else .awake, Transport.timeoutClock(transport));
+    }
+    try t.expectEqual(std.Io.Clock.boot, Transport.timeoutClock(.github));
+    try t.expectEqual(std.Io.Clock.boot, Transport.timeoutClock(null));
+}
 
 test "transport rate limits use terminal diagnostics and preserve generic failures" {
     const t = std.testing;

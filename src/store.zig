@@ -281,14 +281,16 @@ pub const Store = struct {
         , .{now -| pass_ttl});
     }
 
-    pub fn claimPass(self: Store, key: [32]u8, now: i64, lease_until: i64) !PassClaim {
-        if (lease_until <= now) return error.InvalidPassLease;
+    // Active leases follow the subprocess clock within a batch. Cached
+    // responses survive restarts, so their retention uses wall time.
+    pub fn claimPass(self: Store, key: [32]u8, now: i64, lease_now: i64, lease_seconds: u32) !PassClaim {
+        if (lease_seconds == 0) return error.InvalidPassLease;
         const db = try self.connect();
         defer db.close();
         try db.beginWrite();
         errdefer db.rollback();
         const encoded: sqlite.Blob = .{ .bytes = &key };
-        if (try self.readPass(db, encoded, now)) |claim| {
+        if (try self.readPass(db, encoded, now, lease_now)) |claim| {
             try db.commit();
             return claim;
         }
@@ -298,12 +300,12 @@ pub const Store = struct {
         try db.run(
             \\INSERT INTO reviewer_pass(key, lease, lease_until) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET
             \\lease=excluded.lease, lease_until=excluded.lease_until, payload=NULL, finished_at=NULL
-        , .{ encoded, token, lease_until });
+        , .{ encoded, token, lease_now + lease_seconds });
         try db.commit();
         return .{ .claimed = lease };
     }
 
-    fn readPass(self: Store, db: sqlite.Db, key: sqlite.Blob, now: i64) !?PassClaim {
+    fn readPass(self: Store, db: sqlite.Db, key: sqlite.Blob, now: i64, lease_now: i64) !?PassClaim {
         const row = try db.prepare("SELECT payload, lease_until, finished_at FROM reviewer_pass WHERE key=?");
         defer row.close();
         try row.bind(.{key});
@@ -313,7 +315,7 @@ pub const Store = struct {
             return .{ .cached = try self.a.dupe(u8, row.bytes(0)) };
         }
         const until = row.int(1);
-        return if (until > now) .{ .busy = until } else null;
+        return if (until > lease_now) .{ .busy = until } else null;
     }
 
     pub fn finishPass(self: Store, key: [32]u8, lease: [16]u8, accepted: ?[]const u8, now: i64) !bool {
@@ -805,7 +807,7 @@ test "publication intent verdict and job update commit together and surviving in
     try t.expectEqual(.posted, verdicts[0].disposition);
 }
 
-test "pass leases reject stale owners and recover accepted work on restart" {
+test "pass leases follow the subprocess clock and recover accepted work on restart" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -816,18 +818,18 @@ test "pass leases reject stale owners and recover accepted work on restart" {
     defer db.dir.close(io.system());
     const key: [32]u8 = @splat(72);
     const accepted_key: [32]u8 = @splat(73);
-    const first = try db.claimPass(key, 1, 10);
-    try t.expectEqual(@as(i64, 10), (try db.claimPass(key, 2, 10)).busy);
-    const second = try db.claimPass(key, 10, 100);
-    try t.expect(!try db.finishPass(key, first.claimed, "stale body", 10));
-    const ready = try db.claimPass(accepted_key, 10, 100);
-    try t.expect(try db.finishPass(accepted_key, ready.claimed, "accepted body", 11));
+    const first = try db.claimPass(key, 1, 1, 9);
+    try t.expectEqual(@as(i64, 10), (try db.claimPass(key, 100, 2, 9)).busy);
+    const second = try db.claimPass(key, 110, 10, 90);
+    try t.expect(!try db.finishPass(key, first.claimed, "stale body", 110));
+    const ready = try db.claimPass(accepted_key, 110, 10, 90);
+    try t.expect(try db.finishPass(accepted_key, ready.claimed, "accepted body", 111));
     var reopened = try Store.open(a, root);
     defer reopened.dir.close(io.system());
-    try reopened.recoverPasses(12);
-    try t.expect(!try reopened.finishPass(key, second.claimed, "orphaned body", 13));
-    try t.expect((try reopened.claimPass(key, 13, 20)) == .claimed);
-    try t.expectEqualStrings("accepted body", (try reopened.claimPass(accepted_key, 13, 20)).cached);
-    try reopened.recoverPasses(12 + pass_ttl);
-    try t.expect((try reopened.claimPass(accepted_key, 13 + pass_ttl, 20 + pass_ttl)) == .claimed);
+    try reopened.recoverPasses(112);
+    try t.expect(!try reopened.finishPass(key, second.claimed, "orphaned body", 113));
+    try t.expect((try reopened.claimPass(key, 113, 13, 7)) == .claimed);
+    try t.expectEqualStrings("accepted body", (try reopened.claimPass(accepted_key, 113, 13, 7)).cached);
+    try reopened.recoverPasses(112 + pass_ttl);
+    try t.expect((try reopened.claimPass(accepted_key, 113 + pass_ttl, 13, 7)) == .claimed);
 }

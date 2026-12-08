@@ -194,8 +194,8 @@ pub const Runner = struct {
                 var db = configured;
                 db.a = self.cmd.a;
                 const key = try self.passKey(recorder.scope, prompt);
-                const now = io.timestamp();
-                switch (try db.claimPass(key, now, now + @as(i64, self.profile.timeout_seconds) + 60)) {
+                const lease_now = io.Timer.clock.now(io.system()).toSeconds();
+                switch (try db.claimPass(key, io.timestamp(), lease_now, self.profile.timeout_seconds +| 60)) {
                     .cached => |raw| return raw,
                     .claimed => |lease| pass = .{ .db = db, .key = key, .lease = lease },
                     .busy => return error.ReviewerBusy,
