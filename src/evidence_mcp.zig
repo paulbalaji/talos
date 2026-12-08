@@ -733,6 +733,19 @@ pub fn serve(a: A, args: []const []const u8) !void {
 // Coordinator side.
 
 pub const ledger_directory = "evidence-ledger";
+
+/// The ledger every tool session for one PR head writes to.
+pub fn ledgerPath(a: A, state: []const u8, repo: []const u8, number: u32, head: []const u8) ![]const u8 {
+    return io.fmt(a, "{s}/{d}-{s}.jsonl", .{ try std.fs.path.join(a, &.{ state, ledger_directory, repo }), number, head });
+}
+
+/// Paths served to any tool session in the ledger. None when it cannot be read.
+pub fn servedPaths(a: A, ledger: []const u8) ![]const []const u8 {
+    var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for ((try readLedger(a, ledger, "")).served) |range| try paths.put(a, range.path, {});
+    return paths.keys();
+}
+
 const ledger_retention_ns = 30 * std.time.ns_per_day;
 
 /// Deletes ledgers and verified sidecars untouched for 30 days. A live review
@@ -1257,6 +1270,11 @@ test "evidence server refuses sensitive, linked, traversal and oversize reads an
     try t.expectEqual(@as(usize, 3), history.served.len);
     try t.expect(rangeServes(history.served, "src/a.zig", 2) and rangeServes(history.served, "src/a.zig", 3));
     try t.expect(!rangeServes(history.served, "src/a.zig", 1));
+    // The shadow gate reads each served path once, and nothing from a missing ledger.
+    const served = try servedPaths(a, fixture.ledger);
+    try t.expectEqual(@as(usize, 1), served.len);
+    try t.expectEqualStrings("src/a.zig", served[0]);
+    try t.expectEqual(@as(usize, 0), (try servedPaths(a, "/nonexistent/ledger.jsonl")).len);
     const ledger = try io.readFile(std.Io.Dir.cwd(), a, fixture.ledger, 1024 * 1024);
     try t.expect(std.mem.indexOf(u8, ledger, "SECRET") == null);
     try t.expectEqual(@as(usize, 1 + 32), std.mem.count(u8, ledger, "\n"));

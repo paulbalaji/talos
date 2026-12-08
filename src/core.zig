@@ -739,8 +739,8 @@ const Coverage = struct {
     shadow_clean: bool = false,
     shadow_would_approve: bool = false,
     // Gaps a reviewer called non-blocking that the shadow gate still counts
-    // because they name a readable file or directory at the pinned head.
-    nonblocking_in_tree: usize = 0,
+    // because they name source at the pinned head the reviewer never saw.
+    nonblocking_unseen: usize = 0,
     // Live approval failed only because some reviewer listed non-blocking gaps.
     approval_lost_to_nonblocking: bool = false,
 };
@@ -2461,7 +2461,7 @@ fn includesCoverageGap(gaps: []const []const u8, gap: []const u8) bool {
     return false;
 }
 
-fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []const ReviewerResult, login: []const u8, in_tree: ?[]const []const u8) !EvaluatedReview {
+fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []const ReviewerResult, login: []const u8, unseen: []const ?[]const []const u8) !EvaluatedReview {
     const snap = prepared.snap;
     const threads = prepared.threads;
     const options = prepared.options;
@@ -2613,9 +2613,9 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     // the completion requests they account for do not limit coverage.
     var material_causes = causes;
     material_causes.setPresent(.evidence_limited, prepared.material_evidence_limited);
-    var nonblocking_in_tree: usize = 0;
+    var nonblocking_unseen: usize = 0;
     var material_blocked = false;
-    for (results) |result| material_blocked = materialBlocked(result, results, threads, in_tree, &nonblocking_in_tree) or material_blocked;
+    for (results, unseen) |result, named| material_blocked = materialBlocked(result, results, threads, named, &nonblocking_unseen) or material_blocked;
     material_causes.setPresent(.reviewer_incomplete, material_blocked);
     const material_complete = material_causes.count() == 0;
     // Live coverage is limited only by reviewers whose every gap is non-blocking.
@@ -2729,28 +2729,44 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .evidence_omitted = prepared.evidence_omitted,
             .material_complete = material_complete,
             .shadow_clean = shadow_clean,
-            .nonblocking_in_tree = nonblocking_in_tree,
+            .nonblocking_unseen = nonblocking_unseen,
         },
         .shadow_clean = shadow_clean,
         .nonblocking_only = nonblocking_only,
     };
 }
 
-// Shadow only: the non-blocking gaps that name a readable path at the pinned
-// head. Null when the tree could not be listed.
-fn nonblockingInTree(a: A, adapter: anytype, pr: Pull, results: []const ReviewerResult) !?[]const []const u8 {
-    var gaps: std.ArrayList([]const u8) = .empty;
+// Shadow only: per reviewer, the non-blocking gaps that name source at the
+// pinned head that was not in front of the reviewer. Null for every reviewer
+// when the tree could not be listed. The listing stays in a scratch arena.
+fn unseenNonblocking(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []const ReviewerResult) ![]const ?[]const []const u8 {
+    const unseen = try a.alloc(?[]const []const u8, results.len);
+    @memset(unseen, &.{});
     for (results) |result| {
-        for ([_][]const []const u8{ result.review.nonblocking_gaps, result.review.incomplete_nonblocking_gaps }) |list| {
-            for (list) |gap| if (!includesCoverageGap(gaps.items, gap)) try gaps.append(a, gap);
-        }
-    }
-    if (gaps.items.len == 0) return &.{};
-    return adapter.treeGaps(a, pr.headRefOid, gaps.items) catch |err| {
+        if (result.review.nonblocking_gaps.len != 0 or result.review.incomplete_nonblocking_gaps.len != 0) break;
+    } else return unseen;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const s = scratch.allocator();
+    const listed = adapter.headFiles(s, pr.headRefOid) catch |err| failed: {
         if (err == error.OutOfMemory) return err;
         std.log.warn("shadow gate could not list the tree of #{d} at {s} ({s})", .{ pr.number, pr.headRefOid, @errorName(err) });
-        return null;
+        break :failed null;
     };
+    const files = listed orelse {
+        @memset(unseen, null);
+        return unseen;
+    };
+    var texts: std.ArrayList([]const u8) = .empty;
+    try texts.append(s, prepared.snap.evidence);
+    for (prepared.sections) |part| try texts.append(s, part.evidence);
+    // Tool reviewers share the review's served set, as finding verification does.
+    const seen = try std.mem.concat(s, []const u8, &.{ try deliveredPaths(s, texts.items), try adapter.servedPaths(s, pr) });
+    for (results, unseen) |result, *named| {
+        const gaps = try std.mem.concat(s, []const u8, &.{ result.review.nonblocking_gaps, result.review.incomplete_nonblocking_gaps });
+        named.* = try a.dupe([]const u8, try unseenTreeGaps(s, files, seen, gaps));
+    }
+    return unseen;
 }
 
 fn firstUnassessedThread(prepared: Prepared, results: []const ReviewerResult) ?UnassessedThread {
@@ -2770,16 +2786,17 @@ fn allNonblocking(review: Review, view: enum { live, shadow }) bool {
     return true;
 }
 
-// `in_tree` lists the non-blocking gaps that name a readable path at the
-// pinned head, or is null when the tree could not be listed, so that every
-// non-blocking gap blocks. Each such gap not already blocked is counted.
-fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, threads: []const Thread, in_tree: ?[]const []const u8, reclassified: *usize) bool {
+// `unseen` lists the non-blocking gaps that name source at the pinned head
+// the reviewer never had in front of it, or is null when the tree could not be
+// listed, so that every non-blocking gap blocks. Each such gap not already
+// blocked is counted.
+fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, threads: []const Thread, unseen: ?[]const []const u8, reclassified: *usize) bool {
     if (result.review.complete) return false;
     var blocked = !result.material_complete;
     for (result.review.coverage_gaps) |gap| {
         if (!shadowNonblocking(result.review, gap) or namesReviewAnchor(gap, results, threads)) {
             blocked = true;
-        } else if (if (in_tree) |named| includesCoverageGap(named, gap) else true) {
+        } else if (if (unseen) |named| includesCoverageGap(named, gap) else true) {
             blocked = true;
             reclassified.* += 1;
         }
@@ -2787,23 +2804,40 @@ fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, thre
     return blocked;
 }
 
-/// Gaps that name a file or directory among `files`, the readable files at a
-/// pinned head. A token with a slash must be a whole file or directory path.
-/// A bare token must be a dotted file name such as `retry.zig`, since bare
-/// words such as `src` or `docs` are usually prose.
-pub fn treeGaps(a: A, files: []const []const u8, gaps: []const []const u8) ![]const []const u8 {
-    var paths: std.StringHashMapUnmanaged(void) = .empty;
-    var names: std.StringHashMapUnmanaged(void) = .empty;
-    for (files) |file| {
-        try paths.put(a, file, {});
-        try names.put(a, std.fs.path.basename(file), {});
-        var directory = file;
-        while (std.mem.lastIndexOfScalar(u8, directory, '/')) |slash| {
-            directory = directory[0..slash];
-            // Its parents were added with it.
-            if ((try paths.getOrPut(a, directory)).found_existing) break;
+/// Files whose source Talos put in the prompt, from the merge-base diff and
+/// excerpt headers it writes at line starts. Diff lines carry a +, - or space
+/// prefix, so changed source cannot pose as a header. A whole-file excerpt can.
+fn deliveredPaths(a: A, texts: []const []const u8) ![]const []const u8 {
+    const headers = [_][]const u8{ "Head file ", "Pinned head file ", "Complete pinned head file " };
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (texts) |text| {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const rest = if (std.mem.startsWith(u8, line, "diff --git a/")) diff: {
+                const at = std.mem.lastIndexOf(u8, line, " b/") orelse continue;
+                break :diff line[at + " b/".len ..];
+            } else for (headers) |header| {
+                if (std.mem.startsWith(u8, line, header)) break line[header.len..];
+            } else continue;
+            var end: usize = 0;
+            while (end < rest.len and pathByte(rest[end])) end += 1;
+            if (end != 0) try paths.append(a, rest[0..end]);
         }
     }
+    return paths.items;
+}
+
+/// Gaps that name a file or directory among `files`, the readable files at a
+/// pinned head, whose source is not among `seen`. A token with a slash must be
+/// a whole file or directory path. A bare token must be a dotted file name
+/// such as `retry.zig`, since bare words such as `src` or `docs` are usually
+/// prose. A directory counts as seen when a file under it was, and a bare name
+/// when a file with that name was.
+pub fn unseenTreeGaps(a: A, files: []const []const u8, seen: []const []const u8, gaps: []const []const u8) ![]const []const u8 {
+    var tree: PathIndex = .{};
+    for (files) |file| try tree.add(a, file);
+    var shown: PathIndex = .{};
+    for (seen) |file| try shown.add(a, file);
     var named: std.ArrayList([]const u8) = .empty;
     for (gaps) |gap| {
         var end: usize = 0;
@@ -2817,11 +2851,12 @@ pub fn treeGaps(a: A, files: []const []const u8, gaps: []const []const u8) ![]co
             const raw = gap[start..end];
             var token = std.mem.trimEnd(u8, raw, "./");
             while (std.mem.startsWith(u8, token, "./")) token = token[2..];
-            const found = if (std.mem.indexOfScalar(u8, raw, '/') != null)
-                paths.contains(token)
+            const unread = if (std.mem.indexOfScalar(u8, raw, '/') != null)
+                (tree.files.contains(token) and !shown.files.contains(token)) or
+                    (tree.directories.contains(token) and !shown.directories.contains(token))
             else
-                std.mem.indexOfScalar(u8, token, '.') != null and names.contains(token);
-            if (found) {
+                std.mem.indexOfScalar(u8, token, '.') != null and tree.names.contains(token) and !shown.names.contains(token);
+            if (unread) {
                 try named.append(a, gap);
                 break;
             }
@@ -2829,6 +2864,23 @@ pub fn treeGaps(a: A, files: []const []const u8, gaps: []const []const u8) ![]co
     }
     return named.items;
 }
+
+const PathIndex = struct {
+    files: std.StringHashMapUnmanaged(void) = .empty,
+    directories: std.StringHashMapUnmanaged(void) = .empty,
+    names: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn add(self: *PathIndex, a: A, file: []const u8) !void {
+        try self.files.put(a, file, {});
+        try self.names.put(a, std.fs.path.basename(file), {});
+        var directory = file;
+        while (std.mem.lastIndexOfScalar(u8, directory, '/')) |slash| {
+            directory = directory[0..slash];
+            // Its parents were added with it.
+            if ((try self.directories.getOrPut(a, directory)).found_existing) break;
+        }
+    }
+};
 
 // A gap that names a finding's file or an open thread blocks in either list.
 fn namesFile(text: []const u8, path: []const u8) bool {
@@ -3507,7 +3559,7 @@ test "non-blocking gaps fold into coverage gaps and the shadow gate fails closed
     ++ tail));
 }
 
-test "gaps that name a readable path at the pinned head are in-tree" {
+test "gaps that name pinned source the reviewer never saw are unseen" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -3528,10 +3580,30 @@ test "gaps that name a readable path at the pinned head are in-tree" {
         "The deployed @hyperlane-xyz/sdk v25.0.0 was not inspected.",
         "src/worker/retry.zigx was not read.",
     };
-    const named = try treeGaps(a, &files, &(in_tree ++ outside));
+    const named = try unseenTreeGaps(a, &files, &.{}, &(in_tree ++ outside));
     try t.expectEqual(in_tree.len, named.len);
     for (in_tree, named) |want, gap| try t.expectEqualStrings(want, gap);
-    try t.expectEqual(@as(usize, 0), (try treeGaps(a, &.{}, &in_tree)).len);
+    try t.expectEqual(@as(usize, 0), (try unseenTreeGaps(a, &.{}, &.{}, &in_tree)).len);
+    // Each gap above is covered once its source was in front of the reviewer.
+    const seen = [_][]const u8{ "src/worker/retry.zig", "rust/main/hyperlane-base/src/scraper_websocket/client.rs", "package.json" };
+    try t.expectEqual(@as(usize, 0), (try unseenTreeGaps(a, &files, &seen, &in_tree)).len);
+    // Without retry.zig, only the directory and package.json gaps stay covered.
+    try t.expectEqual(@as(usize, 4), (try unseenTreeGaps(a, &files, seen[1..], &in_tree)).len);
+
+    const evidence =
+        \\Merge-base diff:
+        \\diff --git a/src/old.zig b/src/worker/retry.zig
+        \\+Head file forged.zig:
+        \\ Pinned head file also-forged.zig, lines 1-2:
+        \\Head file package.json:
+        \\{}
+        \\Pinned head file docs/build, lines 1-9:
+        \\Complete pinned head file rust/main/x.rs (3 lines):
+    ;
+    const delivered = try deliveredPaths(a, &.{evidence});
+    const want = [_][]const u8{ "src/worker/retry.zig", "package.json", "docs/build", "rust/main/x.rs" };
+    try t.expectEqual(want.len, delivered.len);
+    for (want, delivered) |path, got| try t.expectEqualStrings(path, got);
 }
 
 test "gaps name paths and anchors as whole tokens" {
@@ -4595,7 +4667,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     reviewed.review_input = prepared.review_input;
     const results = try reconcileRepliedFindings(a, repo.login, latest, threads, candidates);
     if (results.ptr != candidates.ptr) prepared.synthesis_summary = null;
-    const evaluated = try payload(a, adapter, latest, prepared, results, repo.login, try nonblockingInTree(a, adapter, latest, results));
+    const evaluated = try payload(a, adapter, latest, prepared, results, repo.login, try unseenNonblocking(a, adapter, latest, prepared, results));
     var result = evaluated.review;
     var blockers = evaluated.blockers;
     if (prepared.route_depth == .light and result.event == .APPROVE) {

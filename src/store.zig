@@ -634,7 +634,7 @@ fn recordVerdict(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []con
         .shadow_clean = detail.coverage.shadow_clean,
         .shadow_would_approve = detail.coverage.shadow_would_approve,
         .approval_lost_to_nonblocking = detail.coverage.approval_lost_to_nonblocking,
-        .nonblocking_in_tree = detail.coverage.nonblocking_in_tree,
+        .nonblocking_unseen = detail.coverage.nonblocking_unseen,
         .reviewer_gaps = reviewer_gaps,
         .publication = if (detail.publication == .verified) .verified else .local,
         .disposition = detail.disposition,

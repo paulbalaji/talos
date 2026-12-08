@@ -42,6 +42,7 @@ const Fake = struct {
     pinned_snapshot: ?core.Snapshot = null,
     // Readable files at the pinned head. Null when the tree cannot be listed.
     head_files: ?[]const []const u8 = &.{},
+    served_paths: []const []const u8 = &.{},
     all_anchors: bool = false,
     optional_source: []const u8 = "",
     previous_delta: []const u8 = "",
@@ -109,8 +110,12 @@ const Fake = struct {
         };
     }
 
-    pub fn treeGaps(self: *Fake, a: io.A, _: []const u8, gaps: []const []const u8) !?[]const []const u8 {
-        return try core.treeGaps(a, self.head_files orelse return null, gaps);
+    pub fn headFiles(self: *Fake, _: io.A, _: []const u8) !?[]const []const u8 {
+        return self.head_files;
+    }
+
+    pub fn servedPaths(self: *Fake, _: io.A, _: core.Pull) ![]const []const u8 {
+        return self.served_paths;
     }
 
     pub fn supplement(self: *Fake, _: core.Pull, _: ?[]const u8, _: []const core.EvidenceRequest) !struct {
@@ -410,7 +415,7 @@ test "moving gaps between lists leaves the live verdict unchanged and keeps non-
         try t.expectEqual(case.shadow, detail.coverage.material_complete);
         try t.expectEqual(case.shadow, detail.coverage.shadow_clean);
         try t.expectEqual(case.shadow, detail.coverage.shadow_would_approve);
-        try t.expectEqual(@as(usize, 0), detail.coverage.nonblocking_in_tree);
+        try t.expectEqual(@as(usize, 0), detail.coverage.nonblocking_unseen);
         try t.expectEqual(@as(usize, 2), detail.coverage.reviewers[0].gaps.len);
         try t.expectEqual(case.public, std.mem.indexOf(u8, result.body, "README example") != null);
         try t.expectEqual(case.shadow, detail.coverage.approval_lost_to_nonblocking);
@@ -469,7 +474,7 @@ test "a non-blocking gap on a finding file or open thread still blocks the shado
     }
 }
 
-test "a non-blocking gap naming a readable path at the pinned head still blocks the shadow gate" {
+test "a non-blocking gap naming pinned source the reviewer never saw still blocks the shadow gate" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -479,21 +484,31 @@ test "a non-blocking gap naming a readable path at the pinned head still blocks 
         \\"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
     ;
     const files = [_][]const u8{ "src/retry.zig", "deploy/relayer.yaml" };
-    const cases = [_]struct { gap: []const u8, files: ?[]const []const u8, material: bool }{
+    const diffed = "Merge-base diff:\ndiff --git a/src/retry.zig b/src/retry.zig\n+Head file deploy/relayer.yaml:\n";
+    const excerpted = "Pinned head file deploy/relayer.yaml, lines 1-9:\nimage: relayer\n";
+    const ci = "CI runs src/retry.zig with the deployed relayer.yaml, which cannot change the verdict.";
+    const cases = [_]struct { gap: []const u8, files: ?[]const []const u8, evidence: []const u8 = "", served: []const []const u8 = &.{}, material: bool }{
         .{ .gap = "The GHCR image digest cannot change the verdict.", .files = &files, .material = true },
         .{ .gap = "src/retry.zig only logs and cannot change the verdict.", .files = &files, .material = false },
         .{ .gap = "Nothing under deploy/ can change the verdict.", .files = &files, .material = false },
         .{ .gap = "The deployed relayer.yaml cannot change the verdict.", .files = &files, .material = false },
         .{ .gap = "src/retry.zig only logs and cannot change the verdict.", .files = &.{}, .material = true },
+        // Source in the diff, an excerpt or a tool result was in front of the reviewer.
+        .{ .gap = "src/retry.zig only logs and cannot change the verdict.", .files = &files, .evidence = diffed, .material = true },
+        .{ .gap = ci, .files = &files, .evidence = diffed, .material = false },
+        .{ .gap = ci, .files = &files, .evidence = diffed ++ excerpted, .material = true },
+        .{ .gap = ci, .files = &files, .evidence = diffed, .served = &.{"deploy/relayer.yaml"}, .material = true },
+        .{ .gap = "Nothing under deploy/ can change the verdict.", .files = &files, .served = &.{"deploy/relayer.yaml"}, .material = true },
         // An unlisted tree blocks every non-blocking gap.
         .{ .gap = "The GHCR image digest cannot change the verdict.", .files = null, .material = false },
     };
     var live: ?core.Event = null;
     for (cases) |case| {
         for ([_][]const u8{ "true", "false" }) |declared| {
-            var fake: Fake = .{ .a = a, .result = clean, .head_files = case.files };
+            var fake: Fake = .{ .a = a, .result = clean, .head_files = case.files, .served_paths = case.served };
             var job: core.Job = .{ .number = fixture_pull.number, .head = head };
-            const prepared = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+            var prepared = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+            prepared.snap.evidence = case.evidence;
             const review = try core.parseReview(a, try io.fmt(a, "{{\"complete\":{s},\"nonblocking_gaps\":[{s}],{s}", .{ declared, try io.json(a, case.gap), tail }));
             const result = (try core.finish(a, &fake, configured, &job, prepared, &.{
                 .{ .engine = .codex, .review = review, .material_complete = core.materialComplete(review, &.{}, &.{}) },
@@ -501,7 +516,7 @@ test "a non-blocking gap naming a readable path at the pinned head still blocks 
             const detail = result.explanation.?;
             try t.expectEqual(case.material, detail.coverage.material_complete);
             try t.expectEqual(case.material, detail.coverage.shadow_would_approve);
-            try t.expectEqual(@as(usize, @intFromBool(!case.material)), detail.coverage.nonblocking_in_tree);
+            try t.expectEqual(@as(usize, @intFromBool(!case.material)), detail.coverage.nonblocking_unseen);
             try t.expect(!detail.coverage.complete);
             // The live verdict never moves.
             if (live) |event| try t.expectEqual(event, result.event) else live = result.event;
