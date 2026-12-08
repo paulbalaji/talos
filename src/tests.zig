@@ -2310,7 +2310,7 @@ test "a rereview keeps lower severity findings on unchanged code local" {
     configured.approvals = true;
     const nearby = "diff --git a/src/watch.rs b/src/watch.rs\n--- a/src/watch.rs\n+++ b/src/watch.rs\n@@ -16 +16 @@\n-old\n+new\n";
     const Notes = @FieldType(core.ReviewRecord, "notes");
-    const Outcome = enum { local, carried, inline_post, body_post };
+    const Outcome = enum { local, inline_post, body_post };
     const Case = struct {
         name: []const u8,
         result: []const u8 = findingAt("P3"),
@@ -2344,7 +2344,7 @@ test "a rereview keeps lower severity findings on unchanged code local" {
             .previous_notes = &.{.{ .path = "src/caller.rs", .line = 7, .disposition = .new }},
             .outcome = .body_post,
         },
-        .{ .name = "finding the last review reported", .previous_notes = &.{.{ .path = "src/watch.rs", .line = 22, .disposition = .new }}, .outcome = .carried },
+        .{ .name = "finding near one the last review reported", .previous_notes = &.{.{ .path = "src/watch.rs", .line = 22, .disposition = .new }}, .outcome = .local },
         .{ .name = "finding the last review kept local", .previous_notes = &.{.{ .path = "src/watch.rs", .line = 20, .disposition = .non_blocking }}, .outcome = .local },
         .{ .name = "base branch changed", .previous_base = .{ .oid = base, .ref = "release" }, .scoped = false },
         .{ .name = "manual same-head rerun", .previous = head, .manual_rerun = true, .scoped = false },
@@ -2370,13 +2370,11 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         try t.expectEqual(local, std.mem.indexOf(u8, result.body, "1 lower-severity finding on code unchanged since the last review stayed local:\n- src/watch.rs:20.") != null);
         try t.expectEqual(@as(usize, @intFromBool(local)), result.explanation.?.coverage.unchanged_findings);
         try t.expectEqual(case.outcome == .inline_post or case.outcome == .body_post, hasBlocker(result, "new_findings"));
-        try t.expectEqual(case.outcome == .carried, std.mem.indexOf(u8, result.body, "1 finding from the last review still applies to unchanged code.") != null);
-        if (case.outcome == .carried) try t.expect(hasBlocker(result, "open_findings"));
         try t.expectEqualStrings(if (local) "non_blocking" else "new", @tagName(job.last_review.?.notes[0].disposition));
         try t.expectEqual(case.general, job.last_review.?.general);
         try t.expectEqual(case.general, result.explanation.?.baseline_gap == null);
         try t.expectEqual(case.scoped, result.explanation.?.scoped_since != null);
-        if (case.source_limited or case.outcome == .carried) {
+        if (case.source_limited) {
             try t.expectEqual(@as(usize, 0), fake.posts);
             try t.expectEqual(core.Event.COMMENT, result.event);
             continue;
@@ -2397,6 +2395,13 @@ test "only a published review that saw the whole diff narrows the next rereview"
         .{ .name = "evidence-limited baseline with the whole diff", .gap = null },
         .{ .name = "clipped diff", .clipped = true, .gap = .clipped_diff },
         .{ .name = "comments off", .comments = false, .first = findingOn("P2", "src/caller.rs", "7"), .gap = .unpublished_findings },
+        .{
+            .name = "reviewer reported incomplete coverage",
+            .first =
+            \\{"complete":false,"coverage_gaps":["Could not verify the cursor bound in src/watch.rs."],"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
+            ,
+            .gap = .reviewer_incomplete,
+        },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
