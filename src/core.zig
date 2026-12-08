@@ -3626,7 +3626,7 @@ test "open findings keep the cited thread ID and long gaps are clipped" {
         .existing_open_findings = &[_][]const u8{
             prose,
             "Retry cap MAX_RETRIES still applies with no reply.",
-            "MAX_RETRIES in PRRT_kwDOGhryTs69yuck still lets LOGIC_kwDOGhryTs69 slip.",
+            "LOGIC_kwDOGhryTs69 and MAX_RETRIES guard PRRT_kwDOGhryTs69yuck.",
             " thread-1 ",
             "PRRT_kwDOGhryTs6_-DOu",
         },
