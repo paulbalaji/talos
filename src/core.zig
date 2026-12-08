@@ -713,6 +713,10 @@ pub const Explanation = struct {
     publication: enum { preview, local, pending, verified },
     disposition: ?PublicationDisposition = null,
     github_review_id: ?u64 = null,
+    // The earlier head that scoped new P2 and P3 findings in this review.
+    scoped_since: ?[]const u8 = null,
+    // Why this review cannot scope the next rereview. Null when it can.
+    baseline_gap: ?BaselineGap = null,
 
     pub fn publicationReason(self: Explanation) ?PublicationDisposition {
         if (self.disposition) |reason| return reason;
@@ -787,8 +791,8 @@ pub const ReviewRecord = struct {
     notes: []const ReviewNote,
     omitted: bool = false,
     clean_source: ?CleanSourceProof = null,
-    // A complete, published general review can scope the next rereview to
-    // what changed after it.
+    // A published general review that saw the whole PR diff can scope the
+    // next rereview to what changed after it.
     general: bool = false,
 };
 
@@ -1377,24 +1381,39 @@ const PriorDelta = struct {
 };
 
 const RereviewScope = struct {
+    since: []const u8,
     changed: []const review_sections.ChangedSpan,
     notes: []const ReviewNote,
 };
 
-// Lines changed since the last complete, published general review on the same
-// base. Requested focuses, all-model reviews and manual reruns keep their full
+pub const BaselineGap = enum { focused_review, clipped_diff, unpublished_findings };
+
+// A rereview may only skip code the baseline reviewer actually saw. Missing
+// supplementary context does not disqualify a baseline. A clipped diff or a
+// finding the author never saw does.
+fn baselineGap(prepared: Prepared, evaluated: EvaluatedReview, permitted: bool) ?BaselineGap {
+    if (!prepared.options.general()) return .focused_review;
+    const plan = prepared.coverage_plan orelse return .clipped_diff;
+    if (plan.missing_changed_files != 0 or plan.planned_source_units + plan.reused_source_units != plan.required_source_units)
+        return .clipped_diff;
+    if (evaluated.coverage.omitted_findings != 0 or (evaluated.has_new_findings and !permitted)) return .unpublished_findings;
+    return null;
+}
+
+// Lines changed since the last published general review that saw the whole
+// PR diff on the same base. Requested focuses, all-model reviews and manual reruns keep their full
 // scope. Null when Git cannot prove which lines are unchanged.
 fn rereviewScope(a: A, adapter: anytype, pr: Pull, job: Job, merge_base: []const u8, options: ReviewOptions) !?RereviewScope {
     const record = job.last_review orelse return null;
     if (!record.general or !options.general() or options.all_models) return null;
     if (!eq(u8, record.base.ref, pr.baseRefName) or !eq(u8, record.merge_base, merge_base)) return null;
     if (eq(u8, record.head, pr.headRefOid)) {
-        return if (job.manual_rerun) null else .{ .changed = &.{}, .notes = record.notes };
+        return if (job.manual_rerun) null else .{ .since = record.head, .changed = &.{}, .notes = record.notes };
     }
     if (!@hasDecl(std.meta.Child(@TypeOf(adapter)), "changedLines")) return null;
     const patch = try adapter.changedLines(pr, record.head) orelse return null;
     const changed = try review_sections.changedSpans(a, patch) orelse return null;
-    return .{ .changed = changed, .notes = record.notes };
+    return .{ .since = record.head, .changed = changed, .notes = record.notes };
 }
 
 const FindingScope = enum { publish, local, carried };
@@ -4230,6 +4249,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     }
     const disposition: PublicationDisposition = if (permitted) .ready_to_publish else duplicate orelse
         if (blockers.contains(.draft)) .draft else if (blockers.contains(.own_pr)) .own_pr else if (blockers.contains(.unknown_author)) .unknown_author else if (!enabled) .repository_policy else if (!evaluated.coverage.complete or blockers.contains(.unassessed_threads)) .insufficient_evidence else .no_material_change;
+    const baseline_gap = baselineGap(prepared, evaluated, permitted);
     const reasons = try a.alloc(ApprovalBlocker, blockers.count());
     var blocker_iter = blockers.iterator();
     for (reasons) |*reason| reason.* = blocker_iter.next().?;
@@ -4257,6 +4277,8 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
             .warp_check = prepared.snap.warp_check,
             .publication = if (prepared.dry) .preview else if (permitted) .pending else .local,
             .disposition = if (prepared.dry) null else disposition,
+            .scoped_since = if (prepared.rereview_scope) |scope| scope.since else null,
+            .baseline_gap = baseline_gap,
         },
     };
     if (prepared.dry) return saved;
@@ -4284,10 +4306,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.review_input = reviewed.review_input;
     job.awaiting_checks = reviewed.awaiting_checks;
     job.awaiting_ready = reviewed.awaiting_ready;
-    // A local finding was never shown to the author, so that review cannot
-    // narrow the next one.
-    const general = prepared.options.general() and evaluated.coverage.complete and (permitted or !evaluated.has_new_findings);
-    job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, general);
+    job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, baseline_gap == null);
     if (evaluated.review.event == .APPROVE and prepared.route_depth != .light) {
         if (try cleanSourceKey(a, repo, prepared)) |key| {
             const providers = try a.alloc(Engine, results.len);

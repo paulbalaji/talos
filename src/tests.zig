@@ -2283,6 +2283,20 @@ fn findingOn(comptime severity: []const u8, comptime path: []const u8, comptime 
 
 const unrelated_change = "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-old\n+new\n";
 
+// A snapshot whose merge-base diff the reviewer saw whole, or only in part.
+fn diffSnapshot(evidence_limited: bool, clipped: bool) core.Snapshot {
+    const first = "diff --git a/src/watch.rs b/src/watch.rs\n--- a/src/watch.rs\n+++ b/src/watch.rs\n@@ -20 +20 @@\n-old\n+new\n";
+    const patch = first ++ "@@ -40 +40 @@\n-old\n+new\n";
+    const thread_gap: []const []const u8 = &.{"Source sections included only excerpts from selected review threads."};
+    return .{
+        .merge_base = base,
+        .evidence = if (clipped) first else patch,
+        .limited = evidence_limited or clipped,
+        .coverage_reasons = if (evidence_limited) thread_gap else if (clipped) &.{"Source exceeded the review context budget"} else &.{},
+        .diff = .{ .patch = patch, .start = 0, .end = patch.len },
+    };
+}
+
 fn hasBlocker(result: core.Result, blocker: []const u8) bool {
     for (result.explanation.?.blockers) |found| if (std.mem.eql(u8, @tagName(found), blocker)) return true;
     return false;
@@ -2310,18 +2324,19 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         source_limited: bool = false,
         outcome: Outcome = .inline_post,
         general: bool = true,
+        scoped: bool = true,
     };
     const cases = [_]Case{
         .{ .name = "P3 on an unchanged line", .outcome = .local },
-        .{ .name = "P3 on an unchanged line with limited coverage", .source_limited = true, .outcome = .local, .general = false },
+        .{ .name = "P3 on an unchanged line with limited evidence", .source_limited = true, .outcome = .local },
         .{ .name = "P2 on a same-head rereview", .result = findingAt("P2"), .previous = head, .changed_lines = null, .outcome = .local },
         .{ .name = "P3 within four lines of a change", .changed_lines = nearby },
         .{ .name = "P1 on an unchanged line", .result = findingAt("P1") },
-        .{ .name = "changed lines unavailable", .changed_lines = null },
-        .{ .name = "unreadable diff", .changed_lines = "New changeset entry: fee config." },
-        .{ .name = "baseline was not a complete published general review", .previous_general = false },
-        .{ .name = "focused rereview", .options = .{ .focus = .@"perf-maxxing", .explicit_mode = true }, .general = false },
-        .{ .name = "first review", .previous = null },
+        .{ .name = "changed lines unavailable", .changed_lines = null, .scoped = false },
+        .{ .name = "unreadable diff", .changed_lines = "New changeset entry: fee config.", .scoped = false },
+        .{ .name = "baseline did not qualify", .previous_general = false, .scoped = false },
+        .{ .name = "focused rereview", .options = .{ .focus = .@"perf-maxxing", .explicit_mode = true }, .general = false, .scoped = false },
+        .{ .name = "first review", .previous = null, .scoped = false },
         .{ .name = "finding outside the PR diff", .result = findingOn("P2", "src/caller.rs", "7"), .outcome = .body_post },
         .{
             .name = "body-only finding the last review reported",
@@ -2331,12 +2346,12 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         },
         .{ .name = "finding the last review reported", .previous_notes = &.{.{ .path = "src/watch.rs", .line = 22, .disposition = .new }}, .outcome = .carried },
         .{ .name = "finding the last review kept local", .previous_notes = &.{.{ .path = "src/watch.rs", .line = 20, .disposition = .non_blocking }}, .outcome = .local },
-        .{ .name = "base branch changed", .previous_base = .{ .oid = base, .ref = "release" } },
-        .{ .name = "manual same-head rerun", .previous = head, .manual_rerun = true },
+        .{ .name = "base branch changed", .previous_base = .{ .oid = base, .ref = "release" }, .scoped = false },
+        .{ .name = "manual same-head rerun", .previous = head, .manual_rerun = true, .scoped = false },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
-        var fake: Fake = .{ .a = a, .result = case.result, .changed_lines = case.changed_lines, .source_limited = case.source_limited };
+        var fake: Fake = .{ .a = a, .result = case.result, .changed_lines = case.changed_lines, .pinned_snapshot = diffSnapshot(case.source_limited, false) };
         var job: core.Job = .{
             .number = fixture_pull.number,
             .head = head,
@@ -2359,6 +2374,8 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         if (case.outcome == .carried) try t.expect(hasBlocker(result, "open_findings"));
         try t.expectEqualStrings(if (local) "non_blocking" else "new", @tagName(job.last_review.?.notes[0].disposition));
         try t.expectEqual(case.general, job.last_review.?.general);
+        try t.expectEqual(case.general, result.explanation.?.baseline_gap == null);
+        try t.expectEqual(case.scoped, result.explanation.?.scoped_since != null);
         if (case.source_limited or case.outcome == .carried) {
             try t.expectEqual(@as(usize, 0), fake.posts);
             try t.expectEqual(core.Event.COMMENT, result.event);
@@ -2371,27 +2388,38 @@ test "a rereview keeps lower severity findings on unchanged code local" {
     }
 }
 
-test "a local or incomplete review cannot narrow the next rereview" {
+test "only a published review that saw the whole diff narrows the next rereview" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]bool{ false, true }) |comments_off| {
+    const Case = struct { name: []const u8, comments: bool = true, clipped: bool = false, first: []const u8 = clean, gap: ?core.BaselineGap };
+    const cases = [_]Case{
+        .{ .name = "evidence-limited baseline with the whole diff", .gap = null },
+        .{ .name = "clipped diff", .clipped = true, .gap = .clipped_diff },
+        .{ .name = "comments off", .comments = false, .first = findingOn("P2", "src/caller.rs", "7"), .gap = .unpublished_findings },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
         var configured = repo;
         configured.approvals = true;
-        configured.comments = !comments_off;
-        var fake: Fake = .{ .a = a, .result = findingAt("P2"), .source_limited = !comments_off, .changed_lines = unrelated_change };
+        configured.comments = case.comments;
+        var fake: Fake = .{ .a = a, .result = case.first, .changed_lines = unrelated_change, .pinned_snapshot = diffSnapshot(!case.clipped, case.clipped) };
         fake.target.headRefOid = changed;
         var first: core.Job = .{ .number = fixture_pull.number, .head = changed };
-        _ = (try core.run(a, &fake, configured, &first, .scheduled)).?;
-        try t.expect(!first.last_review.?.general);
+        const baseline = (try core.run(a, &fake, configured, &first, .scheduled)).?;
+        try t.expectEqual(case.gap, baseline.explanation.?.baseline_gap);
+        try t.expectEqual(case.gap == null, first.last_review.?.general);
 
         fake.target.headRefOid = head;
-        fake.source_limited = false;
+        fake.result = findingAt("P2");
+        fake.pinned_snapshot = diffSnapshot(false, false);
         var next: core.Job = .{ .number = fixture_pull.number, .head = head, .last_review = first.last_review };
         const result = (try core.run(a, &fake, configured, &next, .scheduled)).?;
-        try t.expect(hasBlocker(result, "new_findings"));
-        try t.expectEqual(core.Event.COMMENT, result.event);
-        try t.expectEqual(@as(usize, 0), result.explanation.?.coverage.unchanged_findings);
+        const scoped = case.gap == null;
+        try t.expectEqual(!scoped, hasBlocker(result, "new_findings"));
+        try t.expectEqual(if (scoped) core.Event.APPROVE else core.Event.COMMENT, result.event);
+        try t.expectEqual(@as(usize, @intFromBool(scoped)), result.explanation.?.coverage.unchanged_findings);
+        if (scoped) try t.expectEqualStrings(changed, result.explanation.?.scoped_since.?);
     }
 }
 
