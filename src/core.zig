@@ -4,6 +4,7 @@ const io = @import("io.zig");
 const stack = @import("stack.zig");
 const routing = @import("routing.zig");
 const review_sections = @import("review_sections.zig");
+const source_files = @import("source.zig");
 const repeat_review = @import("repeat_review.zig");
 const warp_check = @import("warp_check.zig");
 const A = io.A;
@@ -688,6 +689,8 @@ const Coverage = struct {
     truncated_threads: usize,
     truncated_open_threads: usize = 0,
     omitted_findings: usize,
+    // New P2 and P3 findings on code unchanged since the previous reviewed head stay local.
+    unchanged_findings: usize = 0,
     reviewers: []const ReviewerCoverage,
     unassessed_thread: ?UnassessedThread = null,
     coverage_plan: ?CoveragePlan = null,
@@ -710,6 +713,10 @@ pub const Explanation = struct {
     publication: enum { preview, local, pending, verified },
     disposition: ?PublicationDisposition = null,
     github_review_id: ?u64 = null,
+    // The earlier head that scoped new P2 and P3 findings in this review.
+    scoped_since: ?[]const u8 = null,
+    // Why this review cannot scope the next rereview. Null when it can.
+    baseline_gap: ?BaselineGap = null,
 
     pub fn publicationReason(self: Explanation) ?PublicationDisposition {
         if (self.disposition) |reason| return reason;
@@ -784,6 +791,9 @@ pub const ReviewRecord = struct {
     notes: []const ReviewNote,
     omitted: bool = false,
     clean_source: ?CleanSourceProof = null,
+    // A published general review that saw the whole PR diff can scope the
+    // next rereview to what changed after it.
+    general: bool = false,
 };
 
 const CleanSourceProof = struct { key: [32]u8, providers: []const Engine, route: routing.Depth };
@@ -822,6 +832,8 @@ pub const Job = struct {
     // Completed clean reviews that the old policy held for CI get one rereview.
     awaiting_checks: bool = false,
     awaiting_ready: bool = false,
+    // An operator asked to review this head again in full.
+    manual_rerun: bool = false,
     followup_id: [16]u8 = @splat(0),
 
     pub fn schedulable(self: Job) bool {
@@ -871,6 +883,7 @@ pub const Job = struct {
         self.route_report = null;
         self.verdict = null;
         self.options = .{};
+        self.manual_rerun = false;
     }
 };
 pub const Seen = struct { number: u32, head: []const u8, is_draft: bool = false, title: []const u8 = "" };
@@ -981,6 +994,7 @@ pub const Entry = struct {
                 job.route_report = null;
                 job.review_input = null;
                 job.verdict = null;
+                job.manual_rerun = rerun;
                 // Use a fresh receipt without republishing unchanged findings.
                 job.followup = rerun or job.receipt != null or job.last_review != null;
                 if (job.followup) io.system().random(&job.followup_id);
@@ -1365,6 +1379,57 @@ const PriorDelta = struct {
     evidence: []const u8 = "",
     coverage_reasons: []const []const u8 = &.{},
 };
+
+const RereviewScope = struct {
+    since: []const u8,
+    changed: []const review_sections.ChangedSpan,
+};
+
+pub const BaselineGap = enum { focused_review, clipped_diff, reviewer_incomplete, unpublished_findings };
+
+// A rereview may only skip code the baseline reviewers saw and finished
+// assessing. Snapshot limits on thread excerpts or conversation do not
+// disqualify a baseline. A clipped diff, a reviewer reporting incomplete
+// coverage, or a finding the author never saw does.
+fn baselineGap(prepared: Prepared, results: []const ReviewerResult, evaluated: EvaluatedReview, permitted: bool) ?BaselineGap {
+    if (!prepared.options.general()) return .focused_review;
+    const plan = prepared.coverage_plan orelse return .clipped_diff;
+    if (plan.missing_changed_files != 0 or plan.planned_source_units + plan.reused_source_units != plan.required_source_units)
+        return .clipped_diff;
+    for (results) |result| if (!result.review.complete) return .reviewer_incomplete;
+    if (evaluated.coverage.omitted_findings != 0 or (evaluated.has_new_findings and !permitted)) return .unpublished_findings;
+    return null;
+}
+
+// Lines changed since the last published general review that saw the whole
+// PR diff on the same base. Requested focuses, all-model reviews and manual reruns keep their full
+// scope. Null when Git cannot prove which lines are unchanged.
+fn rereviewScope(a: A, adapter: anytype, pr: Pull, job: Job, merge_base: []const u8, options: ReviewOptions) !?RereviewScope {
+    const record = job.last_review orelse return null;
+    if (!record.general or !options.general() or options.all_models) return null;
+    if (!eq(u8, record.base.ref, pr.baseRefName) or !eq(u8, record.merge_base, merge_base)) return null;
+    if (eq(u8, record.head, pr.headRefOid)) {
+        return if (job.manual_rerun) null else .{ .since = record.head, .changed = &.{} };
+    }
+    if (!@hasDecl(std.meta.Child(@TypeOf(adapter)), "changedLines")) return null;
+    const patch = try adapter.changedLines(pr, record.head) orelse return null;
+    const changed = try review_sections.changedSpans(a, patch) orelse return null;
+    return .{ .since = record.head, .changed = changed };
+}
+
+// Each new head gets a full rereview, and reviewers can raise fresh nits on
+// code that earlier rounds already saw. Keep those local so the author can
+// converge. Blockers, findings outside the PR diff and findings near changed
+// lines still publish. The baseline posted its own in-diff findings, so open
+// threads keep blocking through thread assessment.
+fn keepLocal(prepared: Prepared, group: FindingGroup, anchored: bool) bool {
+    const scope = prepared.rereview_scope orelse return false;
+    if (!anchored) return false;
+    for (group.notes.items) |note| if (@backingInt(note.severity) < @backingInt(Severity.P2)) return false;
+    // The changed-line diff excludes sensitive paths, so it cannot prove them unchanged.
+    if (source_files.sensitiveComponent(group.path)) return false;
+    return !review_sections.nearChange(scope.changed, group.path, group.line);
+}
 
 fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
@@ -1907,7 +1972,7 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
     return reconciled orelse results;
 }
 
-fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []const ReviewerResult) !ReviewRecord {
+fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []const ReviewerResult, kept_local: []const FindingGroup, general: bool) !ReviewRecord {
     const limit = 16;
     var notes: std.ArrayList(ReviewNote) = .empty;
     var omitted = false;
@@ -1922,10 +1987,13 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
                 omitted = true;
                 break;
             }
+            const local = for (kept_local) |group| {
+                if (group.line == finding.line and eq(u8, group.path, finding.path)) break true;
+            } else false;
             try notes.append(a, .{
                 .path = try a.dupe(u8, finding.path),
                 .line = finding.line,
-                .disposition = .new,
+                .disposition = if (local) .non_blocking else .new,
                 .reason = try a.dupe(u8, reason),
             });
         }
@@ -1982,6 +2050,7 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
         .merge_base = prepared.snap.merge_base,
         .notes = try notes.toOwnedSlice(a),
         .omitted = omitted,
+        .general = general,
     };
 }
 
@@ -2140,6 +2209,7 @@ const EvaluatedReview = struct {
     observations: []const u8,
     has_new_findings: bool,
     has_findings: bool,
+    kept_local: []const FindingGroup = &.{},
     blockers: std.EnumSet(ApprovalBlocker),
     coverage: Coverage,
 };
@@ -2284,7 +2354,15 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .simplicity => "simplicity review",
     };
     try body.print(a, "{c}{s} of `{s}`.", .{ std.ascii.toUpper(scope[0]), scope[1..], pr.headRefOid[0..10] });
-    if (groups.len == 0 and open_findings.len == 0) {
+    const anchors = try a.alloc(bool, groups.len);
+    const local_groups = try a.alloc(bool, groups.len);
+    var new_groups = groups.len;
+    for (groups, anchors, local_groups) |group, *anchored, *local| {
+        anchored.* = try adapter.anchor(pr, snap, group.path, group.line);
+        local.* = keepLocal(prepared, group, anchored.*);
+        new_groups -= @intFromBool(local.*);
+    }
+    if (new_groups == 0 and open_findings.len == 0) {
         try body.appendSlice(a, if (complete) " No new findings." else " No verified new findings.");
     }
     const summary = prepared.synthesis_summary orelse if (results.len == 1) results[0].review.summary else "";
@@ -2298,7 +2376,9 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const details_start = body.items.len;
     var omitted: usize = 0;
     var repeated: usize = 0;
-    for (groups) |group| {
+    var unchanged: std.ArrayList(u8) = .empty;
+    var kept_local: std.ArrayList(FindingGroup) = .empty;
+    for (groups, anchors, local_groups) |group, anchored, local| {
         std.mem.sort(Note, group.notes.items, {}, Note.higherPriority);
         var message: std.ArrayList(u8) = .empty;
         for (group.notes.items) |note| {
@@ -2311,18 +2391,22 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
                 omitted += 1;
             }
         }
-        if (try adapter.anchor(pr, snap, group.path, group.line)) {
-            for (threads) |thread| {
-                if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
-                    eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break;
-            } else {
-                try ranked_comments.append(a, .{
-                    .comment = .{ .path = group.path, .line = group.line, .body = message.items },
-                    .severity = group.notes.items[0].severity,
-                });
-                continue;
-            }
+        const repeats = anchored and for (threads) |thread| {
+            if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
+                eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break true;
+        } else false;
+        if (repeats) {
             repeated += 1;
+        } else if (local) {
+            try kept_local.append(a, group);
+            try unchanged.appendSlice(a, "\n- ");
+            try escape(a, &unchanged, group.path);
+            try unchanged.print(a, ":{d}. {s}", .{ group.line, message.items });
+        } else if (anchored) {
+            try ranked_comments.append(a, .{
+                .comment = .{ .path = group.path, .line = group.line, .body = message.items },
+                .severity = group.notes.items[0].severity,
+            });
         } else {
             const before = body.items.len;
             try body.appendSlice(a, "\n\n");
@@ -2346,6 +2430,12 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     }
     if (repeated != 0) try body.print(a, "\n\n{d} finding{s} already covered by open threads.", .{ repeated, if (repeated == 1) " is" else "s are" });
     if (omitted != 0) try body.print(a, "\n\n{d} findings exceeded the review body limit.", .{omitted});
+    const unchanged_count = kept_local.items.len;
+    if (unchanged_count != 0) {
+        try body.print(a, "\n\n{d} lower-severity finding{s} on code unchanged since the last review stayed local:{s}", .{
+            unchanged_count, if (unchanged_count == 1) "" else "s", unchanged.items,
+        });
+    }
     complete = complete and omitted == 0;
     if (!complete) {
         try body.appendSlice(a, "\n\nReview coverage was limited.");
@@ -2370,7 +2460,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var blockers: std.EnumSet(ApprovalBlocker) = .empty;
     blockers.setPresent(.focused_review, !options.general());
     blockers.setPresent(.limited_coverage, !complete);
-    blockers.setPresent(.new_findings, groups.len != repeated);
+    blockers.setPresent(.new_findings, groups.len != repeated + unchanged_count);
     blockers.setPresent(.open_findings, open_findings.len != 0 or repeated != 0);
     var clean = blockers.count() == 0;
     var unassessed_thread: ?UnassessedThread = null;
@@ -2432,7 +2522,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .public_body = if (requested_summary.items.len != 0) requested_summary.items else unanchored,
         .observations = observations,
         .has_new_findings = unanchored.len != 0 or comments.len != 0,
-        .has_findings = groups.len != 0 or open_findings.len != 0,
+        .has_findings = groups.len != unchanged_count or open_findings.len != 0,
+        .kept_local = kept_local.items,
         .blockers = blockers,
         .coverage = .{
             .complete = complete,
@@ -2443,6 +2534,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .truncated_threads = truncated_threads,
             .truncated_open_threads = truncated_open_threads,
             .omitted_findings = omitted,
+            .unchanged_findings = unchanged_count,
             .reviewers = reviewer_coverage,
             .unassessed_thread = unassessed_thread,
             .coverage_plan = prepared.coverage_plan,
@@ -2632,6 +2724,7 @@ pub const Prepared = struct {
     synthesis_summary: ?[]const u8 = null,
     additional_evidence_limited: bool = false,
     historical_coverage_reasons: []const []const u8 = &.{},
+    rereview_scope: ?RereviewScope = null,
     rereview: bool = false,
     routing_delta: []const u8 = "",
     evidence_requests: []const EvidenceRequest = &.{},
@@ -3752,7 +3845,7 @@ pub fn appendDiscussionUpdate(a: A, prepared: *Prepared, repo: Repo, prior: []co
     var scoped = prepared.snap;
     scoped.evidence = scoped.thread_evidence;
     scoped.nearby_test_start = null;
-    const previous = try recordReview(a, prepared.*, null, prior);
+    const previous = try recordReview(a, prepared.*, null, prior, &.{}, false);
     const briefing =
         "Continue your review using the latest PR description, discussion, ancestor context, and prior review notes below. " ++
         "The source sections are reviewed separately. Check new or updated claims and existing thread dispositions using the pinned excerpts. " ++
@@ -4003,6 +4096,7 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         .dry = dry,
         .review_input = review_input,
         .historical_coverage_reasons = prior_delta.coverage_reasons,
+        .rereview_scope = try rereviewScope(a, adapter, pr, job.*, snap.merge_base, options),
         .rereview = previous != null,
         .routing_delta = if (sections.len != 0 and prior_delta.coverage_reasons.len == 0) prior_delta.evidence else "",
         .onchain_available = registryMain(repo, pr) and !snap.registry_logo_only and repo.routing_mode == .adaptive and options.allowRouting(),
@@ -4142,6 +4236,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     }
     const disposition: PublicationDisposition = if (permitted) .ready_to_publish else duplicate orelse
         if (blockers.contains(.draft)) .draft else if (blockers.contains(.own_pr)) .own_pr else if (blockers.contains(.unknown_author)) .unknown_author else if (!enabled) .repository_policy else if (!evaluated.coverage.complete or blockers.contains(.unassessed_threads)) .insufficient_evidence else .no_material_change;
+    const baseline_gap = baselineGap(prepared, results, evaluated, permitted);
     const reasons = try a.alloc(ApprovalBlocker, blockers.count());
     var blocker_iter = blockers.iterator();
     for (reasons) |*reason| reason.* = blocker_iter.next().?;
@@ -4169,6 +4264,8 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
             .warp_check = prepared.snap.warp_check,
             .publication = if (prepared.dry) .preview else if (permitted) .pending else .local,
             .disposition = if (prepared.dry) null else disposition,
+            .scoped_since = if (prepared.rereview_scope) |scope| scope.since else null,
+            .baseline_gap = baseline_gap,
         },
     };
     if (prepared.dry) return saved;
@@ -4196,7 +4293,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.review_input = reviewed.review_input;
     job.awaiting_checks = reviewed.awaiting_checks;
     job.awaiting_ready = reviewed.awaiting_ready;
-    job.last_review = try recordReview(a, prepared, job.last_review, results);
+    job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, baseline_gap == null);
     if (evaluated.review.event == .APPROVE and prepared.route_depth != .light) {
         if (try cleanSourceKey(a, repo, prepared)) |key| {
             const providers = try a.alloc(Engine, results.len);
