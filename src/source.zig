@@ -45,10 +45,14 @@ const prefetch_seconds = 60;
 // Fetched head text. The default cache budget is 128 MiB, so a full prefetch
 // stays well under it and does not force the next snapshot to evict the cache.
 // Partial clones cannot see a blob's size before fetching it, so Talos fetches
-// in chunks and stops once the measured total passes the limit. The overshoot
-// is at most one chunk.
+// in chunks and stops once the measured total passes the limit. Chunks start
+// small and double only while the average fetched size says the next one fits
+// the remaining budget, so near the limit Talos fetches a few blobs at a time.
+// The overshoot is one chunk of blobs larger than the average so far.
 const prefetch_byte_limit = 64 * 1024 * 1024;
-const prefetch_chunk = 256;
+const prefetch_first_chunk = 32;
+// Keeps a cold 5,000-file tree to about 22 fetches inside prefetch_seconds.
+const prefetch_chunk_limit = 256;
 // Time left for local reads after a cold-blob fetch fails or times out.
 const directory_read_seconds = 2;
 const exact_source_seconds = 30;
@@ -1178,8 +1182,9 @@ pub const Git = struct {
         const timer = try io.Timer.start();
         var fetched: u64 = 0;
         var index: usize = 0;
+        var chunk_len: u64 = prefetch_first_chunk;
         while (index < missing.items.len) {
-            const chunk = missing.items[index..@min(index + prefetch_chunk, missing.items.len)];
+            const chunk = missing.items[index..@min(index + chunk_len, missing.items.len)];
             index += chunk.len;
             const elapsed: u32 = @intCast(@min(timer.read() / std.time.ns_per_s, prefetch_seconds));
             var wants: std.ArrayList(u8) = .empty;
@@ -1197,6 +1202,8 @@ pub const Git = struct {
                 fetched +|= std.fmt.parseUnsigned(u64, line[size + 1 ..], 10) catch return error.InvalidGitBatch;
             }
             if (fetched > byte_limit) return false;
+            const average = @max(fetched / index, 1);
+            chunk_len = @max(@min(chunk_len * 2, prefetch_chunk_limit, (byte_limit - fetched) / average), 1);
         }
         return true;
     }

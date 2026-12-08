@@ -439,7 +439,6 @@ fn invokeReviewer(tools: Local, engine: core.Engine, profile: runner.Profile, sc
         try runner.addToolEnvironment(engine, &env);
         break :active &session;
     } else null else null;
-    defer if (evidence) |active| active.release();
     const reviewer: runner.Runner = .{
         .cmd = tools.command(&env),
         .bin = bin,
@@ -607,8 +606,11 @@ const ReviewWorker = struct {
     started: std.atomic.Value(u32) = .init(0),
     parent_started: ?*std.atomic.Value(u32) = null,
     evidence_target: ?evidence_mcp.Target = null,
+    // Only the job's own worker holds this, never its section workers.
+    evidence_lock: ?std.Io.File = null,
 
     fn destroy(self: *ReviewWorker) void {
+        if (self.evidence_lock) |lock| lock.close(io.system());
         self.arena.deinit();
         std.heap.page_allocator.destroy(self);
     }
@@ -1660,21 +1662,27 @@ const Main = struct {
     }
 
     /// Prefetches the head tree so the tool server can run offline. Null
-    /// leaves the review on the evidence request path.
-    fn evidenceTarget(self: Main, work: *Adapter, number: u32, head: []const u8) !?evidence_mcp.Target {
+    /// leaves the review on the evidence request path. On success the worker
+    /// holds the cache until it is destroyed, so eviction keeps the fetch.
+    fn evidenceTarget(self: Main, work: *ReviewWorker, number: u32) !?evidence_mcp.Target {
+        const head = work.prepared.pr.headRefOid;
         if (!core.validOid(head)) return error.InvalidHead;
-        const git = work.git_source;
+        const git = work.adapter.git_source;
         const cache_path = (try git.cachePath()) orelse return null;
+        const lock = try evidence_mcp.holdCache(self.a, cache_path);
+        errdefer lock.close(io.system());
         if (!try git.prefetchHead(cache_path, head)) return error.EvidencePrefetchIncomplete;
-        const directory = try std.fs.path.join(self.a, &.{ self.db.path, evidence_mcp.ledger_directory, work.repo.name });
+        const directory = try std.fs.path.join(self.a, &.{ self.db.path, evidence_mcp.ledger_directory, work.adapter.repo.name });
         try std.Io.Dir.cwd().createDirPath(io.system(), directory);
-        return .{
+        const target: evidence_mcp.Target = .{
             .talos = try std.process.executablePathAlloc(io.system(), self.a),
             .git = git.bin,
             .git_dir = cache_path,
             .head = head,
             .ledger = try io.fmt(self.a, "{s}/{d}-{s}.jsonl", .{ directory, number, head }),
         };
+        work.evidence_lock = lock;
+        return target;
     }
 
     fn startJob(self: Main, state: *store.State, entry: *core.Entry, job: *core.Job, batch: *ReviewBatch) !void {
@@ -1759,7 +1767,7 @@ const Main = struct {
         }
         work.policy = state.queue_budget;
         if (repo.evidence_tools == .on) {
-            work.evidence_target = self.evidenceTarget(&work.adapter, job.number, work.prepared.pr.headRefOid) catch |err| unavailable: {
+            work.evidence_target = self.evidenceTarget(work, job.number) catch |err| unavailable: {
                 std.log.warn("Evidence tools unavailable for {s}#{d} ({s})", .{ repo.name, job.number, @errorName(err) });
                 break :unavailable null;
             };
@@ -3545,6 +3553,29 @@ test "review workers overlap and use separate scratch directories" {
     try t.expect(!eq(u8, one, two));
     try t.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io.system(), one, .{}));
     try t.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io.system(), two, .{}));
+}
+
+test "a review worker keeps its evidence cache until it is destroyed" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const object_cache: cache.Cache = .{ .a = a, .root = tmp.dir, .repo = .{ .name = "example/repo", .login = "reviewer", .cache_mib = 0 } };
+    var repo_dir = (try object_cache.repoDir(true)).?;
+    defer repo_dir.close(io.system());
+    try repo_dir.createDirPath(io.system(), cache.directory);
+    const root = try tmp.dir.realPathFileAlloc(io.system(), ".", a);
+    const git_dir = try std.fs.path.join(a, &.{ root, "repos", "example", "repo", cache.directory });
+    const work = try std.heap.page_allocator.create(ReviewWorker);
+    work.* = .{ .job = undefined, .batch = undefined, .evidence_lock = try evidence_mcp.holdCache(a, git_dir) };
+    // A snapshot or supplement between prefetch and the reviewers must not evict.
+    try object_cache.evict(repo_dir, io.timestamp());
+    try repo_dir.access(io.system(), cache.directory, .{});
+    work.destroy();
+    try object_cache.evict(repo_dir, io.timestamp());
+    try t.expectError(error.FileNotFound, repo_dir.access(io.system(), cache.directory, .{}));
 }
 
 test "finishing workers repay outstanding reservations after a budget reduction" {

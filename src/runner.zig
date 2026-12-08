@@ -522,18 +522,19 @@ test "codex and kimi argv and files are unchanged without evidence tools" {
     const cwd = try tmp.dir.realPathFileAlloc(io.system(), ".", a);
     const cmd: io.Command = .{ .a = a, .env = &env, .cwd = cwd, .dir = tmp.dir };
     const session = testSession();
-    // Recorded from main before evidence tools existed.
+    // Every Codex run gets the hardened tool surface, tools on or off.
     const codex_today = [_][]const u8{
-        "codex",                   "exec",                            "--ignore-user-config",    "--ignore-rules",            "--ephemeral",
-        "--skip-git-repo-check",   "--sandbox",                       "read-only",               "--json",                    "--color",
-        "never",                   "--disable",                       "shell_tool",              "--disable",                 "apps",
-        "--disable",               "plugins",                         "--disable",               "hooks",                     "--disable",
-        "computer_use",            "--disable",                       "browser_use",             "--disable",                 "multi_agent_v2",
-        "--disable",               "code_mode",                       "-c",                      "approval_policy=\"never\"", "-c",
-        "web_search=\"disabled\"", "-c",                              "project_doc_max_bytes=0", "--disable",                 "fast_mode",
-        "--disable",               "ultrafast_mode",                  "-c",                      "service_tier=\"default\"",  "--output-schema",
-        "schema.json",             "--output-last-message",           "result.json",             "-m",                        "gpt-6.2-sol",
-        "-c",                      "model_reasoning_effort=\"high\"", "-",
+        "codex",                 "exec",                    "--ignore-user-config",            "--ignore-rules",                                    "--ephemeral",
+        "--skip-git-repo-check", "--sandbox",               "read-only",                       "--json",                                            "--color",
+        "never",                 "--disable",               "shell_tool",                      "--disable",                                         "apps",
+        "--disable",             "plugins",                 "--disable",                       "hooks",                                             "--disable",
+        "computer_use",          "--disable",               "browser_use",                     "--disable",                                         "multi_agent_v2",
+        "--disable",             "multi_agent",             "-c",                              "features.multi_agent_v2.disable_native_tools=true", "--disable",
+        "view_image",            "--disable",               "code_mode",                       "-c",                                                "approval_policy=\"never\"",
+        "-c",                    "web_search=\"disabled\"", "-c",                              "project_doc_max_bytes=0",                           "--disable",
+        "fast_mode",             "--disable",               "ultrafast_mode",                  "-c",                                                "service_tier=\"default\"",
+        "--output-schema",       "schema.json",             "--output-last-message",           "result.json",                                       "-m",
+        "gpt-6.2-sol",           "-c",                      "model_reasoning_effort=\"high\"", "-",
     };
     const kimi_today = [_][]const u8{ "kimi", "--skills-dir", "skills", "--agent-file", "reviewer.md", "--output-format", "stream-json", "-m", "kimi-code/k3.1-pro", "-p", "prompt" };
     const kimi_agent =
