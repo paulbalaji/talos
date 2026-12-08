@@ -337,8 +337,10 @@ fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []con
         }
         review.coverage_gaps = try mergeUnique(a, []const u8, review.coverage_gaps, pass.review.coverage_gaps, 12);
         review.nonblocking_gaps = try mergeUnique(a, []const u8, review.nonblocking_gaps, pass.review.nonblocking_gaps, 12);
+        review.incomplete_nonblocking_gaps = try mergeUnique(a, []const u8, review.incomplete_nonblocking_gaps, pass.review.incomplete_nonblocking_gaps, 12);
         // A dropped gap could be the blocking one.
-        if (!keptAll(review.coverage_gaps, pass.review.coverage_gaps) or !keptAll(review.nonblocking_gaps, pass.review.nonblocking_gaps))
+        if (!keptAll(review.coverage_gaps, pass.review.coverage_gaps) or !keptAll(review.nonblocking_gaps, pass.review.nonblocking_gaps) or
+            !keptAll(review.incomplete_nonblocking_gaps, pass.review.incomplete_nonblocking_gaps))
             combined.material_complete = false;
         review.observations = try mergeUnique(a, []const u8, review.observations, pass.review.observations, core.max_review_observations);
         review.existing_open_findings = try mergeUnique(a, []const u8, review.existing_open_findings, pass.review.existing_open_findings, 100);

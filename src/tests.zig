@@ -1,6 +1,7 @@
 const std = @import("std");
 const adaptive = @import("adaptive.zig");
 const core = @import("core.zig");
+const evidence_mcp = @import("evidence_mcp.zig");
 const io = @import("io.zig");
 const store = @import("store.zig");
 const stack = @import("stack.zig");
@@ -39,6 +40,9 @@ const Fake = struct {
     snapshot_threads: []const core.Thread = &.{},
     source_limited: bool = false,
     pinned_snapshot: ?core.Snapshot = null,
+    // Readable files at the pinned head. Null when the tree cannot be listed.
+    head_files: ?[]const []const u8 = &.{},
+    served_paths: []const []const u8 = &.{},
     all_anchors: bool = false,
     optional_source: []const u8 = "",
     previous_delta: []const u8 = "",
@@ -104,6 +108,14 @@ const Fake = struct {
             .limited = self.source_limited,
             .optional_evidence_start = if (self.optional_source.len == 0) null else required.len,
         };
+    }
+
+    pub fn headFiles(self: *Fake, _: io.A, _: []const u8) !?[]const []const u8 {
+        return self.head_files;
+    }
+
+    pub fn servedPaths(self: *Fake, _: io.A, _: core.Pull) ![]const []const u8 {
+        return self.served_paths;
     }
 
     pub fn supplement(self: *Fake, _: core.Pull, _: ?[]const u8, _: []const core.EvidenceRequest) !struct {
@@ -384,11 +396,13 @@ test "moving gaps between lists leaves the live verdict unchanged and keeps non-
         \\"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
     ;
     const both = "\"The ProxyAdmin owner on chain was not read.\",\"The README example was not checked.\"";
+    // A reviewer that declared itself incomplete still has its non-blocking
+    // gaps count for the shadow gate, while live output names them as before.
     const cases = [_]struct { output: []const u8, shadow: bool, public: bool }{
         .{ .output = "{\"complete\":false,\"coverage_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false, .public = true },
         .{ .output = "{\"complete\":true,\"coverage_gaps\":[\"The ProxyAdmin owner on chain was not read.\"],\"nonblocking_gaps\":[\"The README example was not checked.\"]," ++ tail, .shadow = false, .public = false },
         .{ .output = "{\"complete\":true,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = true, .public = false },
-        .{ .output = "{\"complete\":false,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false, .public = true },
+        .{ .output = "{\"complete\":false,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = true, .public = true },
     };
     var live: ?core.Result = null;
     for (cases) |case| {
@@ -399,11 +413,13 @@ test "moving gaps between lists leaves the live verdict unchanged and keeps non-
         })).?;
         const detail = result.explanation.?;
         try t.expectEqual(case.shadow, detail.coverage.material_complete);
+        try t.expectEqual(case.shadow, detail.coverage.shadow_clean);
         try t.expectEqual(case.shadow, detail.coverage.shadow_would_approve);
+        try t.expectEqual(@as(usize, 0), detail.coverage.nonblocking_unseen);
         try t.expectEqual(@as(usize, 2), detail.coverage.reviewers[0].gaps.len);
         try t.expectEqual(case.public, std.mem.indexOf(u8, result.body, "README example") != null);
         try t.expectEqual(case.shadow, detail.coverage.approval_lost_to_nonblocking);
-        try t.expectEqual(case.shadow, std.mem.indexOf(u8, result.body, "codex listed unverified context it judged non-blocking") != null);
+        try t.expectEqual(case.shadow and !case.public, std.mem.indexOf(u8, result.body, "codex listed unverified context it judged non-blocking") != null);
         const first = live orelse {
             live = result;
             continue;
@@ -456,6 +472,57 @@ test "a non-blocking gap on a finding file or open thread still blocks the shado
         try t.expectEqual(case.material, detail.coverage.material_complete);
         try t.expectEqual(case.material and case.thread, detail.coverage.shadow_would_approve);
     }
+}
+
+test "a non-blocking gap naming pinned source the reviewer never saw still blocks the shadow gate" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configured = repo;
+    configured.approvals = true;
+    const tail =
+        \\"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
+    ;
+    const files = [_][]const u8{ "src/retry.zig", "deploy/relayer.yaml" };
+    const diffed = "Merge-base diff:\ndiff --git a/src/retry.zig b/src/retry.zig\n+Head file deploy/relayer.yaml:\n";
+    const excerpted = "Pinned head file deploy/relayer.yaml, lines 1-9:\nimage: relayer\n";
+    const ci = "CI runs src/retry.zig with the deployed relayer.yaml, which cannot change the verdict.";
+    const cases = [_]struct { gap: []const u8, files: ?[]const []const u8, evidence: []const u8 = "", served: []const []const u8 = &.{}, material: bool }{
+        .{ .gap = "The GHCR image digest cannot change the verdict.", .files = &files, .material = true },
+        .{ .gap = "src/retry.zig only logs and cannot change the verdict.", .files = &files, .material = false },
+        .{ .gap = "Nothing under deploy/ can change the verdict.", .files = &files, .material = false },
+        .{ .gap = "The deployed relayer.yaml cannot change the verdict.", .files = &files, .material = false },
+        .{ .gap = "src/retry.zig only logs and cannot change the verdict.", .files = &.{}, .material = true },
+        // Source in the diff, an excerpt or a tool result was in front of the reviewer.
+        .{ .gap = "src/retry.zig only logs and cannot change the verdict.", .files = &files, .evidence = diffed, .material = true },
+        .{ .gap = ci, .files = &files, .evidence = diffed, .material = false },
+        .{ .gap = ci, .files = &files, .evidence = diffed ++ excerpted, .material = true },
+        .{ .gap = ci, .files = &files, .evidence = diffed, .served = &.{"deploy/relayer.yaml"}, .material = true },
+        .{ .gap = "Nothing under deploy/ can change the verdict.", .files = &files, .served = &.{"deploy/relayer.yaml"}, .material = true },
+        // An unlisted tree blocks every non-blocking gap.
+        .{ .gap = "The GHCR image digest cannot change the verdict.", .files = null, .material = false },
+    };
+    var live: ?core.Event = null;
+    for (cases) |case| {
+        for ([_][]const u8{ "true", "false" }) |declared| {
+            var fake: Fake = .{ .a = a, .result = clean, .head_files = case.files, .served_paths = case.served };
+            var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+            var prepared = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+            prepared.snap.evidence = case.evidence;
+            const review = try core.parseReview(a, try io.fmt(a, "{{\"complete\":{s},\"nonblocking_gaps\":[{s}],{s}", .{ declared, try io.json(a, case.gap), tail }));
+            const result = (try core.finish(a, &fake, configured, &job, prepared, &.{
+                .{ .engine = .codex, .review = review, .material_complete = core.materialComplete(review, &.{}, &.{}) },
+            })).?;
+            const detail = result.explanation.?;
+            try t.expectEqual(case.material, detail.coverage.material_complete);
+            try t.expectEqual(case.material, detail.coverage.shadow_would_approve);
+            try t.expectEqual(@as(usize, @intFromBool(!case.material)), detail.coverage.nonblocking_unseen);
+            try t.expect(!detail.coverage.complete);
+            // The live verdict never moves.
+            if (live) |event| try t.expectEqual(event, result.event) else live = result.event;
+        }
+    }
+    try t.expectEqual(core.Event.COMMENT, live.?);
 }
 
 test "insufficient evidence records each cause" {
@@ -2703,6 +2770,34 @@ test "ignored PRs stay out of the review queue across restarts and head changes"
     try t.expectEqual(@as(usize, 2), tracked.jobs.len);
 }
 
+test "review and tool prompts never send gaps that cannot matter to coverage_gaps" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: Fake = .{ .a = a };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const prepared = (try core.prepare(a, &fake, repo, &job, .scheduled)).?;
+    const session: evidence_mcp.Session = .{
+        .target = .{ .talos = "/opt/talos", .git = "/usr/bin/git", .git_dir = "/state/objects.git", .head = head, .ledger = "/state/ledger.jsonl" },
+        .id = "s1",
+        .deadline_seconds = 600,
+    };
+    const texts = [_][]const u8{ prepared.context, try evidence_mcp.toolPrompt(a, prepared.context, &session), evidence_mcp.unread_source };
+    for (texts) |text| {
+        try t.expect(std.mem.indexOf(u8, text, "nonblocking_gaps") != null);
+        // A sentence about outside facts that routes gaps to coverage_gaps
+        // must also offer nonblocking_gaps.
+        var sentences = std.mem.splitSequence(u8, text, ". ");
+        while (sentences.next()) |sentence| {
+            if (std.mem.indexOf(u8, sentence, "coverage_gaps") == null) continue;
+            const outside = for ([_][]const u8{ "runtime,", "on-chain", "external" }) |word| {
+                if (std.mem.indexOf(u8, sentence, word) != null) break true;
+            } else false;
+            if (outside) try t.expect(std.mem.indexOf(u8, sentence, "nonblocking_gaps") != null);
+        }
+    }
+}
+
 test "evidence tools off leaves repository payloads and review fingerprints as they were before the setting" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -2710,14 +2805,16 @@ test "evidence tools off leaves repository payloads and review fingerprints as t
     var fake: Fake = .{ .a = a };
     var job: core.Job = .{ .number = fixture_pull.number, .head = head };
     const prepared = (try core.prepare(a, &fake, repo, &job, .scheduled)).?;
-    // Values recorded from main at bd6c458, before the setting existed.
+    // Values recorded from main at bd6c458, before the setting existed. The
+    // analysis key hashes the review prompt, so it was re-recorded when the
+    // gap wording changed.
     try t.expectEqualStrings(
         "{\"name\":\"example/repo\",\"login\":\"reviewer\",\"interval\":180,\"cache_mib\":128,\"cache_idle_days\":7,\"engine\":\"codex\",\"additional_engines\":[],\"model\":null," ++
             "\"additional_models\":[],\"fallback_engines\":[],\"light_models\":[],\"routing_mode\":\"fixed\",\"reviewer_efforts\":{\"codex\":\"high\",\"claude\":\"high\",\"kimi\":\"high\"}," ++
             "\"claude_advisor\":\"fable\",\"comments\":false,\"approvals\":false,\"allow_forks\":false,\"git\":\"git\",\"gh\":\"gh\",\"codex\":\"codex\",\"claude\":\"claude\",\"kimi\":\"kimi\"}",
         try io.json(a, core.Repo{ .name = "example/repo", .login = "reviewer" }),
     );
-    const analysis = "ed3861944af2632c46131010b97b3b80752901234c4da9b3c1ba264aa215ac29";
+    const analysis = "0405dc5b379b71fca0cc766ad46beffa275460af7bd40f4346cc3fb333e171c9";
     const section = "d89c7d5ee69ea4bc45315dec35ffc33e9c63b285e45ed48877a1b68a0d8302eb";
     try t.expectEqualStrings(analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, repo, prepared), .lower));
     try t.expectEqualStrings(section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, repo, prepared)).source, .lower));

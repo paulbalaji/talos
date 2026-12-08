@@ -371,6 +371,20 @@ const Adapter = struct {
         member.digest = digest;
     }
 
+    /// Readable files at a pinned head, or null when the cached tree cannot be listed.
+    pub fn headFiles(self: *Adapter, a: io.A, head: []const u8) !?[]const []const u8 {
+        var git = self.git_source;
+        git.cmd.a = a;
+        const cache_path = try git.cachePath() orelse return null;
+        return git.headFiles(cache_path, head);
+    }
+
+    /// Paths the evidence tools served at this head, or none without tools.
+    pub fn servedPaths(self: *Adapter, a: io.A, pr: core.Pull) ![]const []const u8 {
+        if (self.repo.evidence_tools != .on) return &.{};
+        return evidence_mcp.servedPaths(a, try evidence_mcp.ledgerPath(a, self.db.path, self.repo.name, pr.number, pr.headRefOid));
+    }
+
     pub fn anchor(self: *Adapter, _: core.Pull, _: core.Snapshot, path: []const u8, line: u32) !bool {
         return source.anchor(self.files, path, line);
     }
@@ -1672,14 +1686,14 @@ const Main = struct {
         const lock = try evidence_mcp.holdCache(self.a, cache_path);
         errdefer lock.close(io.system());
         if (!try git.prefetchHead(cache_path, head)) return error.EvidencePrefetchIncomplete;
-        const directory = try std.fs.path.join(self.a, &.{ self.db.path, evidence_mcp.ledger_directory, work.adapter.repo.name });
-        try std.Io.Dir.cwd().createDirPath(io.system(), directory);
+        const ledger = try evidence_mcp.ledgerPath(self.a, self.db.path, work.adapter.repo.name, number, head);
+        try std.Io.Dir.cwd().createDirPath(io.system(), std.fs.path.dirname(ledger).?);
         const target: evidence_mcp.Target = .{
             .talos = try std.process.executablePathAlloc(io.system(), self.a),
             .git = git.bin,
             .git_dir = cache_path,
             .head = head,
-            .ledger = try io.fmt(self.a, "{s}/{d}-{s}.jsonl", .{ directory, number, head }),
+            .ledger = ledger,
         };
         work.evidence_lock = lock;
         return target;

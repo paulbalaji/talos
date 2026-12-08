@@ -76,8 +76,10 @@ pub const Verdict = struct {
     evidence_omitted: core.EvidenceOmissions = .{},
     // Shadow material gate. The gap texts stay on the saved explanation.
     shadow_material_complete: bool = false,
+    shadow_clean: bool = false,
     shadow_would_approve: bool = false,
     approval_lost_to_nonblocking: bool = false,
+    nonblocking_unseen: usize = 0,
     reviewer_gaps: []const ReviewerGaps = &.{},
 };
 
@@ -362,7 +364,8 @@ test "verdicts with shadow gate fields parse across a rollback in both direction
     const upgraded = try io.parse(a, Verdict, before);
     try t.expectEqual(@as(usize, 0), upgraded.insufficient_causes.len);
     try t.expectEqual(core.EvidenceOmissions{}, upgraded.evidence_omitted);
-    try t.expect(!upgraded.shadow_material_complete and !upgraded.shadow_would_approve);
+    try t.expect(!upgraded.shadow_material_complete and !upgraded.shadow_clean and !upgraded.shadow_would_approve);
+    try t.expectEqual(@as(usize, 0), upgraded.nonblocking_unseen);
     try t.expectEqual(@as(usize, 0), upgraded.reviewer_gaps.len);
 
     // The Verdict shape before this change.
@@ -386,6 +389,8 @@ test "verdicts with shadow gate fields parse across a rollback in both direction
     current.shadow_material_complete = true;
     current.shadow_would_approve = true;
     current.approval_lost_to_nonblocking = true;
+    current.shadow_clean = true;
+    current.nonblocking_unseen = 2;
     current.reviewer_gaps = &.{.{ .engine = .codex, .gaps = 2, .nonblocking = 1 }};
     const written = try std.json.Stringify.valueAlloc(a, current, .{ .emit_null_optional_fields = false });
     const rolled_back = try io.parse(a, Previous, written);

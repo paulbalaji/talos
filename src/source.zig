@@ -1166,9 +1166,7 @@ pub const Git = struct {
         try env.put("GIT_ALLOW_PROTOCOL", "");
         var local = self;
         local.cmd.env = &env;
-        local.cmd.output_limit = @min(self.cmd.output_limit, prefetch_tree_limit);
-        const tree = try local.gitWithin(cache_path, &.{ "ls-tree", "-rz", "--full-tree", head }, "", 30);
-        const listing = try directoryFiles(a, tree, "", prefetch_file_limit);
+        const listing = try local.headListing(cache_path, head);
         if (listing.incomplete) return false;
         if (listing.files.len == 0) return true;
         var input: std.ArrayList(u8) = .empty;
@@ -1206,6 +1204,32 @@ pub const Git = struct {
             chunk_len = @max(@min(chunk_len * 2, prefetch_chunk_limit, (byte_limit - fetched) / average), 1);
         }
         return true;
+    }
+
+    /// Paths of the readable text files at a pinned head, listed without
+    /// fetching. Null when the listing is incomplete.
+    pub fn headFiles(self: Git, cache_path: []const u8, head: []const u8) !?[]const []const u8 {
+        if (!core.validOid(head)) return error.InvalidCommit;
+        const a = self.cmd.a;
+        var env = try self.cmd.env.clone(a);
+        defer env.deinit();
+        try env.put("GIT_NO_LAZY_FETCH", "1");
+        try env.put("GIT_ALLOW_PROTOCOL", "");
+        var local = self;
+        local.cmd.env = &env;
+        const listing = try local.headListing(cache_path, head);
+        if (listing.incomplete) return null;
+        const paths = try a.alloc([]const u8, listing.files.len);
+        for (paths, listing.files) |*path, file| path.* = file.path;
+        return paths;
+    }
+
+    // The caller's environment must forbid lazy fetches.
+    fn headListing(self: Git, cache_path: []const u8, head: []const u8) !DirectoryContents {
+        var bounded = self;
+        bounded.cmd.output_limit = @min(self.cmd.output_limit, prefetch_tree_limit);
+        const tree = try bounded.gitWithin(cache_path, &.{ "ls-tree", "-rz", "--full-tree", head }, "", 30);
+        return directoryFiles(self.cmd.a, tree, "", prefetch_file_limit);
     }
 
     pub fn supplement(self: Git, pr: core.Pull, previous_head: ?[]const u8, requests: []const core.EvidenceRequest) !Supplement {

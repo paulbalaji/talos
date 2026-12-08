@@ -62,7 +62,7 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
     }
     try args.append(cmd.a, "-");
     if (session == null) return .{ .args = args.items, .stdin = prompt };
-    return .{ .args = args.items, .stdin = try evidence.toolPrompt(cmd.a, prompt) };
+    return .{ .args = args.items, .stdin = try evidence.toolPrompt(cmd.a, prompt, session.?) };
 }
 
 const Event = struct {
