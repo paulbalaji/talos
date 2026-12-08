@@ -41,27 +41,44 @@ pub fn includesHeadPath(patch: []const u8, path: []const u8) bool {
 // Head-side lines a hunk changed. A deletion keeps the two lines around it.
 pub const ChangedSpan = struct { path: []const u8, first: u32, last: u32 };
 
-// Reads only file and hunk headers, so a --unified=0 diff is enough. Null means
-// a header could not be read and no line is proven unchanged.
+// Reads only file and hunk headers, so a --unified=0 diff is enough. A file
+// change without hunks, such as a binary or mode change, counts as changed
+// throughout. Null means a header could not be read and no line is proven
+// unchanged.
 pub fn changedSpans(a: std.mem.Allocator, patch: []const u8) !?[]const ChangedSpan {
     var spans: std.ArrayList(ChangedSpan) = .empty;
     var offset: usize = 0;
-    var seen_file = false;
+    var file: ?[]const u8 = null;
     var target: ?[]const u8 = null;
-    while (nextBlock(patch, &offset)) |block| {
+    var hunks = false;
+    while (true) {
+        const next = nextBlock(patch, &offset);
+        if (next == null or next.?.file) {
+            if (file) |header| if (!hunks) {
+                const path = target orelse headerPath(header) orelse return null;
+                try spans.append(a, .{ .path = path, .first = 0, .last = std.math.maxInt(u32) });
+            };
+        }
+        const block = next orelse break;
         const text = patch[block.start..block.end];
         if (block.file) {
-            seen_file = true;
+            file = text;
             target = null;
+            hunks = false;
             var lines = std.mem.splitScalar(u8, text, '\n');
             while (lines.next()) |header| {
+                if (std.mem.startsWith(u8, header, "rename to ")) {
+                    target = header["rename to ".len..];
+                    if (std.mem.startsWith(u8, target.?, "\"")) return null;
+                }
                 if (!std.mem.startsWith(u8, header, "+++ ") or std.mem.eql(u8, header, "+++ /dev/null")) continue;
                 if (!std.mem.startsWith(u8, header, "+++ b/")) return null;
                 target = std.mem.trimEnd(u8, header["+++ b/".len..], "\t\r");
             }
             continue;
         }
-        if (!seen_file) return null;
+        if (file == null) return null;
+        hunks = true;
         const path = target orelse continue;
         const header = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
         const plus = std.mem.indexOf(u8, header, " +") orelse return null;
@@ -73,6 +90,19 @@ pub fn changedSpans(a: std.mem.Allocator, patch: []const u8) !?[]const ChangedSp
         try spans.append(a, .{ .path = path, .first = start, .last = if (count == 0) start +| 1 else start +| (count - 1) });
     }
     return spans.items;
+}
+
+// "diff --git a/<path> b/<path>" names one path only when both sides match.
+fn headerPath(block: []const u8) ?[]const u8 {
+    const line = block[0 .. std.mem.indexOfScalar(u8, block, '\n') orelse block.len];
+    const names = line["diff --git ".len..];
+    if (names.len < 5 or names.len % 2 == 0) return null;
+    const half = names.len / 2;
+    const left = names[0..half];
+    const right = names[half + 1 ..];
+    if (names[half] != ' ' or !std.mem.startsWith(u8, left, "a/") or !std.mem.startsWith(u8, right, "b/") or
+        !std.mem.eql(u8, left[2..], right[2..])) return null;
+    return right[2..];
 }
 
 // Count the four context lines a reviewer sees around each change as changed.
@@ -195,14 +225,18 @@ test "changed spans widen hunks by four lines and reject unreadable headers" {
     const renamed = "diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n";
     const patch = "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n" ++ renamed ++
         "@@ -10 +20 @@ fn caller\n-old\n+new\n@@ -40,2 +50,0 @@\n-a\n-b\n" ++
-        "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+        "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n" ++
+        "diff --git a/img.png b/img.png\nindex 1..2 100644\nBinary files a/img.png and b/img.png differ\n" ++
+        "diff --git a/a.ts b/moved.ts\nsimilarity index 100%\nrename from a.ts\nrename to moved.ts\n";
     const spans = (try changedSpans(a, patch)).?;
-    try t.expectEqual(@as(usize, 2), spans.len);
+    try t.expectEqual(@as(usize, 5), spans.len);
     for ([_]u32{ 16, 20, 24, 46, 50, 51, 55 }) |line| try t.expect(nearChange(spans, "new.ts", line));
     for ([_]u32{ 15, 25, 45, 56 }) |line| try t.expect(!nearChange(spans, "new.ts", line));
-    try t.expect(!nearChange(spans, "x", 1));
+    for ([_][]const u8{ "x", "img.png", "moved.ts" }) |path| try t.expect(nearChange(spans, path, 900));
+    try t.expect(!nearChange(spans, "other", 1));
     try t.expectEqual(@as(usize, 0), (try changedSpans(a, "")).?.len);
     try t.expectEqual(null, try changedSpans(a, "diff --git \"a/\\t\" \"b/\\t\"\n--- \"a/\\t\"\n+++ \"b/\\t\"\n@@ -1 +1 @@\n-a\n+b\n"));
+    try t.expectEqual(null, try changedSpans(a, "diff --git \"a/\\t\" \"b/\\t\"\nBinary files differ\n"));
     try t.expectEqual(null, try changedSpans(a, renamed ++ "@@ -1 +bad @@\n+a\n"));
     try t.expectEqual(null, try changedSpans(a, "not a diff"));
 }

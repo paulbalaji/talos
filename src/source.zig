@@ -136,7 +136,7 @@ fn binaryName(path: []const u8) bool {
     return false;
 }
 
-fn sensitiveComponent(path: []const u8) bool {
+pub fn sensitiveComponent(path: []const u8) bool {
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| if (sensitive(part)) return true;
     return false;
@@ -1212,9 +1212,14 @@ pub const Git = struct {
     // delta limit. Null when Git cannot produce the whole diff in bounds.
     pub fn changedLines(self: Git, pr: core.Pull, previous: []const u8) !?[]const u8 {
         const a = self.cmd.a;
-        var repo_dir = (try self.object_cache.repoDir(true)) orelse return null;
+        const opened = self.object_cache.repoDir(true) catch return null;
+        var repo_dir = opened orelse return null;
         defer repo_dir.close(io.system());
-        const cache_path = try std.fs.path.join(a, &.{ try repo_dir.realPathFileAlloc(io.system(), ".", a), cache.directory });
+        const parent = repo_dir.realPathFileAlloc(io.system(), ".", a) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        const cache_path = try std.fs.path.join(a, &.{ parent, cache.directory });
         const pinned = self.cachedPinsMatch(cache_path, pr) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => false,
@@ -1233,7 +1238,7 @@ pub const Git = struct {
             error.OutOfMemory => return err,
             else => return null,
         };
-        const args = [_][]const u8{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--unified=0", previous, head, "--" } ++ excluded_paths;
+        const args = [_][]const u8{ "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--unified=0", previous, head, "--" } ++ excluded_paths;
         return bounded.gitWithin(cache_path, &args, "", 30) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,

@@ -2273,8 +2273,19 @@ test "a new automation-only thread does not discard a completed review" {
 }
 
 fn findingAt(comptime severity: []const u8) []const u8 {
+    return findingOn(severity, "src/watch.rs", "20");
+}
+
+fn findingOn(comptime severity: []const u8, comptime path: []const u8, comptime line: []const u8) []const u8 {
     return "{\"complete\":true,\"summary\":\"Static review.\",\"findings\":[{\"severity\":\"" ++ severity ++
-        "\",\"path\":\"src/watch.rs\",\"line\":20,\"body\":\"The cursor skips a height.\"}],\"existing_open_findings\":[],\"non_blocking_threads\":[]}";
+        "\",\"path\":\"" ++ path ++ "\",\"line\":" ++ line ++ ",\"body\":\"The cursor skips a height.\"}],\"existing_open_findings\":[],\"non_blocking_threads\":[]}";
+}
+
+const unrelated_change = "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-old\n+new\n";
+
+fn hasBlocker(result: core.Result, blocker: []const u8) bool {
+    for (result.explanation.?.blockers) |found| if (std.mem.eql(u8, @tagName(found), blocker)) return true;
+    return false;
 }
 
 test "a rereview keeps lower severity findings on unchanged code local" {
@@ -2283,29 +2294,45 @@ test "a rereview keeps lower severity findings on unchanged code local" {
     const a = arena.allocator();
     var configured = repo;
     configured.approvals = true;
-    const elsewhere = "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-old\n+new\n";
     const nearby = "diff --git a/src/watch.rs b/src/watch.rs\n--- a/src/watch.rs\n+++ b/src/watch.rs\n@@ -16 +16 @@\n-old\n+new\n";
+    const Notes = @FieldType(core.ReviewRecord, "notes");
+    const Outcome = enum { local, carried, inline_post, body_post };
     const Case = struct {
         name: []const u8,
         result: []const u8 = findingAt("P3"),
-        changed_lines: ?[]const u8 = elsewhere,
+        changed_lines: ?[]const u8 = unrelated_change,
         previous: ?[]const u8 = changed,
         previous_general: bool = true,
+        previous_notes: Notes = &.{},
+        previous_base: core.ReviewBase = .fromPull(fixture_pull),
+        manual_rerun: bool = false,
         options: core.ReviewOptions = .{},
         source_limited: bool = false,
-        kept_local: bool = false,
+        outcome: Outcome = .inline_post,
+        general: bool = true,
     };
     const cases = [_]Case{
-        .{ .name = "P3 on an unchanged line", .kept_local = true },
-        .{ .name = "P3 on an unchanged line with limited coverage", .source_limited = true, .kept_local = true },
-        .{ .name = "P2 on a same-head rereview", .result = findingAt("P2"), .previous = head, .changed_lines = null, .kept_local = true },
+        .{ .name = "P3 on an unchanged line", .outcome = .local },
+        .{ .name = "P3 on an unchanged line with limited coverage", .source_limited = true, .outcome = .local, .general = false },
+        .{ .name = "P2 on a same-head rereview", .result = findingAt("P2"), .previous = head, .changed_lines = null, .outcome = .local },
         .{ .name = "P3 within four lines of a change", .changed_lines = nearby },
         .{ .name = "P1 on an unchanged line", .result = findingAt("P1") },
         .{ .name = "changed lines unavailable", .changed_lines = null },
         .{ .name = "unreadable diff", .changed_lines = "New changeset entry: fee config." },
-        .{ .name = "previous review was focused", .previous_general = false },
-        .{ .name = "focused rereview", .options = .{ .focus = .@"perf-maxxing", .explicit_mode = true } },
+        .{ .name = "baseline was not a complete published general review", .previous_general = false },
+        .{ .name = "focused rereview", .options = .{ .focus = .@"perf-maxxing", .explicit_mode = true }, .general = false },
         .{ .name = "first review", .previous = null },
+        .{ .name = "finding outside the PR diff", .result = findingOn("P2", "src/caller.rs", "7"), .outcome = .body_post },
+        .{
+            .name = "body-only finding the last review reported",
+            .result = findingOn("P2", "src/caller.rs", "7"),
+            .previous_notes = &.{.{ .path = "src/caller.rs", .line = 7, .disposition = .new }},
+            .outcome = .body_post,
+        },
+        .{ .name = "finding the last review reported", .previous_notes = &.{.{ .path = "src/watch.rs", .line = 22, .disposition = .new }}, .outcome = .carried },
+        .{ .name = "finding the last review kept local", .previous_notes = &.{.{ .path = "src/watch.rs", .line = 20, .disposition = .non_blocking }}, .outcome = .local },
+        .{ .name = "base branch changed", .previous_base = .{ .oid = base, .ref = "release" } },
+        .{ .name = "manual same-head rerun", .previous = head, .manual_rerun = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
@@ -2314,25 +2341,57 @@ test "a rereview keeps lower severity findings on unchanged code local" {
             .number = fixture_pull.number,
             .head = head,
             .options = case.options,
-            .last_review = if (case.previous) |previous| .{ .head = previous, .base = .fromPull(fixture_pull), .merge_base = base, .notes = &.{}, .general = case.previous_general } else null,
+            .manual_rerun = case.manual_rerun,
+            .last_review = if (case.previous) |previous| .{
+                .head = previous,
+                .base = case.previous_base,
+                .merge_base = base,
+                .notes = case.previous_notes,
+                .general = case.previous_general,
+            } else null,
         };
         const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
-        const local = std.mem.indexOf(u8, result.body, "1 lower-severity finding on code unchanged since the last review stayed local:\n- src/watch.rs:20.") != null;
-        try t.expectEqual(case.kept_local, local);
-        try t.expectEqual(@as(usize, @intFromBool(case.kept_local)), result.explanation.?.coverage.unchanged_findings);
-        for (result.explanation.?.blockers) |blocker| try t.expect(!case.kept_local or blocker != .new_findings);
-        try t.expectEqualStrings("src/watch.rs", job.last_review.?.notes[0].path.?);
-        try t.expectEqual(!case.options.explicit_mode, job.last_review.?.general);
-        if (case.source_limited) {
+        const local = case.outcome == .local;
+        try t.expectEqual(local, std.mem.indexOf(u8, result.body, "1 lower-severity finding on code unchanged since the last review stayed local:\n- src/watch.rs:20.") != null);
+        try t.expectEqual(@as(usize, @intFromBool(local)), result.explanation.?.coverage.unchanged_findings);
+        try t.expectEqual(case.outcome == .inline_post or case.outcome == .body_post, hasBlocker(result, "new_findings"));
+        try t.expectEqual(case.outcome == .carried, std.mem.indexOf(u8, result.body, "1 finding from the last review still applies to unchanged code.") != null);
+        if (case.outcome == .carried) try t.expect(hasBlocker(result, "open_findings"));
+        try t.expectEqualStrings(if (local) "non_blocking" else "new", @tagName(job.last_review.?.notes[0].disposition));
+        try t.expectEqual(case.general, job.last_review.?.general);
+        if (case.source_limited or case.outcome == .carried) {
             try t.expectEqual(@as(usize, 0), fake.posts);
             try t.expectEqual(core.Event.COMMENT, result.event);
-            try t.expectEqual(core.PublicationDisposition.insufficient_evidence, result.explanation.?.disposition.?);
             continue;
         }
         const posted = fake.posted_result.?;
-        try t.expectEqual(@as(usize, @intFromBool(!case.kept_local)), posted.comments.len);
-        try t.expectEqual(if (case.kept_local) core.Event.APPROVE else core.Event.COMMENT, posted.event);
-        try t.expect(std.mem.indexOf(u8, posted.body, "cursor skips") == null);
+        try t.expectEqual(@as(usize, @intFromBool(case.outcome == .inline_post)), posted.comments.len);
+        try t.expectEqual(if (local) core.Event.APPROVE else core.Event.COMMENT, posted.event);
+        try t.expectEqual(case.outcome == .body_post, std.mem.indexOf(u8, posted.body, "cursor skips") != null);
+    }
+}
+
+test "a local or incomplete review cannot narrow the next rereview" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |comments_off| {
+        var configured = repo;
+        configured.approvals = true;
+        configured.comments = !comments_off;
+        var fake: Fake = .{ .a = a, .result = findingAt("P2"), .source_limited = !comments_off, .changed_lines = unrelated_change };
+        fake.target.headRefOid = changed;
+        var first: core.Job = .{ .number = fixture_pull.number, .head = changed };
+        _ = (try core.run(a, &fake, configured, &first, .scheduled)).?;
+        try t.expect(!first.last_review.?.general);
+
+        fake.target.headRefOid = head;
+        fake.source_limited = false;
+        var next: core.Job = .{ .number = fixture_pull.number, .head = head, .last_review = first.last_review };
+        const result = (try core.run(a, &fake, configured, &next, .scheduled)).?;
+        try t.expect(hasBlocker(result, "new_findings"));
+        try t.expectEqual(core.Event.COMMENT, result.event);
+        try t.expectEqual(@as(usize, 0), result.explanation.?.coverage.unchanged_findings);
     }
 }
 

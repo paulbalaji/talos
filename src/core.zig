@@ -787,7 +787,8 @@ pub const ReviewRecord = struct {
     notes: []const ReviewNote,
     omitted: bool = false,
     clean_source: ?CleanSourceProof = null,
-    // A general review can scope the next rereview to what changed after it.
+    // A complete, published general review can scope the next rereview to
+    // what changed after it.
     general: bool = false,
 };
 
@@ -827,6 +828,8 @@ pub const Job = struct {
     // Completed clean reviews that the old policy held for CI get one rereview.
     awaiting_checks: bool = false,
     awaiting_ready: bool = false,
+    // An operator asked to review this head again in full.
+    manual_rerun: bool = false,
     followup_id: [16]u8 = @splat(0),
 
     pub fn schedulable(self: Job) bool {
@@ -876,6 +879,7 @@ pub const Job = struct {
         self.route_report = null;
         self.verdict = null;
         self.options = .{};
+        self.manual_rerun = false;
     }
 };
 pub const Seen = struct { number: u32, head: []const u8, is_draft: bool = false, title: []const u8 = "" };
@@ -986,6 +990,7 @@ pub const Entry = struct {
                 job.route_report = null;
                 job.review_input = null;
                 job.verdict = null;
+                job.manual_rerun = rerun;
                 // Use a fresh receipt without republishing unchanged findings.
                 job.followup = rerun or job.receipt != null or job.last_review != null;
                 if (job.followup) io.system().random(&job.followup_id);
@@ -1371,28 +1376,47 @@ const PriorDelta = struct {
     coverage_reasons: []const []const u8 = &.{},
 };
 
-// Lines changed since the last general review. Requested focuses and
-// all-model reviews keep their full scope. Null when Git cannot prove which
-// lines are unchanged.
-fn changedSinceReview(a: A, adapter: anytype, pr: Pull, last_review: ?ReviewRecord, options: ReviewOptions) !?[]const review_sections.ChangedSpan {
-    const record = last_review orelse return null;
+const RereviewScope = struct {
+    changed: []const review_sections.ChangedSpan,
+    notes: []const ReviewNote,
+};
+
+// Lines changed since the last complete, published general review on the same
+// base. Requested focuses, all-model reviews and manual reruns keep their full
+// scope. Null when Git cannot prove which lines are unchanged.
+fn rereviewScope(a: A, adapter: anytype, pr: Pull, job: Job, merge_base: []const u8, options: ReviewOptions) !?RereviewScope {
+    const record = job.last_review orelse return null;
     if (!record.general or !options.general() or options.all_models) return null;
-    if (eq(u8, record.head, pr.headRefOid)) return &.{};
+    if (!eq(u8, record.base.ref, pr.baseRefName) or !eq(u8, record.merge_base, merge_base)) return null;
+    if (eq(u8, record.head, pr.headRefOid)) {
+        return if (job.manual_rerun) null else .{ .changed = &.{}, .notes = record.notes };
+    }
     if (!@hasDecl(std.meta.Child(@TypeOf(adapter)), "changedLines")) return null;
     const patch = try adapter.changedLines(pr, record.head) orelse return null;
-    return review_sections.changedSpans(a, patch);
+    const changed = try review_sections.changedSpans(a, patch) orelse return null;
+    return .{ .changed = changed, .notes = record.notes };
 }
+
+const FindingScope = enum { publish, local, carried };
 
 // Each new head gets a full rereview, and reviewers can raise fresh nits on
 // code that earlier rounds already saw. Keep those local so the author can
-// converge. Blockers and findings near changed lines still publish.
-fn unchangedSinceReview(prepared: Prepared, group: FindingGroup) bool {
-    const changed = prepared.changed_lines orelse return false;
-    for (group.notes.items) |note| if (@backingInt(note.severity) < @backingInt(Severity.P2)) return false;
+// converge. Blockers, findings outside the PR diff and findings near changed
+// lines still publish. A finding the last review already reported keeps
+// blocking without being posted again.
+fn findingScope(prepared: Prepared, group: FindingGroup, anchored: bool) FindingScope {
+    const scope = prepared.rereview_scope orelse return .publish;
+    if (!anchored) return .publish;
+    for (group.notes.items) |note| if (@backingInt(note.severity) < @backingInt(Severity.P2)) return .publish;
     // The changed-line diff excludes sensitive paths, so it cannot prove them unchanged.
-    var parts = std.mem.splitScalar(u8, group.path, '/');
-    while (parts.next()) |part| if (source_files.sensitive(part)) return false;
-    return !review_sections.nearChange(changed, group.path, group.line);
+    if (source_files.sensitiveComponent(group.path)) return .publish;
+    if (review_sections.nearChange(scope.changed, group.path, group.line)) return .publish;
+    for (scope.notes) |note| {
+        const path = note.path orelse continue;
+        const line = note.line orelse continue;
+        if (note.disposition == .new and eq(u8, path, group.path) and @max(line, group.line) - @min(line, group.line) <= 4) return .carried;
+    }
+    return .local;
 }
 
 fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const u8 {
@@ -1936,7 +1960,7 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
     return reconciled orelse results;
 }
 
-fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []const ReviewerResult) !ReviewRecord {
+fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []const ReviewerResult, kept_local: []const FindingGroup, general: bool) !ReviewRecord {
     const limit = 16;
     var notes: std.ArrayList(ReviewNote) = .empty;
     var omitted = false;
@@ -1951,10 +1975,13 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
                 omitted = true;
                 break;
             }
+            const local = for (kept_local) |group| {
+                if (group.line == finding.line and eq(u8, group.path, finding.path)) break true;
+            } else false;
             try notes.append(a, .{
                 .path = try a.dupe(u8, finding.path),
                 .line = finding.line,
-                .disposition = .new,
+                .disposition = if (local) .non_blocking else .new,
                 .reason = try a.dupe(u8, reason),
             });
         }
@@ -2011,7 +2038,7 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
         .merge_base = prepared.snap.merge_base,
         .notes = try notes.toOwnedSlice(a),
         .omitted = omitted,
-        .general = prepared.options.general(),
+        .general = general,
     };
 }
 
@@ -2170,6 +2197,7 @@ const EvaluatedReview = struct {
     observations: []const u8,
     has_new_findings: bool,
     has_findings: bool,
+    kept_local: []const FindingGroup = &.{},
     blockers: std.EnumSet(ApprovalBlocker),
     coverage: Coverage,
 };
@@ -2314,9 +2342,17 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .simplicity => "simplicity review",
     };
     try body.print(a, "{c}{s} of `{s}`.", .{ std.ascii.toUpper(scope[0]), scope[1..], pr.headRefOid[0..10] });
-    var scoped_groups = groups.len;
-    for (groups) |group| scoped_groups -= @intFromBool(unchangedSinceReview(prepared, group));
-    if (scoped_groups == 0 and open_findings.len == 0) {
+    const anchors = try a.alloc(bool, groups.len);
+    const scopes = try a.alloc(FindingScope, groups.len);
+    var new_groups = groups.len;
+    var carried_groups: usize = 0;
+    for (groups, anchors, scopes) |group, *anchored, *finding_scope| {
+        anchored.* = try adapter.anchor(pr, snap, group.path, group.line);
+        finding_scope.* = findingScope(prepared, group, anchored.*);
+        new_groups -= @intFromBool(finding_scope.* != .publish);
+        carried_groups += @intFromBool(finding_scope.* == .carried);
+    }
+    if (new_groups == 0 and open_findings.len == 0 and carried_groups == 0) {
         try body.appendSlice(a, if (complete) " No new findings." else " No verified new findings.");
     }
     const summary = prepared.synthesis_summary orelse if (results.len == 1) results[0].review.summary else "";
@@ -2331,8 +2367,9 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var omitted: usize = 0;
     var repeated: usize = 0;
     var unchanged: std.ArrayList(u8) = .empty;
-    var unchanged_count: usize = 0;
-    for (groups) |group| {
+    var kept_local: std.ArrayList(FindingGroup) = .empty;
+    var carried: usize = 0;
+    for (groups, anchors, scopes) |group, anchored, finding_scope| {
         std.mem.sort(Note, group.notes.items, {}, Note.higherPriority);
         var message: std.ArrayList(u8) = .empty;
         for (group.notes.items) |note| {
@@ -2345,15 +2382,16 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
                 omitted += 1;
             }
         }
-        const anchored = try adapter.anchor(pr, snap, group.path, group.line);
         const repeats = anchored and for (threads) |thread| {
             if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
                 eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break true;
         } else false;
         if (repeats) {
             repeated += 1;
-        } else if (unchangedSinceReview(prepared, group)) {
-            unchanged_count += 1;
+        } else if (finding_scope == .carried) {
+            carried += 1;
+        } else if (finding_scope == .local) {
+            try kept_local.append(a, group);
             try unchanged.appendSlice(a, "\n- ");
             try escape(a, &unchanged, group.path);
             try unchanged.print(a, ":{d}. {s}", .{ group.line, message.items });
@@ -2385,6 +2423,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     }
     if (repeated != 0) try body.print(a, "\n\n{d} finding{s} already covered by open threads.", .{ repeated, if (repeated == 1) " is" else "s are" });
     if (omitted != 0) try body.print(a, "\n\n{d} findings exceeded the review body limit.", .{omitted});
+    const unchanged_count = kept_local.items.len;
+    if (carried != 0) try body.print(a, "\n\n{d} finding{s} from the last review still appl{s} to unchanged code.", .{ carried, if (carried == 1) "" else "s", if (carried == 1) "ies" else "y" });
     if (unchanged_count != 0) {
         try body.print(a, "\n\n{d} lower-severity finding{s} on code unchanged since the last review stayed local:{s}", .{
             unchanged_count, if (unchanged_count == 1) "" else "s", unchanged.items,
@@ -2414,8 +2454,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var blockers: std.EnumSet(ApprovalBlocker) = .empty;
     blockers.setPresent(.focused_review, !options.general());
     blockers.setPresent(.limited_coverage, !complete);
-    blockers.setPresent(.new_findings, groups.len != repeated + unchanged_count);
-    blockers.setPresent(.open_findings, open_findings.len != 0 or repeated != 0);
+    blockers.setPresent(.new_findings, groups.len != repeated + carried + unchanged_count);
+    blockers.setPresent(.open_findings, open_findings.len != 0 or repeated != 0 or carried != 0);
     var clean = blockers.count() == 0;
     var unassessed_thread: ?UnassessedThread = null;
     if (clean) {
@@ -2476,7 +2516,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .public_body = if (requested_summary.items.len != 0) requested_summary.items else unanchored,
         .observations = observations,
         .has_new_findings = unanchored.len != 0 or comments.len != 0,
-        .has_findings = scoped_groups != 0 or open_findings.len != 0,
+        .has_findings = groups.len != unchanged_count or open_findings.len != 0,
+        .kept_local = kept_local.items,
         .blockers = blockers,
         .coverage = .{
             .complete = complete,
@@ -2677,7 +2718,7 @@ pub const Prepared = struct {
     synthesis_summary: ?[]const u8 = null,
     additional_evidence_limited: bool = false,
     historical_coverage_reasons: []const []const u8 = &.{},
-    changed_lines: ?[]const review_sections.ChangedSpan = null,
+    rereview_scope: ?RereviewScope = null,
     rereview: bool = false,
     routing_delta: []const u8 = "",
     evidence_requests: []const EvidenceRequest = &.{},
@@ -3798,7 +3839,7 @@ pub fn appendDiscussionUpdate(a: A, prepared: *Prepared, repo: Repo, prior: []co
     var scoped = prepared.snap;
     scoped.evidence = scoped.thread_evidence;
     scoped.nearby_test_start = null;
-    const previous = try recordReview(a, prepared.*, null, prior);
+    const previous = try recordReview(a, prepared.*, null, prior, &.{}, false);
     const briefing =
         "Continue your review using the latest PR description, discussion, ancestor context, and prior review notes below. " ++
         "The source sections are reviewed separately. Check new or updated claims and existing thread dispositions using the pinned excerpts. " ++
@@ -4049,7 +4090,7 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         .dry = dry,
         .review_input = review_input,
         .historical_coverage_reasons = prior_delta.coverage_reasons,
-        .changed_lines = try changedSinceReview(a, adapter, pr, job.last_review, options),
+        .rereview_scope = try rereviewScope(a, adapter, pr, job.*, snap.merge_base, options),
         .rereview = previous != null,
         .routing_delta = if (sections.len != 0 and prior_delta.coverage_reasons.len == 0) prior_delta.evidence else "",
         .onchain_available = registryMain(repo, pr) and !snap.registry_logo_only and repo.routing_mode == .adaptive and options.allowRouting(),
@@ -4243,7 +4284,10 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.review_input = reviewed.review_input;
     job.awaiting_checks = reviewed.awaiting_checks;
     job.awaiting_ready = reviewed.awaiting_ready;
-    job.last_review = try recordReview(a, prepared, job.last_review, results);
+    // A local finding was never shown to the author, so that review cannot
+    // narrow the next one.
+    const general = prepared.options.general() and evaluated.coverage.complete and (permitted or !evaluated.has_new_findings);
+    job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, general);
     if (evaluated.review.event == .APPROVE and prepared.route_depth != .light) {
         if (try cleanSourceKey(a, repo, prepared)) |key| {
             const providers = try a.alloc(Engine, results.len);
