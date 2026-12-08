@@ -4,6 +4,7 @@
   "required": [
     "complete",
     "coverage_gaps",
+    "nonblocking_gaps",
     "evidence_requests",
     "summary",
     "findings",
@@ -16,6 +17,10 @@
       "type": "boolean"
     },
     "coverage_gaps": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "nonblocking_gaps": {
       "type": "array",
       "items": { "type": "string" }
     },

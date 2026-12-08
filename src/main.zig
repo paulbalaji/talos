@@ -223,13 +223,14 @@ const Adapter = struct {
     }
 
     fn reviewEvidence(self: *Adapter, pr: core.Pull, requests: []const core.EvidenceRequest, capacity: usize) !adaptive.PinnedEvidence {
-        if (capacity == 0) return .{ .limited = true };
+        if (capacity == 0) return .{ .limited = true, .omitted = .{ .budget = std.math.lossyCast(u16, requests.len) } };
         return fitEvidence(self.db.a, try self.supplement(pr, null, requests), capacity);
     }
 
     fn fitEvidence(a: A, supplement_result: source.Supplement, capacity: usize) !adaptive.PinnedEvidence {
         var remaining = capacity -| 2; // JSON string delimiters.
         var limited = supplement_result.limited;
+        var omitted = supplement_result.omitted;
         var excerpts: std.ArrayList(u8) = .empty;
         var provided: std.ArrayList(core.EvidenceRequest) = .empty;
         var partial: std.ArrayList(core.EvidenceRequest) = .empty;
@@ -239,6 +240,7 @@ const Adapter = struct {
             defer a.free(encoded);
             if (encoded.len - 2 > remaining) {
                 limited = true;
+                omitted.budget +|= std.math.lossyCast(u16, provided_excerpt.requests.len);
                 continue;
             }
             remaining -= encoded.len - 2;
@@ -264,6 +266,7 @@ const Adapter = struct {
             .provided = provided.items,
             .partial = partial.items,
             .limited = limited,
+            .omitted = omitted,
         };
     }
 
@@ -1700,6 +1703,8 @@ const Main = struct {
                 work.prepared.synthesis_provider = saved.synthesis_provider;
                 work.prepared.synthesis_summary = saved.synthesis_summary;
                 work.prepared.additional_evidence_limited = saved.additional_evidence_limited;
+                work.prepared.material_evidence_limited = saved.material_evidence_limited orelse saved.additional_evidence_limited;
+                work.prepared.evidence_omitted = saved.evidence_omitted;
                 work.prepared.evidence_requests = saved.evidence_requests;
                 work.prepared.onchain_observations = saved.onchain_observations;
                 work.adapter.db.a = state_allocator;
@@ -1895,6 +1900,7 @@ const Main = struct {
                 if (changed) adaptive.resetSection(&progress);
                 if (!try core.appendDiscussionUpdate(self.a, prepared, repo, progress.sections.results)) {
                     progress.sections.evidence_limited = true;
+                    progress.sections.material_evidence_limited = true;
                 }
             }
         }
@@ -1910,6 +1916,8 @@ const Main = struct {
                 work.prepared.synthesis_provider = report.synthesis_provider;
                 work.prepared.synthesis_summary = outcome.synthesis_summary;
                 work.prepared.additional_evidence_limited = outcome.evidence_limited;
+                work.prepared.material_evidence_limited = outcome.material_evidence_limited;
+                work.prepared.evidence_omitted = outcome.evidence_omitted;
                 work.prepared.evidence_requests = if (report.diff_sections != 0)
                     outcome.progress.sections.evidence_requests
                 else
@@ -2228,6 +2236,7 @@ const Main = struct {
             const observations = try live.previewReads(prepared);
             var context = prepared.context;
             prepared.additional_evidence_limited = try core.appendOnchain(self.a, &context, observations);
+            prepared.material_evidence_limited = prepared.additional_evidence_limited;
             prepared.onchain_observations = observations;
             const prompt = try core.withReviewChecks(self.a, prepared.pr, context);
             const results = try core.analyze(self.a, &live, prepared.engines, prompt);
@@ -2268,6 +2277,7 @@ const Main = struct {
             .completion_evidence = evidence,
         });
         prepared.additional_evidence_limited = prepared.additional_evidence_limited or preview.evidence_limited;
+        prepared.material_evidence_limited = prepared.material_evidence_limited or preview.material_evidence_limited;
         prepared.evidence_requests = requests;
         return preview.progress.results;
     }

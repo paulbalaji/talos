@@ -614,6 +614,10 @@ fn removeIntent(db: sqlite.Db, repo: []const u8, number: u32, head: []const u8, 
 
 fn recordVerdict(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []const u8, event: core.Event, detail: core.Explanation) !void {
     if (detail.at <= 0) return;
+    const reviewer_gaps = try a.alloc(telemetry.ReviewerGaps, detail.coverage.reviewers.len);
+    for (reviewer_gaps, detail.coverage.reviewers) |*entry, reviewer| {
+        entry.* = .{ .engine = reviewer.engine, .gaps = reviewer.gaps.len, .nonblocking = reviewer.nonblocking_gaps.len };
+    }
     try telemetry.putVerdict(db, a, .{
         .repo = repo,
         .pr = number,
@@ -624,6 +628,11 @@ fn recordVerdict(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []con
         .review_id = detail.followup_id,
         .route = detail.route,
         .complete = detail.coverage.complete,
+        .insufficient_causes = detail.coverage.insufficient_causes,
+        .evidence_omitted = detail.coverage.evidence_omitted,
+        .shadow_material_complete = detail.coverage.material_complete,
+        .shadow_would_approve = detail.coverage.shadow_would_approve,
+        .reviewer_gaps = reviewer_gaps,
         .publication = if (detail.publication == .verified) .verified else .local,
         .disposition = detail.disposition,
         .github_review_id = detail.github_review_id,
