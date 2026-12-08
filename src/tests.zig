@@ -2702,3 +2702,31 @@ test "ignored PRs stay out of the review queue across restarts and head changes"
     try tracked.queue(a, updated, null);
     try t.expectEqual(@as(usize, 2), tracked.jobs.len);
 }
+
+test "evidence tools off leaves repository payloads and review fingerprints as they were before the setting" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: Fake = .{ .a = a };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const prepared = (try core.prepare(a, &fake, repo, &job, .scheduled)).?;
+    // Values recorded from main at b9bdb78, before the setting existed.
+    try t.expectEqualStrings(
+        "{\"name\":\"example/repo\",\"login\":\"reviewer\",\"interval\":180,\"cache_mib\":128,\"cache_idle_days\":7,\"engine\":\"codex\",\"additional_engines\":[],\"model\":null," ++
+            "\"additional_models\":[],\"fallback_engines\":[],\"light_models\":[],\"routing_mode\":\"fixed\",\"reviewer_efforts\":{\"codex\":\"high\",\"claude\":\"high\",\"kimi\":\"high\"}," ++
+            "\"claude_advisor\":\"fable\",\"comments\":false,\"approvals\":false,\"allow_forks\":false,\"git\":\"git\",\"gh\":\"gh\",\"codex\":\"codex\",\"claude\":\"claude\",\"kimi\":\"kimi\"}",
+        try io.json(a, core.Repo{ .name = "example/repo", .login = "reviewer" }),
+    );
+    const analysis = "2d4712d8d5892d32b0ef37e6581e7ef378dbac2cf181a29d6e3e9cd13c236821";
+    const section = "d89c7d5ee69ea4bc45315dec35ffc33e9c63b285e45ed48877a1b68a0d8302eb";
+    try t.expectEqualStrings(analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, repo, prepared), .lower));
+    try t.expectEqualStrings(section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, repo, prepared)).source, .lower));
+
+    var enabled = repo;
+    enabled.evidence_tools = .claude;
+    try t.expect(!std.mem.eql(u8, analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, enabled, prepared), .lower)));
+    try t.expect(!std.mem.eql(u8, section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, enabled, prepared)).source, .lower)));
+    const stored = try io.parse(a, core.Repo, try io.json(a, enabled));
+    try t.expectEqual(core.EvidenceTools.claude, stored.evidence_tools);
+    try t.expectEqual(core.EvidenceTools.off, (try io.parse(a, core.Repo, try io.json(a, repo))).evidence_tools);
+}

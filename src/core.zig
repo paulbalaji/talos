@@ -71,6 +71,27 @@ pub const Repo = struct {
     claude: []const u8 = "claude",
     kimi: []const u8 = "kimi",
 
+    /// Off is omitted so repository payloads and the review fingerprints that
+    /// hash them stay byte-identical for repositories that never opt in.
+    pub fn jsonStringify(self: Repo, writer: anytype) !void {
+        try writer.beginObject();
+        const fields = @typeInfo(Repo).@"struct";
+        inline for (fields.field_names, fields.field_types) |name, Field| {
+            const value = @field(self, name);
+            const omit = if (comptime eq(u8, name, "evidence_tools"))
+                value == .off
+            else if (@typeInfo(Field) == .optional)
+                value == null and !writer.options.emit_null_optional_fields
+            else
+                false;
+            if (!omit) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
+
     pub fn providerCount(self: Repo) usize {
         return self.reviewSize() + self.fallback_engines.len;
     }
