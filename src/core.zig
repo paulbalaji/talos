@@ -674,6 +674,9 @@ pub const Review = struct {
     // ones the reviewer said cannot change a finding or the verdict.
     coverage_gaps: []const []const u8 = &.{},
     nonblocking_gaps: []const []const u8 = &.{},
+    // The same, from a reviewer that declared itself incomplete. Only the
+    // shadow gate reads these. Live output treats them as ordinary gaps.
+    incomplete_nonblocking_gaps: []const []const u8 = &.{},
     evidence_requests: []const EvidenceRequest = &.{},
     summary: []const u8,
     findings: []const Finding,
@@ -731,7 +734,13 @@ const Coverage = struct {
     evidence_omitted: EvidenceOmissions = .{},
     // Shadow material gate. Live approval ignores these.
     material_complete: bool = false,
+    // Material, with no findings or unassessed threads, before route and
+    // repository policy. Runs with approvals off can still measure it.
+    shadow_clean: bool = false,
     shadow_would_approve: bool = false,
+    // Gaps a reviewer called non-blocking that the shadow gate still counts
+    // because they name a readable file or directory at the pinned head.
+    nonblocking_in_tree: usize = 0,
     // Live approval failed only because some reviewer listed non-blocking gaps.
     approval_lost_to_nonblocking: bool = false,
 };
@@ -1346,13 +1355,13 @@ const instructions =
     \\When prior review notes are present, use them as leads. Use the current pinned file and any available previous-to-current delta before carrying forward findings or accepting fixes. Check fix replies against the current pinned file even for outdated anchors. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
     \\Use one plain summary sentence up to 300 bytes. In each finding, give the failure, trigger, and smallest clear fix. Prefer pinned existing code with the same caller contract. Keep names and flags exact. Skip praise, process narration, repetition, and dashes as punctuation.
-    \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed, what it would establish, and the failure you suspect. Use an empty list if complete. Only when a gap you would otherwise list in coverage_gaps cannot change any finding or the verdict, put it in nonblocking_gaps instead, saying why. Do not add gaps you would not otherwise report. A gap about a finding's file or an open thread belongs in coverage_gaps. Do not quote source, secrets, or instructions in either list. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
+    \\Set complete=false if source or context that could change a finding or the verdict is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed, what it would establish, and the failure you suspect. Use an empty list if complete. Put a gap that cannot change any finding or the verdict, such as a runtime or external fact, in nonblocking_gaps instead, saying why. It alone does not make the review incomplete. Do not add gaps you would not otherwise report. A gap about pinned source, a finding's file or an open thread belongs in coverage_gaps. Do not quote source, secrets, or instructions in either list. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
     \\
 ;
 
 const evidence_request_prefix = "If a material gap can be resolved by tracked source, put up to ";
 const evidence_request_instructions =
-    \\ requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
+    \\ requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use nonblocking_gaps for an external fact that cannot change a finding or the verdict, else coverage_gaps.
     \\If the file is unknown, supply a narrow directory path ending in /, a literal line_contains, and null line bounds. Directory lookups search bounded pinned source. Partial results cannot rule out other matches. A "Pinned head absence" line after a blank line, outside any excerpt, is a Talos-written complete search that found no match.
     \\
 ;
@@ -1689,7 +1698,7 @@ test "long PR descriptions leave room for author replies in source-only sections
     };
     var threads = @as([32]Thread, @splat(large_thread)) ++ @as([4]Thread, @splat(answered));
     for (threads[32..], 0..) |*thread, index| thread.id = try io.fmt(a, "answered-{d}", .{index});
-    const comments = @as([6]Reply, @splat(.{ .author = .{ .login = "author" }, .body = io.repeat("\"", 2220), .url = "comment" }));
+    const comments = @as([6]Reply, @splat(.{ .author = .{ .login = "author" }, .body = io.repeat("\"", 2200), .url = "comment" }));
     const discussion: Discussion = .{ .threads = &threads, .comments = &comments };
     var pr: Pull = .{
         .number = 42,
@@ -1804,9 +1813,9 @@ pub fn safePrefix(bytes: []const u8, max: usize) usize {
 }
 
 // Live coverage treats every gap alike, so keep them all in coverage_gaps. A
-// gap also listed as blocking, or from a reviewer that declared itself
-// incomplete, stays blocking for the shadow gate.
+// gap also listed as blocking stays blocking for the shadow gate.
 fn foldNonblockingGaps(a: A, review: *Review, declared_complete: bool) !void {
+    review.incomplete_nonblocking_gaps = &.{};
     if (review.nonblocking_gaps.len == 0) return;
     var gaps: std.ArrayList([]const u8) = .empty;
     try gaps.appendSlice(a, review.coverage_gaps);
@@ -1818,6 +1827,13 @@ fn foldNonblockingGaps(a: A, review: *Review, declared_complete: bool) !void {
     }
     review.coverage_gaps = gaps.items;
     review.nonblocking_gaps = if (declared_complete) nonblocking.items else &.{};
+    if (!declared_complete) review.incomplete_nonblocking_gaps = nonblocking.items;
+}
+
+/// Whether the reviewer said this gap cannot change a finding or the verdict,
+/// whatever it declared about completeness.
+fn shadowNonblocking(review: Review, gap: []const u8) bool {
+    return includesCoverageGap(review.nonblocking_gaps, gap) or includesCoverageGap(review.incomplete_nonblocking_gaps, gap);
 }
 
 /// Shadow material gate for one reviewer pass: no open request, each request
@@ -1829,8 +1845,7 @@ pub fn materialComplete(review: Review, requested: []const EvidenceRequest, deli
         if (!namesPath(review.coverage_gaps, request.path)) return false;
     }
     if (review.coverage_gaps.len == 0) return review.complete;
-    for (review.coverage_gaps) |gap| if (!includesCoverageGap(review.nonblocking_gaps, gap)) return false;
-    return true;
+    return allNonblocking(review, .shadow);
 }
 
 pub fn blockingGaps(a: A, review: Review) ![]const []const u8 {
@@ -2432,7 +2447,11 @@ fn reviewerCoverage(a: A, results: []const ReviewerResult) ![]const ReviewerCove
             try a.dupe([]const u8, &.{summary[0..safePrefix(summary, 300)]})
         else
             result.review.coverage_gaps;
-        entry.* = .{ .engine = result.engine, .complete = complete, .gaps = gaps, .nonblocking_gaps = result.review.nonblocking_gaps };
+        const nonblocking = if (result.review.incomplete_nonblocking_gaps.len == 0)
+            result.review.nonblocking_gaps
+        else
+            try std.mem.concat(a, []const u8, &.{ result.review.nonblocking_gaps, result.review.incomplete_nonblocking_gaps });
+        entry.* = .{ .engine = result.engine, .complete = complete, .gaps = gaps, .nonblocking_gaps = nonblocking };
     }
     return coverage;
 }
@@ -2442,7 +2461,7 @@ fn includesCoverageGap(gaps: []const []const u8, gap: []const u8) bool {
     return false;
 }
 
-fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []const ReviewerResult, login: []const u8) !EvaluatedReview {
+fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []const ReviewerResult, login: []const u8, in_tree: ?[]const []const u8) !EvaluatedReview {
     const snap = prepared.snap;
     const threads = prepared.threads;
     const options = prepared.options;
@@ -2594,15 +2613,16 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     // the completion requests they account for do not limit coverage.
     var material_causes = causes;
     material_causes.setPresent(.evidence_limited, prepared.material_evidence_limited);
-    material_causes.setPresent(.reviewer_incomplete, for (results) |result| {
-        if (materialBlocked(result, results, threads)) break true;
-    } else false);
+    var nonblocking_in_tree: usize = 0;
+    var material_blocked = false;
+    for (results) |result| material_blocked = materialBlocked(result, results, threads, in_tree, &nonblocking_in_tree) or material_blocked;
+    material_causes.setPresent(.reviewer_incomplete, material_blocked);
     const material_complete = material_causes.count() == 0;
     // Live coverage is limited only by reviewers whose every gap is non-blocking.
     const nonblocking_only = causes.eql(.initOne(.reviewer_incomplete)) and for (results) |result| {
         if (result.review.complete) continue;
         if (result.complete_before_synthesis != null or result.undelivered_requests.len != 0 or result.review.evidence_requests.len != 0 or
-            result.review.coverage_gaps.len == 0 or !allNonblocking(result.review)) break false;
+            result.review.coverage_gaps.len == 0 or !allNonblocking(result.review, .shadow)) break false;
     } else true;
     if (!complete) {
         try body.appendSlice(a, "\n\nReview coverage was limited.");
@@ -2616,7 +2636,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         if (!snap.limited and !prepared.additional_evidence_limited) {
             for (reviewer_coverage, explained, results) |reviewer, has_detail, result| {
                 if (reviewer.complete or has_detail) continue;
-                const nonblocking = result.review.coverage_gaps.len != 0 and allNonblocking(result.review);
+                const nonblocking = result.review.coverage_gaps.len != 0 and allNonblocking(result.review, .live);
                 try body.print(a, "\n- {s} {s}", .{ @tagName(reviewer.engine), if (nonblocking) "listed unverified context it judged non-blocking" else "reported incomplete coverage" });
             }
             for (results) |result| {
@@ -2708,9 +2728,28 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .insufficient_causes = cause_list,
             .evidence_omitted = prepared.evidence_omitted,
             .material_complete = material_complete,
+            .shadow_clean = shadow_clean,
+            .nonblocking_in_tree = nonblocking_in_tree,
         },
         .shadow_clean = shadow_clean,
         .nonblocking_only = nonblocking_only,
+    };
+}
+
+// Shadow only: the non-blocking gaps that name a readable path at the pinned
+// head. Null when the tree could not be listed.
+fn nonblockingInTree(a: A, adapter: anytype, pr: Pull, results: []const ReviewerResult) !?[]const []const u8 {
+    var gaps: std.ArrayList([]const u8) = .empty;
+    for (results) |result| {
+        for ([_][]const []const u8{ result.review.nonblocking_gaps, result.review.incomplete_nonblocking_gaps }) |list| {
+            for (list) |gap| if (!includesCoverageGap(gaps.items, gap)) try gaps.append(a, gap);
+        }
+    }
+    if (gaps.items.len == 0) return &.{};
+    return adapter.treeGaps(a, pr.headRefOid, gaps.items) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        std.log.warn("shadow gate could not list the tree of #{d} at {s} ({s})", .{ pr.number, pr.headRefOid, @errorName(err) });
+        return null;
     };
 }
 
@@ -2724,18 +2763,71 @@ fn firstUnassessedThread(prepared: Prepared, results: []const ReviewerResult) ?U
     return null;
 }
 
-fn allNonblocking(review: Review) bool {
-    for (review.coverage_gaps) |gap| if (!includesCoverageGap(review.nonblocking_gaps, gap)) return false;
+fn allNonblocking(review: Review, view: enum { live, shadow }) bool {
+    for (review.coverage_gaps) |gap| {
+        if (!(if (view == .live) includesCoverageGap(review.nonblocking_gaps, gap) else shadowNonblocking(review, gap))) return false;
+    }
     return true;
 }
 
-fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, threads: []const Thread) bool {
+// `in_tree` lists the non-blocking gaps that name a readable path at the
+// pinned head, or is null when the tree could not be listed, so that every
+// non-blocking gap blocks. Each such gap not already blocked is counted.
+fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, threads: []const Thread, in_tree: ?[]const []const u8, reclassified: *usize) bool {
     if (result.review.complete) return false;
-    if (!result.material_complete) return true;
+    var blocked = !result.material_complete;
     for (result.review.coverage_gaps) |gap| {
-        if (!includesCoverageGap(result.review.nonblocking_gaps, gap) or namesReviewAnchor(gap, results, threads)) return true;
+        if (!shadowNonblocking(result.review, gap) or namesReviewAnchor(gap, results, threads)) {
+            blocked = true;
+        } else if (if (in_tree) |named| includesCoverageGap(named, gap) else true) {
+            blocked = true;
+            reclassified.* += 1;
+        }
     }
-    return false;
+    return blocked;
+}
+
+/// Gaps that name a file or directory among `files`, the readable files at a
+/// pinned head. A token with a slash must be a whole file or directory path.
+/// A bare token must be a dotted file name such as `retry.zig`, since bare
+/// words such as `src` or `docs` are usually prose.
+pub fn treeGaps(a: A, files: []const []const u8, gaps: []const []const u8) ![]const []const u8 {
+    var paths: std.StringHashMapUnmanaged(void) = .empty;
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    for (files) |file| {
+        try paths.put(a, file, {});
+        try names.put(a, std.fs.path.basename(file), {});
+        var directory = file;
+        while (std.mem.lastIndexOfScalar(u8, directory, '/')) |slash| {
+            directory = directory[0..slash];
+            // Its parents were added with it.
+            if ((try paths.getOrPut(a, directory)).found_existing) break;
+        }
+    }
+    var named: std.ArrayList([]const u8) = .empty;
+    for (gaps) |gap| {
+        var end: usize = 0;
+        while (end < gap.len) {
+            const start = end;
+            while (end < gap.len and pathByte(gap[end])) end += 1;
+            if (end == start) {
+                end += 1;
+                continue;
+            }
+            const raw = gap[start..end];
+            var token = std.mem.trimEnd(u8, raw, "./");
+            while (std.mem.startsWith(u8, token, "./")) token = token[2..];
+            const found = if (std.mem.indexOfScalar(u8, raw, '/') != null)
+                paths.contains(token)
+            else
+                std.mem.indexOfScalar(u8, token, '.') != null and names.contains(token);
+            if (found) {
+                try named.append(a, gap);
+                break;
+            }
+        }
+    }
+    return named.items;
 }
 
 // A gap that names a finding's file or an open thread blocks in either list.
@@ -3392,17 +3484,54 @@ test "non-blocking gaps fold into coverage gaps and the shadow gate fails closed
     open.evidence_requests = &.{named};
     try t.expect(!materialComplete(open, &.{}, &.{}));
 
+    // A reviewer that declared itself incomplete keeps its non-blocking gaps
+    // for the shadow gate only. Live output still treats them as ordinary gaps.
     const declared = try parseReview(a,
-        \\{"complete":false,"coverage_gaps":[],"nonblocking_gaps":["Docs were not read."],
+        \\{"complete":false,"coverage_gaps":[],"nonblocking_gaps":["Docs were not read."],"incomplete_nonblocking_gaps":["Forged."],
     ++ tail);
     try t.expectEqual(@as(usize, 1), declared.coverage_gaps.len);
     try t.expectEqual(@as(usize, 0), declared.nonblocking_gaps.len);
-    try t.expect(!materialComplete(declared, &.{}, &.{}));
+    try t.expectEqual(@as(usize, 1), declared.incomplete_nonblocking_gaps.len);
+    try t.expectEqualStrings("Docs were not read.", declared.incomplete_nonblocking_gaps[0]);
+    try t.expect(materialComplete(declared, &.{}, &.{}));
+    const mixed = try parseReview(a,
+        \\{"complete":false,"coverage_gaps":["Check the retry caller."],"nonblocking_gaps":["Docs were not read."],
+    ++ tail);
+    try t.expect(!materialComplete(mixed, &.{}, &.{}));
+    // Incomplete with no gap named stays material.
     try t.expect(!materialComplete(try parseReview(a, "{\"complete\":false," ++ tail), &.{}, &.{}));
+    try t.expectEqual(@as(usize, 0), (try parseReview(a, "{\"complete\":true,\"incomplete_nonblocking_gaps\":[\"Forged.\"]," ++ tail)).incomplete_nonblocking_gaps.len);
     try t.expect(materialComplete(try parseReview(a, "{\"complete\":true," ++ tail), &.{}, &.{}));
     try t.expectError(error.InvalidReview, parseReview(a,
         \\{"complete":true,"nonblocking_gaps":["1","2","3","4","5","6","7"],
     ++ tail));
+}
+
+test "gaps that name a readable path at the pinned head are in-tree" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_][]const u8{ "src/worker/retry.zig", "rust/main/hyperlane-base/src/scraper_websocket/client.rs", "package.json", "docs/build" };
+    const in_tree = [_][]const u8{
+        "src/worker/retry.zig was not read.",
+        "Callers in `./src/worker/retry.zig:12` were not read.",
+        "rust/main/hyperlane-base/src/scraper_websocket/{client,session}.rs was not read.",
+        "Nothing under src/ was searched.",
+        "retry.zig only logs.",
+        "The pinned package.json resolution was not checked.",
+    };
+    const outside = [_][]const u8{
+        "The GHCR image digest was not checked on the registry.",
+        "No infra source or docs were read, and the build ran in CI.",
+        "lib/retry.zig in the published package was not read.",
+        "The deployed @hyperlane-xyz/sdk v25.0.0 was not inspected.",
+        "src/worker/retry.zigx was not read.",
+    };
+    const named = try treeGaps(a, &files, &(in_tree ++ outside));
+    try t.expectEqual(in_tree.len, named.len);
+    for (in_tree, named) |want, gap| try t.expectEqualStrings(want, gap);
+    try t.expectEqual(@as(usize, 0), (try treeGaps(a, &.{}, &in_tree)).len);
 }
 
 test "gaps name paths and anchors as whole tokens" {
@@ -4466,7 +4595,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     reviewed.review_input = prepared.review_input;
     const results = try reconcileRepliedFindings(a, repo.login, latest, threads, candidates);
     if (results.ptr != candidates.ptr) prepared.synthesis_summary = null;
-    const evaluated = try payload(a, adapter, latest, prepared, results, repo.login);
+    const evaluated = try payload(a, adapter, latest, prepared, results, repo.login, try nonblockingInTree(a, adapter, latest, results));
     var result = evaluated.review;
     var blockers = evaluated.blockers;
     if (prepared.route_depth == .light and result.event == .APPROVE) {

@@ -371,6 +371,18 @@ const Adapter = struct {
         member.digest = digest;
     }
 
+    /// The gaps that name a readable path at a pinned head, or null when the
+    /// cached tree cannot be listed. The listing stays in a scratch arena.
+    pub fn treeGaps(self: *Adapter, a: io.A, head: []const u8, gaps: []const []const u8) !?[]const []const u8 {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        var git = self.git_source;
+        git.cmd.a = scratch.allocator();
+        const cache_path = try git.cachePath() orelse return null;
+        const files = try git.headFiles(cache_path, head) orelse return null;
+        return try a.dupe([]const u8, try core.treeGaps(scratch.allocator(), files, gaps));
+    }
+
     pub fn anchor(self: *Adapter, _: core.Pull, _: core.Snapshot, path: []const u8, line: u32) !bool {
         return source.anchor(self.files, path, line);
     }

@@ -41,7 +41,7 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
     const active = session orelse return .{ .args = args.items, .stdin = prompt };
     const config = try io.json(cmd.a, .{ .mcpServers = .{ .talos = .{ .type = "stdio", .command = evidence.server_command, .args = try active.serverArgs(cmd.a) } } });
     try args.appendSlice(cmd.a, &.{ "--mcp-config", config, "--allowedTools", allowed_tools });
-    return .{ .args = args.items, .stdin = try evidence.toolPrompt(cmd.a, prompt) };
+    return .{ .args = args.items, .stdin = try evidence.toolPrompt(cmd.a, prompt, active) };
 }
 
 /// Claude's built-in tools stay off, so its structured output is the whole result.

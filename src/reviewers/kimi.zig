@@ -49,7 +49,7 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
         .args = try active.serverArgs(cmd.a),
         .enabledTools = evidence.tool_names,
     } } }));
-    return invocation(cmd, bin, profile, try evidence.toolPrompt(cmd.a, prompt));
+    return invocation(cmd, bin, profile, try evidence.toolPrompt(cmd.a, prompt, active));
 }
 
 fn prepareFile(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8) !shared.Invocation {
