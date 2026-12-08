@@ -291,7 +291,7 @@ pub const Runner = struct {
         const raw = try reviewer.result(self.cmd, output);
         if (engine == .claude and io.eq(u8, self.schema, core.schema)) {
             // The gate's rewrite is what a scheduled pass stores.
-            if (self.evidence) |session| return session.finish(self.cmd, output, raw, invocation.stdin);
+            if (self.evidence) |session| return session.finish(self.cmd, output, raw);
         }
         return raw;
     }
