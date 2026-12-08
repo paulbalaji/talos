@@ -33,11 +33,14 @@ const lockfile_source_limit = 2 * 1024 * 1024;
 const excerpt_line_limit = 120;
 const whole_evidence_limit = 8 * 1024;
 const max_anchor_matches = 6;
-const directory_file_limit = 64;
-const directory_source_limit = 4 * 1024 * 1024;
+const directory_file_limit = 1024;
+const directory_source_limit = 16 * 1024 * 1024;
 const directory_match_limit = 4;
-const directory_tree_limit = 128 * 1024;
+// ls-tree spends 54 bytes plus the path per entry, filtered entries included.
+const directory_tree_limit = 512 * 1024;
 const directory_seconds = 8;
+// Time left for local reads after a cold-blob fetch fails or times out.
+const directory_read_seconds = 2;
 const exact_source_seconds = 30;
 const registry_diff_limit = 16 * 1024;
 const registry_pin_path = ".registryrc";
@@ -122,6 +125,14 @@ const excluded_paths = specs: {
 pub fn sensitive(path: []const u8) bool {
     const name = std.fs.path.basename(path);
     for (sensitive_names) |rule| if (rule.matches(name)) return true;
+    return false;
+}
+
+// Directory search skips these rather than fetching them.
+const binary_suffixes = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tgz", ".wasm", ".woff", ".woff2", ".ttf", ".so", ".dylib" };
+
+fn binaryName(path: []const u8) bool {
+    for (binary_suffixes) |suffix| if (std.ascii.endsWithIgnoreCase(path, suffix)) return true;
     return false;
 }
 
@@ -1438,10 +1449,13 @@ pub const Git = struct {
         const framing_limit = directory.files.len * 96;
         local.cmd.output_limit = @min(self.cmd.output_limit, framing_limit);
         var info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, try search.seconds());
+        if (try self.fetchMissing(cache_path, directory.files, info, search))
+            info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, try search.seconds());
         input.clearRetainingCapacity();
-        var headers: [directory_file_limit]?BlobHeader = @splat(null);
+        const headers = try a.alloc(?BlobHeader, directory.files.len);
+        @memset(headers, null);
         var bytes: usize = 0;
-        for (directory.files, headers[0..directory.files.len]) |file, *slot| {
+        for (directory.files, headers) |file, *slot| {
             const line = try takeLine(&info);
             if (missingObject(line, file.oid)) {
                 directory.incomplete = true;
@@ -1449,9 +1463,9 @@ pub const Git = struct {
             }
             const header = try blobHeader(line);
             if (!eq(u8, header.oid, file.oid) or !header.is_blob) return error.InvalidGitBatch;
-            if (header.size > @min(excerpt_blob_limit, search.bytes - bytes)) {
+            if (header.size > @min(excerpt_source_limit, search.bytes - bytes)) {
                 directory.incomplete = true;
-                directory.source_byte_limited = directory.source_byte_limited or header.size <= excerpt_blob_limit;
+                directory.source_byte_limited = directory.source_byte_limited or header.size <= excerpt_source_limit;
                 continue;
             }
             slot.* = header;
@@ -1463,7 +1477,7 @@ pub const Git = struct {
         search.bytes -= bytes;
         local.cmd.output_limit = @min(self.cmd.output_limit, bytes + framing_limit);
         var batch = try local.gitWithin(cache_path, &.{ "cat-file", "--batch", "--buffer" }, input.items, try search.seconds());
-        for (directory.files, headers[0..directory.files.len]) |*file, slot| {
+        for (directory.files, headers) |*file, slot| {
             const header = slot orelse continue;
             var rest = batch;
             if (missingObject(try takeLine(&rest), file.oid)) {
@@ -1481,6 +1495,37 @@ pub const Git = struct {
         }
         if (batch.len != 0) return error.InvalidGitBatch;
         return directory;
+    }
+
+    /// Fetches cold directory blobs in one request, like a promisor lazy fetch.
+    fn fetchMissing(self: Git, cache_path: []const u8, files: []const DirectoryFile, info: []const u8, search: *DirectorySearch) !bool {
+        const a = self.cmd.a;
+        var wants: std.ArrayList(u8) = .empty;
+        var rest = info;
+        for (files) |file| {
+            if (missingObject(try takeLine(&rest), file.oid)) try wants.print(a, "{s}\n", .{file.oid});
+        }
+        if (wants.items.len == 0) return false;
+        const seconds = try search.seconds();
+        if (seconds <= directory_read_seconds) return false;
+        const kept = tempPacks(a, cache_path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        const args = [_][]const u8{ "-c", "fetch.negotiationAlgorithm=noop" } ++ fetch_flags ++ [_][]const u8{ "--stdin", "origin" };
+        _ = self.gitWithin(cache_path, &args, wants.items, seconds - directory_read_seconds) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // Missing blobs stay a coverage gap. The fetch's process group is
+            // gone, so its partial packs would otherwise stay in the cache.
+            else => {
+                removeTempPacks(a, cache_path, kept) catch |cleanup| switch (cleanup) {
+                    error.OutOfMemory => return cleanup,
+                    else => std.log.warn("Git temp pack cleanup failed for {s} ({s})", .{ self.object_cache.repo.name, @errorName(cleanup) }),
+                };
+                return false;
+            },
+        };
+        return true;
     }
 
     fn appendCombinedRanges(self: Git, path: []const u8, blob: []const u8, requests: []const core.EvidenceRequest, group: std.StaticBitSet(max_requests), evidence: *std.ArrayList(u8), remaining: *usize) !bool {
@@ -1657,6 +1702,37 @@ pub const Git = struct {
     }
 };
 
+fn tempPacks(a: A, cache_path: []const u8) ![]const []const u8 {
+    const path = try std.fs.path.join(a, &.{ cache_path, "objects", "pack" });
+    var dir = std.Io.Dir.openDirAbsolute(io.system(), path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer dir.close(io.system());
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io.system())) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "tmp_")) try names.append(a, try a.dupe(u8, entry.name));
+    }
+    return names.items;
+}
+
+fn removeTempPacks(a: A, cache_path: []const u8, kept: []const []const u8) !void {
+    const path = try std.fs.path.join(a, &.{ cache_path, "objects", "pack" });
+    var dir = std.Io.Dir.openDirAbsolute(io.system(), path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io.system());
+    outer: for (try tempPacks(a, cache_path)) |name| {
+        for (kept) |old| if (eq(u8, name, old)) continue :outer;
+        dir.deleteFile(io.system(), name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+}
+
 const DirectoryCoverage = enum { complete, partial, source_byte_limited };
 const DirectoryFile = struct { path: []const u8, oid: []const u8, text: ?[]const u8 = null };
 const DirectoryContents = struct {
@@ -1697,7 +1773,7 @@ fn directoryFiles(a: A, tree: []const u8, scope: []const u8) !DirectoryContents 
         if (!std.mem.startsWith(u8, header, prefix) and !std.mem.startsWith(u8, header, "100755 blob ")) continue;
         const name = record[separator + 1 ..];
         if (name.len <= scope.len or !std.mem.startsWith(u8, name, scope) or name[scope.len] != '/' or
-            !core.validPath(name) or sensitiveComponent(name)) continue;
+            !core.validPath(name) or sensitiveComponent(name) or binaryName(name)) continue;
         const oid = header[prefix.len..];
         if (!core.validOid(oid)) return error.InvalidTreeEntry;
         if (files.items.len == directory_file_limit) {
@@ -2221,6 +2297,7 @@ test "scoped search caps eligible regular paths before reading blobs" {
     const a = arena.allocator();
     const oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const tree_prefix = "100644 blob " ++ oid ++ "\tsrc-extra/outside.zig\x00" ++
+        "100644 blob " ++ oid ++ "\tsrc/logo.PNG\x00" ++
         "100644 blob " ++ oid ++ "\tsrc/.env/private.zig\x00" ++
         "100644 blob " ++ oid ++ "\tsrc/security.pem\x00" ++
         "120000 blob " ++ oid ++ "\tsrc/link.zig\x00";
@@ -2239,7 +2316,7 @@ test "scoped search caps eligible regular paths before reading blobs" {
     try t.expectEqual(@as(usize, directory_file_limit), limited.files.len);
 }
 
-test "scoped search uses the pinned local tree and preserves warm matches when blobs are cold" {
+test "scoped search fetches cold blobs once and preserves warm matches when the fetch fails" {
     const t = std.testing;
     const bin = "/usr/bin/git";
     std.Io.Dir.accessAbsolute(io.system(), bin, .{}) catch return error.SkipZigTest;
@@ -2278,10 +2355,14 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
     const near = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, "tracked_caller(prefix_only)\n"), "\n");
     const hidden_input = try io.fmt(a, "100644 blob {s}\thidden.zig\n", .{hidden});
     const hidden_tree = io.trim(u8, try git.git(cache_path, &.{"mktree"}, hidden_input), "\n");
-    const missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const origin_path = try std.fs.path.join(a, &.{ cwd, "origin.git" });
+    _ = try git.cmd.run(&.{ bin, "init", "--bare", "--template=", origin_path }, "", 10);
+    _ = try git.git(origin_path, &.{ "config", "uploadpack.allowAnySHA1InWant", "true" }, "");
+    const missing = io.trim(u8, try git.git(origin_path, &.{ "hash-object", "-w", "--stdin" }, "tracked_call(cold_caller)\n"), "\n");
+    const secret = io.trim(u8, try git.git(origin_path, &.{ "hash-object", "-w", "--stdin" }, "tracked_call(cold_secret)\n"), "\n");
     var commits: [2][]const u8 = undefined;
-    for (&commits, [_][]const u8{ old, warm }, [_][]const u8{ "", "100644 blob " ++ missing ++ "\tcold.zig\n" }) |*commit, caller, cold| {
-        const scope_input = try io.fmt(a, "100644 blob {s}\tcaller.zig\n100644 blob {s}\tnear.zig\n100644 blob {s}\tsecret.pem\n120000 blob {s}\tlink.zig\n040000 tree {s}\t.env\n{s}", .{ caller, near, hidden, hidden, hidden_tree, cold });
+    for (&commits, [_][]const u8{ old, warm }, [_][]const u8{ "", try io.fmt(a, "100644 blob {s}\tcold.zig\n", .{missing}) }) |*commit, caller, cold| {
+        const scope_input = try io.fmt(a, "100644 blob {s}\tcaller.zig\n100644 blob {s}\tnear.zig\n100644 blob {s}\tsecret.pem\n120000 blob {s}\tlink.zig\n040000 tree {s}\t.env\n{s}", .{ caller, near, secret, hidden, hidden_tree, cold });
         const scope_tree = io.trim(u8, try git.git(cache_path, &.{ "mktree", "--missing" }, scope_input), "\n");
         const root_input = try io.fmt(a, "040000 tree {s}\tsrc[1]\n040000 tree {s}\tsrc[1]-extra\n", .{ scope_tree, hidden_tree });
         const root = io.trim(u8, try git.git(cache_path, &.{"mktree"}, root_input), "\n");
@@ -2315,10 +2396,54 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
         try t.expect(std.mem.indexOf(u8, partial.evidence, unrelated) == null);
     }
     const trace = try io.readFile(tmp.dir, a, "git-trace", 64 * 1024);
-    // No refs/talos pins exist. The scoped call still reads commits by OID and
-    // never contacts the configured local origin for the missing object.
-    try t.expect(std.mem.indexOf(u8, trace, "upload-pack") == null);
+    // No refs/talos pins exist. The scoped call reads commits by OID and makes
+    // one batched fetch attempt for the cold blob, here from a missing origin.
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "built-in: git ls-tree -rz"));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "built-in: git fetch"));
+
+    // A stalled fetch keeps time for the local reads and the coverage gap.
+    {
+        const wrapper = try tmp.dir.createFile(io.system(), "stalled-fetch", .{ .permissions = .fromMode(0o700) });
+        defer wrapper.close(io.system());
+        try wrapper.writeStreamingAll(io.system(),
+            \\#!/bin/sh
+            \\for arg do
+            \\  case "$arg" in
+            \\    --git-dir=*) dir=${arg#--git-dir=} ;;
+            \\    fetch) : > "$dir/objects/pack/tmp_pack_stalled"; exec /bin/sleep 30 ;;
+            \\  esac
+            \\done
+            \\exec /usr/bin/git "$@"
+            \\
+        );
+    }
+    const older = try cache_dir.createFile(io.system(), "objects/pack/tmp_pack_older", .{});
+    older.close(io.system());
+    var stalled_git = git;
+    stalled_git.bin = try tmp.dir.realPathFileAlloc(io.system(), "stalled-fetch", a);
+    const stall_timer = try io.Timer.start();
+    const stalled = try stalled_git.supplement(pr, null, &.{request});
+    try t.expect(stall_timer.read() < directory_seconds * std.time.ns_per_s);
+    // Only the killed fetch's partial pack is removed.
+    try cache_dir.access(io.system(), "objects/pack/tmp_pack_older", .{});
+    try t.expectError(error.FileNotFound, cache_dir.access(io.system(), "objects/pack/tmp_pack_stalled", .{}));
+    try t.expect(stalled.limited and stalled.excerpts.len == 1 and !stalled.excerpts[0].complete);
+    try t.expect(std.mem.indexOf(u8, stalled.evidence, "tracked_call(warm_caller)") != null);
+    try t.expect(std.mem.indexOf(u8, stalled.omissions, "directory search coverage limited") != null);
+
+    const reachable = try io.fmt(a, "file://{s}", .{origin_path});
+    _ = try git.git(cache_path, &.{ "config", "remote.origin.url", reachable }, "");
+    const fetched = try git.supplement(pr, null, &.{ request, second });
+    try t.expect(!fetched.limited and fetched.excerpts.len == 2);
+    for (fetched.excerpts) |excerpt| try t.expect(excerpt.complete);
+    for ([_][]const u8{ "tracked_call(warm_caller)", "tracked_call(cold_caller)" }) |match| {
+        try t.expect(std.mem.indexOf(u8, fetched.evidence, match) != null);
+    }
+    // Sensitive paths are never fetched.
+    try t.expect(std.mem.indexOf(u8, fetched.evidence, "cold_secret") == null);
+    try env.put("GIT_NO_LAZY_FETCH", "1");
+    try t.expectError(error.SubprocessFailed, git.git(cache_path, &.{ "cat-file", "-e", secret }, ""));
+    _ = env.swapRemove("GIT_NO_LAZY_FETCH");
 
     var absent = request;
     absent.line_contains = "tracked_call.";
@@ -2389,10 +2514,11 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
     const after_limit_trace = try io.readFile(tmp.dir, a, "git-trace", 64 * 1024);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, after_limit_trace[before_limit_trace.len..], "built-in: git ls-tree -rz"));
 
-    const padding = try a.alloc(u8, excerpt_blob_limit);
+    // Directory files may exceed the exact excerpt blob limit.
+    const padding = try a.alloc(u8, excerpt_source_limit);
     @memset(padding, 'x');
     const filler = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, padding), "\n");
-    for ([_]usize{ 5, directory_source_limit / excerpt_blob_limit }) |filler_count| {
+    for ([_]usize{ 5, directory_source_limit / excerpt_source_limit }) |filler_count| {
         var padded_input: std.ArrayList(u8) = .empty;
         for (0..filler_count) |index| {
             try padded_input.print(a, "100644 blob {s}\ta-{d}.zig\n", .{ filler, index });
