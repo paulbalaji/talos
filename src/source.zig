@@ -1330,14 +1330,48 @@ pub const Git = struct {
                     evidence.shrinkRetainingCapacity(start_offset);
                 }
                 if (!tried_whole.isSet(index) and
-                    (err == error.ExcerptAnchorMissing or err == error.ExcerptPastEnd) and
+                    (err == error.ExcerptAnchorMissing or err == error.ExcerptLiteralAbsent or err == error.ExcerptPastEnd) and
                     try exact_git.appendSmallEvidence(cache_path, head, request.path, cached_read, &evidence, &remaining))
                 {
                     try appendSharedExcerpt(a, &excerpts, bounded, group, start_offset, evidence.items.len);
                     served.setUnion(group);
                     continue;
                 }
-                try omissions.print(a, "Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(err) });
+                // A complete search that finds nothing answers the request.
+                var reason = err;
+                const absence: ?[]const u8 = switch (err) {
+                    error.ExcerptMissing => try io.fmt(a, "\n{s}{s} does not exist at {s}.\n", .{ core.pinned_absence_prefix, request.path, head }),
+                    error.ExcerptLiteralAbsent => try io.fmt(a, "\n{s}{s} at {s} has no line containing the exact, case-sensitive text {s} (whole file searched).\n", .{
+                        core.pinned_absence_prefix, request.path, head, try io.json(a, request.line_contains.?),
+                    }),
+                    error.DirectoryAnchorMissing => absent: {
+                        // Only a nonempty tree whose every entry was searched proves absence.
+                        reason = error.DirectoryAbsenceUnproven;
+                        const dir = for (directory_search.directories.items) |dir| {
+                            if (eq(u8, dir.path, directory.?)) break dir;
+                        } else break :absent null;
+                        if (dir.skipped or dir.files.len == 0) break :absent null;
+                        for (dir.files) |file| if (file.text == null) break :absent null;
+                        reason = err;
+                        const unread = if (dir.binary_named == 0) "" else try io.fmt(a, "; binary-extension files not read: {d}", .{dir.binary_named});
+                        break :absent try io.fmt(a, "\n{s}no text file under {s} at {s} contains the exact, case-sensitive text {s} (text files searched: {d}{s}).\n", .{
+                            core.pinned_absence_prefix, request.path, head, try io.json(a, request.line_contains.?), dir.files.len, unread,
+                        });
+                    },
+                    else => null,
+                };
+                if (absence) |line| if (line.len <= remaining) {
+                    try evidence.appendSlice(a, line);
+                    remaining -= line.len;
+                    // A missing path answers every request for it.
+                    var answered: std.StaticBitSet(max_requests) = .empty;
+                    answered.set(index);
+                    if (err == error.ExcerptMissing) answered.setUnion(group);
+                    try appendSharedExcerpt(a, &excerpts, bounded, answered, start_offset, evidence.items.len);
+                    served.setUnion(answered);
+                    continue;
+                };
+                try omissions.print(a, "Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(reason) });
                 requests_incomplete = true;
             }
         }
@@ -1586,7 +1620,11 @@ pub const Git = struct {
 
     fn appendTextExcerpt(self: Git, request: core.EvidenceRequest, blob: []const u8, anchor_line: ?u32, evidence: *std.ArrayList(u8), remaining: *usize) !bool {
         if (request.line_contains) |needle| {
-            const matches = try anchorMatches(blob, needle);
+            const matches = anchorMatches(blob, needle) catch |err| {
+                // Identifier-bounded anchors can miss a raw substring. Only a raw miss proves absence.
+                if (err == error.ExcerptAnchorMissing and std.mem.indexOf(u8, blob, needle) == null) return error.ExcerptLiteralAbsent;
+                return err;
+            };
             const after: u32 = if (matches.len == 1) 80 else 12;
             const complete = !matches.limited;
             var index: usize = 0;
@@ -1640,7 +1678,24 @@ pub const Git = struct {
     fn pinnedOid(self: Git, cache_path: []const u8, head: []const u8, file: []const u8) ![]const u8 {
         const pathspec = try io.fmt(self.cmd.a, ":(literal){s}", .{file});
         const entry = try self.gitWithin(cache_path, &.{ "ls-tree", "-z", "--full-tree", head, "--", pathspec }, "", 20);
+        if (entry.len == 0) try self.rejectLinkedAncestor(cache_path, head, file);
         return excerptOid(entry, file);
+    }
+
+    // Git lists nothing below a symlink or submodule, so an empty listing does not prove absence there.
+    fn rejectLinkedAncestor(self: Git, cache_path: []const u8, head: []const u8, file: []const u8) !void {
+        const a = self.cmd.a;
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(a, &.{ "ls-tree", "-z", "--full-tree", head, "--" });
+        const fixed = args.items.len;
+        for (file, 0..) |byte, index| {
+            if (byte == '/') try args.append(a, try io.fmt(a, ":(literal){s}", .{file[0..index]}));
+        }
+        if (args.items.len == fixed) return;
+        var records = std.mem.splitScalar(u8, try self.gitWithin(cache_path, args.items, "", 20), 0);
+        while (records.next()) |record| {
+            if (std.mem.startsWith(u8, record, "120000 ") or std.mem.startsWith(u8, record, "160000 ")) return error.DisallowedTreeEntry;
+        }
     }
 
     fn pinnedBlob(self: Git, cache_path: []const u8, oid: []const u8) ![]const u8 {
@@ -1741,6 +1796,10 @@ const DirectoryContents = struct {
     incomplete: bool = false,
     source_byte_limited: bool = false,
     failure: ?anyerror = null,
+    // A listed entry that is not searchable text: a link, a sensitive path, or the scope itself.
+    skipped: bool = false,
+    // Regular files dropped by binary extension alone. The absence line reports them.
+    binary_named: usize = 0,
 };
 
 const DirectorySearch = struct {
@@ -1770,10 +1829,19 @@ fn directoryFiles(a: A, tree: []const u8, scope: []const u8) !DirectoryContents 
         const separator = std.mem.indexOfScalar(u8, record, '\t') orelse return error.InvalidTreeEntry;
         const header = record[0..separator];
         const prefix = "100644 blob ";
-        if (!std.mem.startsWith(u8, header, prefix) and !std.mem.startsWith(u8, header, "100755 blob ")) continue;
         const name = record[separator + 1 ..];
-        if (name.len <= scope.len or !std.mem.startsWith(u8, name, scope) or name[scope.len] != '/' or
-            !core.validPath(name) or sensitiveComponent(name) or binaryName(name)) continue;
+        if ((!std.mem.startsWith(u8, header, prefix) and !std.mem.startsWith(u8, header, "100755 blob ")) or
+            name.len <= scope.len or !std.mem.startsWith(u8, name, scope) or name[scope.len] != '/' or
+            !core.validPath(name) or sensitiveComponent(name))
+        {
+            result.skipped = true;
+            continue;
+        }
+        // Known binary formats cannot hold a text literal, so dropping them keeps the search complete.
+        if (binaryName(name)) {
+            result.binary_named += 1;
+            continue;
+        }
         const oid = header[prefix.len..];
         if (!core.validOid(oid)) return error.InvalidTreeEntry;
         if (files.items.len == directory_file_limit) {
@@ -2072,9 +2140,10 @@ fn excerptOmission(err: anyerror) []const u8 {
         error.ExcerptTooLarge => "file exceeds the size limit",
         error.ExcerptNotText => "file is not UTF-8 text",
         error.ExcerptPastEnd => "range starts after the end of the file",
-        error.ExcerptAnchorMissing => "anchor missing at the pinned head",
+        error.ExcerptAnchorMissing, error.ExcerptLiteralAbsent => "anchor missing at the pinned head",
         error.InvalidDirectoryLiteral => "directory requires a literal with no line range",
         error.DirectoryAnchorMissing => "literal absent from eligible files at the pinned head",
+        error.DirectoryAbsenceUnproven => "directory search could not rule out the literal (skipped, non-text or missing entries)",
         error.DirectorySearchIncomplete => "directory search coverage limited by local objects or search budget",
         error.DirectorySourceBudget => "directory source byte budget",
         error.SubprocessOutputLimit, error.SubprocessTimeout => "source lookup exceeded the output or time limit",
@@ -2446,6 +2515,7 @@ test "scoped search fetches cold blobs once and preserves warm matches when the 
     _ = env.swapRemove("GIT_NO_LAZY_FETCH");
 
     var absent = request;
+    absent.path = "src[1]-extra/";
     absent.line_contains = "tracked_call.";
     pr.headRefOid = commits[0];
     var literal = request;
@@ -2458,10 +2528,87 @@ test "scoped search fetches cold blobs once and preserves warm matches when the 
         .start_line = 1,
         .end_line = 1,
     }, absent });
-    try t.expectEqual(@as(usize, 2), ordered.excerpts.len);
+    try t.expect(!ordered.limited);
+    try t.expectEqual(@as(usize, 3), ordered.excerpts.len);
     try t.expectEqualStrings("src[1]/caller.zig", ordered.excerpts[0].requests[0].path);
-    try t.expectEqualStrings("src[1]/", ordered.excerpts[1].requests[0].path);
-    try t.expect(std.mem.indexOf(u8, ordered.omissions, "Evidence request 3") != null);
+    try t.expectEqualStrings(request.path, ordered.excerpts[1].requests[0].path);
+    // A complete directory search with no match answers the request.
+    try t.expect(ordered.excerpts[2].complete and core.hasEvidenceRequest(ordered.excerpts[2].requests, absent));
+    const directory_absence = try io.fmt(a, "\nPinned head absence: no text file under src[1]-extra/ at {s} contains the exact, case-sensitive text \"tracked_call.\" (text files searched: 1).\n", .{commits[0]});
+    try t.expectEqualStrings(directory_absence, ordered.evidence[ordered.excerpts[2].start_offset..ordered.excerpts[2].end_offset]);
+    try t.expectEqualStrings("", ordered.omissions);
+    // The literal lives only in a skipped sensitive file and symlink, so it is not proven absent.
+    const skipped = try git.readSupplement(cache_path, commits[0], null, exact_source_seconds, &.{.{
+        .path = "src[1]/",
+        .start_line = null,
+        .end_line = null,
+        .line_contains = "NEVER PRESENT",
+    }});
+    try t.expect(skipped.limited and skipped.excerpts.len == 0);
+    try t.expect(std.mem.indexOf(u8, skipped.omissions, "Evidence request 1 for src[1]/ omitted (directory search could not rule out the literal") != null);
+    {
+        const binary = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, "ONLY_HERE\x00\n"), "\n");
+        const bin_input = try io.fmt(a, "100644 blob {s}\tdata.bin\n100644 blob {s}\tnear.zig\n", .{ binary, near });
+        const bin_tree = io.trim(u8, try git.git(cache_path, &.{"mktree"}, bin_input), "\n");
+        // No remote has this object, so the fetch fails and the blob stays cold.
+        const unknown = "dddddddddddddddddddddddddddddddddddddddd";
+        const cold_input = try io.fmt(a, "100644 blob {s}\tcaller.zig\n100644 blob {s}\tcold.zig\n", .{ warm, unknown });
+        const cold_tree = io.trim(u8, try git.git(cache_path, &.{ "mktree", "--missing" }, cold_input), "\n");
+        const vendor_input = try io.fmt(a, "160000 commit {s}\tlib\n100644 blob {s}\tnear.zig\n", .{ unknown, near });
+        const vendor_tree = io.trim(u8, try git.git(cache_path, &.{ "mktree", "--missing" }, vendor_input), "\n");
+        const big_text = try std.mem.concat(a, u8, &.{ io.repeat("y", max_blob_size + 1), "\n" });
+        const big = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, big_text), "\n");
+        const needle = io.repeat("z", 100);
+        const placeholder = io.repeat("0", 40);
+        const big_absence = "\nPinned head absence: big.txt at {s} has no line containing the exact, case-sensitive text \"{s}\" (whole file searched).\n";
+        const header = "\nPinned head file fill.txt, lines 1-1:\n";
+        // Leave one byte too few for the absence line after the fill excerpt.
+        const fill_len = supplement_limit - ((try io.fmt(a, big_absence, .{ placeholder, needle })).len - 1) - header.len - 2;
+        const fill_text = try a.alloc(u8, fill_len + 1);
+        @memset(fill_text, 'x');
+        fill_text[fill_len] = '\n';
+        const fill = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, fill_text), "\n");
+        const image_input = try io.fmt(a, "100644 blob {s}\tlogo.png\n100644 blob {s}\tnear.zig\n", .{ binary, near });
+        const image_tree = io.trim(u8, try git.git(cache_path, &.{"mktree"}, image_input), "\n");
+        const root_input = try io.fmt(a, "040000 tree {s}\tbin\n040000 tree {s}\tcold\n040000 tree {s}\timage\n040000 tree {s}\tvendor\n120000 blob {s}\tlinked\n100644 blob {s}\tbig.txt\n100644 blob {s}\tfill.txt\n", .{ bin_tree, cold_tree, image_tree, vendor_tree, near, big, fill });
+        const root = io.trim(u8, try git.git(cache_path, &.{ "mktree", "--missing" }, root_input), "\n");
+        const probe = io.trim(u8, try git.git(cache_path, &.{ "commit-tree", root, "-m", "absence probes" }, ""), "\n");
+
+        const probes = [_]core.EvidenceRequest{
+            .{ .path = "vendor/lib/file.zig", .start_line = 1, .end_line = 1 },
+            .{ .path = "linked/file.zig", .start_line = 1, .end_line = 1 },
+            .{ .path = "bin/missing.zig", .start_line = 1, .end_line = 1 },
+            .{ .path = "bin/", .start_line = null, .end_line = null, .line_contains = "ONLY_HERE" },
+            .{ .path = "cold/", .start_line = null, .end_line = null, .line_contains = "ONLY_HERE" },
+            .{ .path = "vendor/", .start_line = null, .end_line = null, .line_contains = "ONLY_HERE" },
+            .{ .path = "nowhere/", .start_line = null, .end_line = null, .line_contains = "ONLY_HERE" },
+            .{ .path = "bin/near.zig/", .start_line = null, .end_line = null, .line_contains = "tracked_caller" },
+        };
+        const probed = try git.readSupplement(cache_path, probe, null, exact_source_seconds, &probes);
+        try t.expect(probed.limited and probed.excerpts.len == 1 and probed.excerpts[0].complete);
+        // Only a plain tree path is proven absent. Paths below a submodule or symlink are not.
+        try t.expect(core.hasEvidenceRequest(probed.excerpts[0].requests, probes[2]));
+        try t.expectEqualStrings(try io.fmt(a, "\nPinned head absence: bin/missing.zig does not exist at {s}.\n", .{probe}), probed.evidence[probed.excerpts[0].start_offset..probed.excerpts[0].end_offset]);
+        try t.expectEqual(@as(usize, 2), std.mem.count(u8, probed.omissions, "not a regular tracked file"));
+        // Binary text, a submodule, a missing directory, and a file scope are not complete directory searches.
+        try t.expectEqual(@as(usize, 4), std.mem.count(u8, probed.omissions, "directory search could not rule out the literal"));
+        try t.expect(std.mem.indexOf(u8, probed.omissions, "literal absent") == null);
+        try t.expectEqual(@as(usize, 1), std.mem.count(u8, probed.omissions, "directory search coverage limited"));
+
+        // Known binary formats are not text, so excluding them leaves the search complete.
+        const image = try git.readSupplement(cache_path, probe, null, exact_source_seconds, &.{.{ .path = "image/", .start_line = null, .end_line = null, .line_contains = "ONLY_HERE" }});
+        try t.expect(!image.limited and image.excerpts.len == 1 and image.excerpts[0].complete);
+        try t.expectEqualStrings(try io.fmt(a, "\nPinned head absence: no text file under image/ at {s} contains the exact, case-sensitive text \"ONLY_HERE\" (text files searched: 1; binary-extension files not read: 1).\n", .{probe}), image.evidence);
+
+        const big_request: core.EvidenceRequest = .{ .path = "big.txt", .start_line = null, .end_line = null, .line_contains = needle };
+        const fits = try git.readSupplement(cache_path, probe, null, exact_source_seconds, &.{big_request});
+        try t.expect(!fits.limited and fits.excerpts.len == 1 and fits.excerpts[0].complete);
+        try t.expectEqualStrings(try io.fmt(a, big_absence, .{ probe, needle }), fits.evidence);
+        const tight = try git.readSupplement(cache_path, probe, null, exact_source_seconds, &.{ .{ .path = "fill.txt", .start_line = 1, .end_line = 1 }, big_request });
+        try t.expect(tight.limited and tight.excerpts.len == 1 and tight.excerpts[0].complete);
+        try t.expectEqualStrings("fill.txt", tight.excerpts[0].requests[0].path);
+        try t.expectEqualStrings("Evidence request 2 for big.txt omitted (anchor missing at the pinned head).\n", tight.omissions);
+    }
     // The deliberately slow exact lookup exhausts one shared deadline.
     // Later exact paths must not start Git, and directory search keeps its own budget.
     {
@@ -2493,6 +2640,8 @@ test "scoped search fetches cold blobs once and preserves warm matches when the 
     try t.expectEqualStrings("src[1]/caller.zig", timed.excerpts[0].requests[0].path);
     try t.expectEqualStrings(request.path, timed.excerpts[1].requests[0].path);
     try t.expectEqual(@as(usize, 3), std.mem.count(u8, timed.omissions, "exact source lookup time budget"));
+    // later.zig is absent, but the timed-out lookup never proved it.
+    try t.expect(std.mem.indexOf(u8, timed.evidence, "Pinned head absence") == null);
     try t.expectEqualStrings("slow\n", try io.readFile(tmp.dir, a, "exact-trace", 1024));
 
     const omitted = try git.supplement(pr, null, &.{ absent, .{
@@ -2501,8 +2650,8 @@ test "scoped search fetches cold blobs once and preserves warm matches when the 
         .end_line = null,
         .line_contains = "tracked_call",
     }, .{ .path = "src[1]/", .start_line = null, .end_line = null } });
-    try t.expect(omitted.limited and omitted.excerpts.len == 0);
-    try t.expect(std.mem.indexOf(u8, omitted.omissions, "literal absent") != null);
+    try t.expect(omitted.limited and omitted.excerpts.len == 1 and omitted.excerpts[0].complete);
+    try t.expectEqualStrings(directory_absence, omitted.evidence[omitted.excerpts[0].start_offset..omitted.excerpts[0].end_offset]);
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, omitted.omissions, "directory requires a literal"));
 
     var small_output = git;
@@ -2627,23 +2776,42 @@ test "supplement selectors share bounded pinned blob reads" {
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, exact_trace[trace.len..], "built-in: git ls-tree"));
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, exact_trace[trace.len..], "built-in: git cat-file"));
 
-    const empty = try git.supplement(pr, null, &.{
+    const absent_requests = [_]core.EvidenceRequest{
         .{ .path = "large.yaml", .start_line = null, .end_line = null, .line_contains = "absent anchor" },
         .{ .path = "large.yaml", .start_line = snapshot_line + 5, .end_line = snapshot_line + 6 },
         .{ .path = "other.yaml", .start_line = 1, .end_line = 2 },
         .{ .path = "other.yaml", .start_line = 3, .end_line = 4 },
         .{ .path = "absent.yaml", .start_line = 1, .end_line = 2 },
         .{ .path = "absent.yaml", .start_line = 3, .end_line = 4 },
-    });
-    try t.expect(empty.limited and empty.excerpts.len == 0);
+        // The raw text matches, but not at identifier boundaries.
+        .{ .path = "large.yaml", .start_line = null, .end_line = null, .line_contains = "example/tes" },
+    };
+    const empty = try git.supplement(pr, null, &absent_requests);
+    try t.expect(empty.limited and empty.excerpts.len == 2);
+    // Searching the whole file or tree proves these absences.
+    const absences = [_][]const u8{
+        try io.fmt(a, "\nPinned head absence: large.yaml at {s} has no line containing the exact, case-sensitive text \"absent anchor\" (whole file searched).\n", .{heads[0]}),
+        try io.fmt(a, "\nPinned head absence: absent.yaml does not exist at {s}.\n", .{heads[0]}),
+    };
+    for (empty.excerpts, absences, [_][]const core.EvidenceRequest{ absent_requests[0..1], absent_requests[4..6] }) |excerpt, text, answered| {
+        try t.expect(excerpt.complete);
+        try t.expectEqualStrings(text, empty.evidence[excerpt.start_offset..excerpt.end_offset]);
+        try t.expectEqual(answered.len, excerpt.requests.len);
+        for (answered) |request| try t.expect(core.hasEvidenceRequest(excerpt.requests, request));
+    }
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, empty.omissions, "anchor missing at the pinned head"));
+    try t.expect(std.mem.indexOf(u8, empty.omissions, "Evidence request 7 for large.yaml omitted (anchor missing") != null);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, empty.omissions, "range starts after the end of the file"));
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty.omissions, "file exceeds the size limit"));
-    try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty.omissions, "path absent at the pinned head"));
+    try t.expect(std.mem.indexOf(u8, empty.omissions, "path absent at the pinned head") == null);
     const empty_trace = try io.readFile(tmp.dir, a, "lockfile-trace", 64 * 1024);
     try t.expectEqual(@as(usize, 3), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git ls-tree"));
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git cat-file -s"));
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git cat-file blob"));
+    // A failed tree read at an unknown head proves nothing.
+    const unknown = try git.readSupplement(path, "cccccccccccccccccccccccccccccccccccccccc", null, exact_source_seconds, absent_requests[4..5]);
+    try t.expect(unknown.limited and unknown.excerpts.len == 0);
+    try t.expect(std.mem.indexOf(u8, unknown.omissions, "source could not be read") != null);
 
     const unchanged = try git.supplement(pr, null, &.{
         .{ .path = lockfile_path, .start_line = null, .end_line = null },
@@ -2719,11 +2887,13 @@ test "pinned source reads exact trees and prioritizes active review anchors in a
         [_]core.EvidenceRequest{.{ .path = "over-budget.zig", .start_line = 1, .end_line = null }};
     const result = try git.readSupplement(path, commits[1], commits[0], exact_source_seconds, &requests);
     try t.expect(result.limited);
-    for ([_][]const u8{ "\n-old behavior\n+new behavior", "Complete pinned head file caller.zig (3 lines):", "invalid or sensitive path", "not a regular tracked file", "path absent at the pinned head", "request budget" }) |part| {
+    for ([_][]const u8{ "\n-old behavior\n+new behavior", "Complete pinned head file caller.zig (3 lines):", "invalid or sensitive path", "not a regular tracked file", "request budget" }) |part| {
         try t.expect(std.mem.indexOf(u8, result.evidence, part) != null);
     }
-    try t.expectEqual(@as(usize, 1), result.excerpts.len);
+    try t.expectEqual(@as(usize, 2), result.excerpts.len);
     try t.expectEqual(@as(usize, 2), result.excerpts[0].requests.len);
+    try t.expect(result.excerpts[1].complete and core.hasEvidenceRequest(result.excerpts[1].requests, requests[4]));
+    try t.expectEqualStrings(try io.fmt(a, "\nPinned head absence: untracked.zig does not exist at {s}.\n", .{commits[1]}), result.evidence[result.excerpts[1].start_offset..result.excerpts[1].end_offset]);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, result.evidence, "caller evidence"));
     for ([_][]const u8{ "DO NOT PRESENT", "over-budget.zig" }) |part| {
         try t.expect(std.mem.indexOf(u8, result.evidence, part) == null);

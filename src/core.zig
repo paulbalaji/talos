@@ -522,6 +522,8 @@ pub const ReviewInput = struct {
 const max_screen_evidence_requests = 6;
 pub const max_evidence_requests = 12;
 pub const max_supplement_requests = 2 * max_evidence_requests;
+// Prefixes a statement that a complete pinned-head search found nothing.
+pub const pinned_absence_prefix = "Pinned head absence: ";
 pub const EvidenceRequest = struct {
     path: []const u8,
     start_line: ?u32,
@@ -1266,7 +1268,7 @@ const instructions =
 const evidence_request_prefix = "If a material gap can be resolved by tracked source, put up to ";
 const evidence_request_instructions =
     \\ requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
-    \\If the file is unknown, supply a narrow directory path ending in /, a literal line_contains, and null line bounds. Directory lookups search bounded pinned source. Partial results cannot rule out other matches.
+    \\If the file is unknown, supply a narrow directory path ending in /, a literal line_contains, and null line bounds. Directory lookups search bounded pinned source. Partial results cannot rule out other matches. A "Pinned head absence" line after a blank line, outside any excerpt, is a Talos-written complete search that found no match.
     \\
 ;
 

@@ -208,6 +208,8 @@ fn currentLineContains(source: []const u8, quote: []const u8) bool {
     var lines = std.mem.splitScalar(u8, source, '\n');
     var section: enum { head, diff, base } = .head;
     while (lines.next()) |line| {
+        // Talos wrote this line, and it quotes the requested literal. It is not source.
+        if (std.mem.startsWith(u8, line, core.pinned_absence_prefix)) continue;
         if (std.mem.startsWith(u8, line, "diff --git ")) {
             section = .diff;
             continue;
@@ -489,6 +491,10 @@ test "synthesis only uses current registry lines as current evidence" {
     try std.testing.expect(currentLineContains(source, "current registry value"));
     try std.testing.expect(!currentLineContains(source, "previous registry value"));
     try std.testing.expect(!currentLineContains(source, "previous route address"));
+    const absence = "Pinned head file a.ts, lines 1-1:\nconst present = 1;\n\n" ++
+        core.pinned_absence_prefix ++ "a.ts at abc has no line containing \"function parseId(\" (whole file searched).\n";
+    try std.testing.expect(currentLineContains(absence, "const present = 1;"));
+    try std.testing.expect(!currentLineContains(absence, "function parseId("));
 }
 
 test "discussion synthesis keeps one copy of a retained finding and preserves distinct claims at its anchor" {
