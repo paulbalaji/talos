@@ -693,6 +693,7 @@ const Coverage = struct {
 
 pub const Explanation = struct {
     at: i64,
+    title: []const u8 = "",
     followup_id: ?[]const u8,
     base: ReviewBase,
     merge_base: []const u8,
@@ -4152,6 +4153,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         .comments = result.comments,
         .explanation = .{
             .at = io.timestamp(),
+            .title = latest.title[0..safePrefix(latest.title, 300)],
             .followup_id = try followupId(a, reviewed),
             .base = .fromPull(pr),
             .merge_base = snap.merge_base,

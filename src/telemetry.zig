@@ -64,6 +64,7 @@ pub const Verdict = struct {
     repo: []const u8,
     pr: u32,
     head: []const u8,
+    title: []const u8 = "",
     review_id: ?[]const u8 = null,
     route: routing.Depth,
     event: core.Event,
