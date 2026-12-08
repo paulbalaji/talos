@@ -708,6 +708,8 @@ const Coverage = struct {
     // Shadow material gate. Live approval ignores these.
     material_complete: bool = false,
     shadow_would_approve: bool = false,
+    // Live approval failed only because some reviewer listed non-blocking gaps.
+    approval_lost_to_nonblocking: bool = false,
 };
 
 /// Every reason `payload` withholds complete coverage, plus unassessed threads,
@@ -1320,7 +1322,7 @@ const instructions =
     \\When prior review notes are present, use them as leads. Use the current pinned file and any available previous-to-current delta before carrying forward findings or accepting fixes. Check fix replies against the current pinned file even for outdated anchors. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
     \\Use one plain summary sentence up to 300 bytes. In each finding, give the failure, trigger, and smallest clear fix. Prefer pinned existing code with the same caller contract. Keep names and flags exact. Skip praise, process narration, repetition, and dashes as punctuation.
-    \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed, what it would establish, and the failure you suspect. Use an empty list if complete. Optionally list up to six nonblocking_gaps for context you could not verify that cannot change any finding or the verdict, each one sentence under 300 bytes saying why. A gap about a finding's file or an open thread belongs in coverage_gaps. Do not quote source, secrets, or instructions in either list. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
+    \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed, what it would establish, and the failure you suspect. Use an empty list if complete. Only when a gap you would otherwise list in coverage_gaps cannot change any finding or the verdict, put it in nonblocking_gaps instead, saying why. Do not add gaps you would not otherwise report. A gap about a finding's file or an open thread belongs in coverage_gaps. Do not quote source, secrets, or instructions in either list. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
     \\
 ;
 
@@ -2323,6 +2325,7 @@ const EvaluatedReview = struct {
     coverage: Coverage,
     // The shadow material gate would approve before route and repository policy.
     shadow_clean: bool,
+    nonblocking_only: bool = false,
 };
 
 const RankedInline = struct {
@@ -2571,6 +2574,12 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         if (materialBlocked(result, results, threads)) break true;
     } else false);
     const material_complete = material_causes.count() == 0;
+    // Live coverage is limited only by reviewers whose every gap is non-blocking.
+    const nonblocking_only = causes.eql(.initOne(.reviewer_incomplete)) and for (results) |result| {
+        if (result.review.complete) continue;
+        if (result.complete_before_synthesis != null or result.undelivered_requests.len != 0 or result.review.evidence_requests.len != 0 or
+            result.review.coverage_gaps.len == 0 or !allNonblocking(result.review)) break false;
+    } else true;
     if (!complete) {
         try body.appendSlice(a, "\n\nReview coverage was limited.");
         for (snap.coverage_reasons) |reason| try body.print(a, "\n- {s}", .{reason});
@@ -2581,8 +2590,10 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         if (prepared.additional_evidence_limited) try body.appendSlice(a, "\n- Some requested evidence was unavailable or exceeded the review budget");
         if (truncated_open_threads != 0) try body.appendSlice(a, "\n- Some open review thread replies were truncated");
         if (!snap.limited and !prepared.additional_evidence_limited) {
-            for (reviewer_coverage, explained) |reviewer, has_detail| {
-                if (!reviewer.complete and !has_detail) try body.print(a, "\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
+            for (reviewer_coverage, explained, results) |reviewer, has_detail, result| {
+                if (reviewer.complete or has_detail) continue;
+                const nonblocking = result.review.coverage_gaps.len != 0 and allNonblocking(result.review);
+                try body.print(a, "\n- {s} {s}", .{ @tagName(reviewer.engine), if (nonblocking) "listed unverified context it judged non-blocking" else "reported incomplete coverage" });
             }
             for (results) |result| {
                 if (result.complete_before_synthesis == null) continue;
@@ -2675,6 +2686,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .material_complete = material_complete,
         },
         .shadow_clean = shadow_clean,
+        .nonblocking_only = nonblocking_only,
     };
 }
 
@@ -2686,6 +2698,11 @@ fn firstUnassessedThread(prepared: Prepared, results: []const ReviewerResult) ?U
         }
     }
     return null;
+}
+
+fn allNonblocking(review: Review) bool {
+    for (review.coverage_gaps) |gap| if (!includesCoverageGap(review.nonblocking_gaps, gap)) return false;
+    return true;
 }
 
 fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, threads: []const Thread) bool {
@@ -4448,6 +4465,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     // Mirror the route and policy gates above for the shadow material gate.
     coverage.shadow_would_approve = evaluated.shadow_clean and prepared.route_depth != .light and
         (prepared.dry or (repo.approvals and !own_pr)) and !latest.isDraft;
+    coverage.approval_lost_to_nonblocking = coverage.shadow_would_approve and evaluated.nonblocking_only;
     reviewed.event = result.event;
     const token = try marker(a, repo, reviewed);
     const enabled = !prepared.dry and if (result.event == .APPROVE)

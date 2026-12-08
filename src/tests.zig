@@ -402,6 +402,8 @@ test "moving gaps between lists leaves the live verdict unchanged and keeps non-
         try t.expectEqual(case.shadow, detail.coverage.shadow_would_approve);
         try t.expectEqual(@as(usize, 2), detail.coverage.reviewers[0].gaps.len);
         try t.expectEqual(case.public, std.mem.indexOf(u8, result.body, "README example") != null);
+        try t.expectEqual(case.shadow, detail.coverage.approval_lost_to_nonblocking);
+        try t.expectEqual(case.shadow, std.mem.indexOf(u8, result.body, "codex listed unverified context it judged non-blocking") != null);
         const first = live orelse {
             live = result;
             continue;
@@ -420,6 +422,7 @@ test "moving gaps between lists leaves the live verdict unchanged and keeps non-
     })).?;
     try t.expectEqual(.APPROVE, approved.event);
     try t.expect(approved.explanation.?.coverage.material_complete and approved.explanation.?.coverage.shadow_would_approve);
+    try t.expect(!approved.explanation.?.coverage.approval_lost_to_nonblocking);
 }
 
 test "a non-blocking gap on a finding file or open thread still blocks the shadow gate" {

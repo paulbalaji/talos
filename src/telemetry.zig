@@ -77,6 +77,7 @@ pub const Verdict = struct {
     // Shadow material gate. The gap texts stay on the saved explanation.
     shadow_material_complete: bool = false,
     shadow_would_approve: bool = false,
+    approval_lost_to_nonblocking: bool = false,
     reviewer_gaps: []const ReviewerGaps = &.{},
 };
 
@@ -384,6 +385,7 @@ test "verdicts with shadow gate fields parse across a rollback in both direction
     current.evidence_omitted = .{ .budget = 2 };
     current.shadow_material_complete = true;
     current.shadow_would_approve = true;
+    current.approval_lost_to_nonblocking = true;
     current.reviewer_gaps = &.{.{ .engine = .codex, .gaps = 2, .nonblocking = 1 }};
     const written = try std.json.Stringify.valueAlloc(a, current, .{ .emit_null_optional_fields = false });
     const rolled_back = try io.parse(a, Previous, written);
