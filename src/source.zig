@@ -1735,9 +1735,8 @@ pub fn encodedLen(text: []const u8) usize {
 
 const request_budget_omission = "Remaining evidence requests omitted (request budget).\n";
 
-// Upper bound for one "Evidence request N for PATH ... (reason)." line.
 fn omissionRoom(request: core.EvidenceRequest) usize {
-    return encodedLen(request.path) + 160;
+    return encodedLen(request.path) + omission_line_room;
 }
 
 fn heldRoom(requests: []const core.EvidenceRequest, group: std.StaticBitSet(max_requests)) usize {
@@ -2036,26 +2035,38 @@ fn excerptLines(blob: []const u8, request: ExcerptRange) !struct { text: []const
     return .{ .text = remaining[0..length], .end = line, .more = length < remaining.len };
 }
 
+const omission_reasons = [_]struct { anyerror, []const u8 }{
+    .{ error.DisallowedExcerptPath, "invalid or sensitive path" },
+    .{ error.InvalidExcerptRange, "invalid line range" },
+    .{ error.ExcerptBudget, "byte budget" },
+    .{ error.ExactSourceTimeout, "exact source lookup time budget" },
+    .{ error.ExcerptMissing, "path absent at the pinned head" },
+    .{ error.DisallowedTreeEntry, "path is not a regular tracked file" },
+    .{ error.ExcerptTooLarge, "file exceeds the size limit" },
+    .{ error.ExcerptNotText, "file is not UTF-8 text" },
+    .{ error.ExcerptPastEnd, "range starts after the end of the file" },
+    .{ error.ExcerptAnchorMissing, "anchor missing at the pinned head" },
+    .{ error.InvalidDirectoryLiteral, "directory requires a literal with no line range" },
+    .{ error.DirectoryAnchorMissing, "literal absent from eligible files at the pinned head" },
+    .{ error.DirectorySearchIncomplete, "directory search coverage limited by local objects or search budget" },
+    .{ error.DirectorySourceBudget, "directory source byte budget" },
+    .{ error.SubprocessOutputLimit, "source lookup exceeded the output or time limit" },
+    .{ error.SubprocessTimeout, "source lookup exceeded the output or time limit" },
+};
+const unreadable_reason = "source could not be read";
+
 fn excerptOmission(err: anyerror) []const u8 {
-    return switch (err) {
-        error.DisallowedExcerptPath => "invalid or sensitive path",
-        error.InvalidExcerptRange => "invalid line range",
-        error.ExcerptBudget => "byte budget",
-        error.ExactSourceTimeout => "exact source lookup time budget",
-        error.ExcerptMissing => "path absent at the pinned head",
-        error.DisallowedTreeEntry => "path is not a regular tracked file",
-        error.ExcerptTooLarge => "file exceeds the size limit",
-        error.ExcerptNotText => "file is not UTF-8 text",
-        error.ExcerptPastEnd => "range starts after the end of the file",
-        error.ExcerptAnchorMissing => "anchor missing at the pinned head",
-        error.InvalidDirectoryLiteral => "directory requires a literal with no line range",
-        error.DirectoryAnchorMissing => "literal absent from eligible files at the pinned head",
-        error.DirectorySearchIncomplete => "directory search coverage limited by local objects or search budget",
-        error.DirectorySourceBudget => "directory source byte budget",
-        error.SubprocessOutputLimit, error.SubprocessTimeout => "source lookup exceeded the output or time limit",
-        else => "source could not be read",
-    };
+    for (omission_reasons) |entry| if (entry[0] == err) return entry[1];
+    return unreadable_reason;
 }
+
+// The longest encoded omission line without its path: a two-digit index, "was partial", the
+// longest reason and an escaped newline.
+const omission_line_room = room: {
+    var longest = unreadable_reason.len;
+    for (omission_reasons) |entry| longest = @max(longest, entry[1].len);
+    break :room std.fmt.comptimePrint("Evidence request {d} for  was partial ().\\n", .{max_requests}).len + longest;
+};
 
 const BlobHeader = struct { oid: []const u8, size: usize, is_blob: bool };
 
@@ -2832,6 +2843,18 @@ test "requested evidence fits its encoded capacity instead of being dropped afte
     var encoded = encodedLen(squeezed.omissions);
     for (squeezed.excerpts) |excerpt| encoded += encodedLen(squeezed.evidence[excerpt.start_offset..excerpt.end_offset]);
     try t.expect(encoded <= git.evidence_capacity - 2);
+}
+
+test "omission room fits the longest omission line exactly" {
+    const t = std.testing;
+    const request: core.EvidenceRequest = .{ .path = "src/\"quoted\".zig", .start_line = null, .end_line = null };
+    var longest: usize = 0;
+    for (omission_reasons ++ [_]struct { anyerror, []const u8 }{.{ error.Unexpected, unreadable_reason }}) |entry| {
+        const line = try io.fmt(t.allocator, "Evidence request {d} for {s} was partial ({s}).\n", .{ max_requests, request.path, excerptOmission(entry[0]) });
+        defer t.allocator.free(line);
+        longest = @max(longest, encodedLen(line));
+    }
+    try t.expectEqual(omissionRoom(request), longest);
 }
 
 test "example verification requires identical complete single-line assignments" {
