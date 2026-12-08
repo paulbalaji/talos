@@ -1176,13 +1176,20 @@ test "evidence server never lazily fetches and runs Git without the reviewer's e
     const recorded = try io.readFile(std.Io.Dir.cwd(), a, recorder, 64 * 1024);
     var names: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, io.trim(u8, recorded, "\n"), '\n');
-    while (lines.next()) |line| try names.append(a, line[0 .. std.mem.indexOfScalar(u8, line, '=') orelse line.len]);
+    while (lines.next()) |line| {
+        const name = line[0 .. std.mem.indexOfScalar(u8, line, '=') orelse line.len];
+        // The recording shell adds its own variables, which differ between sh implementations.
+        const shell = [_][]const u8{ "PWD", "OLDPWD", "SHLVL", "_" };
+        for (shell) |added| {
+            if (eq(u8, name, added)) break;
+        } else try names.append(a, name);
+    }
     std.mem.sort([]const u8, names.items, {}, struct {
         fn less(_: void, left: []const u8, right: []const u8) bool {
             return std.mem.lessThan(u8, left, right);
         }
     }.less);
-    const expected = [_][]const u8{ "GIT_ALLOW_PROTOCOL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT", "LC_ALL", "PATH", "PWD", "SHLVL", "_" };
+    const expected = [_][]const u8{ "GIT_ALLOW_PROTOCOL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT", "LC_ALL", "PATH" };
     try t.expectEqual(expected.len, names.items.len);
     for (expected, names.items) |name, actual| try t.expectEqualStrings(name, actual);
 
