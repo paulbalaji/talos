@@ -33,11 +33,13 @@ const lockfile_source_limit = 2 * 1024 * 1024;
 const excerpt_line_limit = 120;
 const whole_evidence_limit = 8 * 1024;
 const max_anchor_matches = 6;
-const directory_file_limit = 64;
-const directory_source_limit = 4 * 1024 * 1024;
+const directory_file_limit = 1024;
+const directory_source_limit = 16 * 1024 * 1024;
 const directory_match_limit = 4;
 const directory_tree_limit = 128 * 1024;
 const directory_seconds = 8;
+// Time left for local reads after a cold-blob fetch fails or times out.
+const directory_read_seconds = 2;
 const exact_source_seconds = 30;
 const registry_diff_limit = 16 * 1024;
 const registry_pin_path = ".registryrc";
@@ -1438,10 +1440,13 @@ pub const Git = struct {
         const framing_limit = directory.files.len * 96;
         local.cmd.output_limit = @min(self.cmd.output_limit, framing_limit);
         var info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, try search.seconds());
+        if (try self.fetchMissing(cache_path, directory.files, info, search))
+            info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, try search.seconds());
         input.clearRetainingCapacity();
-        var headers: [directory_file_limit]?BlobHeader = @splat(null);
+        const headers = try a.alloc(?BlobHeader, directory.files.len);
+        @memset(headers, null);
         var bytes: usize = 0;
-        for (directory.files, headers[0..directory.files.len]) |file, *slot| {
+        for (directory.files, headers) |file, *slot| {
             const line = try takeLine(&info);
             if (missingObject(line, file.oid)) {
                 directory.incomplete = true;
@@ -1449,9 +1454,9 @@ pub const Git = struct {
             }
             const header = try blobHeader(line);
             if (!eq(u8, header.oid, file.oid) or !header.is_blob) return error.InvalidGitBatch;
-            if (header.size > @min(excerpt_blob_limit, search.bytes - bytes)) {
+            if (header.size > @min(excerpt_source_limit, search.bytes - bytes)) {
                 directory.incomplete = true;
-                directory.source_byte_limited = directory.source_byte_limited or header.size <= excerpt_blob_limit;
+                directory.source_byte_limited = directory.source_byte_limited or header.size <= excerpt_source_limit;
                 continue;
             }
             slot.* = header;
@@ -1463,7 +1468,7 @@ pub const Git = struct {
         search.bytes -= bytes;
         local.cmd.output_limit = @min(self.cmd.output_limit, bytes + framing_limit);
         var batch = try local.gitWithin(cache_path, &.{ "cat-file", "--batch", "--buffer" }, input.items, try search.seconds());
-        for (directory.files, headers[0..directory.files.len]) |*file, slot| {
+        for (directory.files, headers) |*file, slot| {
             const header = slot orelse continue;
             var rest = batch;
             if (missingObject(try takeLine(&rest), file.oid)) {
@@ -1481,6 +1486,26 @@ pub const Git = struct {
         }
         if (batch.len != 0) return error.InvalidGitBatch;
         return directory;
+    }
+
+    /// Fetches cold directory blobs in one request, like a promisor lazy fetch.
+    fn fetchMissing(self: Git, cache_path: []const u8, files: []const DirectoryFile, info: []const u8, search: *DirectorySearch) !bool {
+        const a = self.cmd.a;
+        var wants: std.ArrayList(u8) = .empty;
+        var rest = info;
+        for (files) |file| {
+            if (missingObject(try takeLine(&rest), file.oid)) try wants.print(a, "{s}\n", .{file.oid});
+        }
+        if (wants.items.len == 0) return false;
+        const seconds = try search.seconds();
+        if (seconds <= directory_read_seconds) return false;
+        const args = [_][]const u8{ "-c", "fetch.negotiationAlgorithm=noop" } ++ fetch_flags ++ [_][]const u8{ "--stdin", "origin" };
+        _ = self.gitWithin(cache_path, &args, wants.items, seconds - directory_read_seconds) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // Missing blobs stay a coverage gap.
+            else => return false,
+        };
+        return true;
     }
 
     fn appendCombinedRanges(self: Git, path: []const u8, blob: []const u8, requests: []const core.EvidenceRequest, group: std.StaticBitSet(max_requests), evidence: *std.ArrayList(u8), remaining: *usize) !bool {
@@ -2239,7 +2264,7 @@ test "scoped search caps eligible regular paths before reading blobs" {
     try t.expectEqual(@as(usize, directory_file_limit), limited.files.len);
 }
 
-test "scoped search uses the pinned local tree and preserves warm matches when blobs are cold" {
+test "scoped search fetches cold blobs once and preserves warm matches when the fetch fails" {
     const t = std.testing;
     const bin = "/usr/bin/git";
     std.Io.Dir.accessAbsolute(io.system(), bin, .{}) catch return error.SkipZigTest;
@@ -2278,9 +2303,12 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
     const near = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, "tracked_caller(prefix_only)\n"), "\n");
     const hidden_input = try io.fmt(a, "100644 blob {s}\thidden.zig\n", .{hidden});
     const hidden_tree = io.trim(u8, try git.git(cache_path, &.{"mktree"}, hidden_input), "\n");
-    const missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const origin_path = try std.fs.path.join(a, &.{ cwd, "origin.git" });
+    _ = try git.cmd.run(&.{ bin, "init", "--bare", "--template=", origin_path }, "", 10);
+    _ = try git.git(origin_path, &.{ "config", "uploadpack.allowAnySHA1InWant", "true" }, "");
+    const missing = io.trim(u8, try git.git(origin_path, &.{ "hash-object", "-w", "--stdin" }, "tracked_call(cold_caller)\n"), "\n");
     var commits: [2][]const u8 = undefined;
-    for (&commits, [_][]const u8{ old, warm }, [_][]const u8{ "", "100644 blob " ++ missing ++ "\tcold.zig\n" }) |*commit, caller, cold| {
+    for (&commits, [_][]const u8{ old, warm }, [_][]const u8{ "", try io.fmt(a, "100644 blob {s}\tcold.zig\n", .{missing}) }) |*commit, caller, cold| {
         const scope_input = try io.fmt(a, "100644 blob {s}\tcaller.zig\n100644 blob {s}\tnear.zig\n100644 blob {s}\tsecret.pem\n120000 blob {s}\tlink.zig\n040000 tree {s}\t.env\n{s}", .{ caller, near, hidden, hidden, hidden_tree, cold });
         const scope_tree = io.trim(u8, try git.git(cache_path, &.{ "mktree", "--missing" }, scope_input), "\n");
         const root_input = try io.fmt(a, "040000 tree {s}\tsrc[1]\n040000 tree {s}\tsrc[1]-extra\n", .{ scope_tree, hidden_tree });
@@ -2315,10 +2343,42 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
         try t.expect(std.mem.indexOf(u8, partial.evidence, unrelated) == null);
     }
     const trace = try io.readFile(tmp.dir, a, "git-trace", 64 * 1024);
-    // No refs/talos pins exist. The scoped call still reads commits by OID and
-    // never contacts the configured local origin for the missing object.
-    try t.expect(std.mem.indexOf(u8, trace, "upload-pack") == null);
+    // No refs/talos pins exist. The scoped call reads commits by OID and makes
+    // one batched fetch attempt for the cold blob, here from a missing origin.
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "built-in: git ls-tree -rz"));
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "built-in: git fetch"));
+
+    // A stalled fetch keeps time for the local reads and the coverage gap.
+    {
+        const wrapper = try tmp.dir.createFile(io.system(), "stalled-fetch", .{ .permissions = .fromMode(0o700) });
+        defer wrapper.close(io.system());
+        try wrapper.writeStreamingAll(io.system(),
+            \\#!/bin/sh
+            \\for arg do
+            \\  [ "$arg" = fetch ] && echo fetch >> stalled-trace && exec /bin/sleep 30
+            \\done
+            \\exec /usr/bin/git "$@"
+            \\
+        );
+    }
+    var stalled_git = git;
+    stalled_git.bin = try tmp.dir.realPathFileAlloc(io.system(), "stalled-fetch", a);
+    const stall_timer = try io.Timer.start();
+    const stalled = try stalled_git.supplement(pr, null, &.{request});
+    try t.expect(stall_timer.read() < directory_seconds * std.time.ns_per_s);
+    try t.expectEqualStrings("fetch\n", try io.readFile(tmp.dir, a, "stalled-trace", 1024));
+    try t.expect(stalled.limited and stalled.excerpts.len == 1 and !stalled.excerpts[0].complete);
+    try t.expect(std.mem.indexOf(u8, stalled.evidence, "tracked_call(warm_caller)") != null);
+    try t.expect(std.mem.indexOf(u8, stalled.omissions, "directory search coverage limited") != null);
+
+    const reachable = try io.fmt(a, "file://{s}", .{origin_path});
+    _ = try git.git(cache_path, &.{ "config", "remote.origin.url", reachable }, "");
+    const fetched = try git.supplement(pr, null, &.{ request, second });
+    try t.expect(!fetched.limited and fetched.excerpts.len == 2);
+    for (fetched.excerpts) |excerpt| try t.expect(excerpt.complete);
+    for ([_][]const u8{ "tracked_call(warm_caller)", "tracked_call(cold_caller)" }) |match| {
+        try t.expect(std.mem.indexOf(u8, fetched.evidence, match) != null);
+    }
 
     var absent = request;
     absent.line_contains = "tracked_call.";
@@ -2389,10 +2449,11 @@ test "scoped search uses the pinned local tree and preserves warm matches when b
     const after_limit_trace = try io.readFile(tmp.dir, a, "git-trace", 64 * 1024);
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, after_limit_trace[before_limit_trace.len..], "built-in: git ls-tree -rz"));
 
-    const padding = try a.alloc(u8, excerpt_blob_limit);
+    // Directory files may exceed the exact excerpt blob limit.
+    const padding = try a.alloc(u8, excerpt_source_limit);
     @memset(padding, 'x');
     const filler = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, padding), "\n");
-    for ([_]usize{ 5, directory_source_limit / excerpt_blob_limit }) |filler_count| {
+    for ([_]usize{ 5, directory_source_limit / excerpt_source_limit }) |filler_count| {
         var padded_input: std.ArrayList(u8) = .empty;
         for (0..filler_count) |index| {
             try padded_input.print(a, "100644 blob {s}\ta-{d}.zig\n", .{ filler, index });
