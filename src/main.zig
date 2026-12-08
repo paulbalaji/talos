@@ -68,6 +68,7 @@ const usage =
     \\  --reviewer-effort ENGINE=LEVEL       Override high effort, or use default for CLI settings
     \\  --claude-advisor fable|off           Default fable
     \\  --evidence-tools on|off              Let reviewers read pinned source over MCP. Default off
+    \\  --pipeline staged|collapsed          Experimental: one tool review per engine. Default staged
     \\  --routing fixed|shadow|adaptive     Default fixed
     \\  --fallback ENGINE[,ENGINE...]|off   Ordered, authorized replacement providers
     \\  --light-model ENGINE=MODEL|off      Lightweight screening model, repeatable
@@ -400,7 +401,8 @@ const Adapter = struct {
 
     fn previewReads(self: *Adapter, prepared: core.Prepared) ![]const onchain.Observation {
         if (prepared.onchain_available and prepared.snap.onchain_reads.len != 0) return self.onchainReads(prepared.pr, prepared.snap.onchain_reads);
-        if (!prepared.onchain_available or self.repo.light_models.len == 0) return &.{};
+        // Collapsed reviews skip the screening call that would request reads.
+        if (!prepared.onchain_available or self.repo.light_models.len == 0 or self.repo.pipeline == .collapsed) return &.{};
         const screen = routing.inspect(self.files, prepared.snap.limited);
         if (!screen.ask_model and screen.floor.depth != .multi) return &.{};
         const a = self.db.a;
@@ -1694,6 +1696,7 @@ const Main = struct {
             .git_dir = cache_path,
             .head = head,
             .ledger = ledger,
+            .anchor_windows = work.adapter.repo.pipeline == .collapsed,
         };
         work.evidence_lock = lock;
         return target;
@@ -1814,6 +1817,9 @@ const Main = struct {
                 // Route a rereview once, then reuse the selected depth across its sections.
                 screen.ask_model = automatically_routed and work.prepared.rereview and screen.floor.depth != .multi;
             }
+            // Collapsed reviews need the tool gate. Without a session they run staged.
+            const collapsed = repo.pipeline == .collapsed and work.evidence_target != null;
+            if (collapsed) screen.ask_model = false;
             const plan: adaptive.Plan = .{
                 .repo = repo,
                 .providers = try repo.providers(self.a),
@@ -1821,6 +1827,7 @@ const Main = struct {
                 .screen = screen,
                 .progress = progress,
                 .start_limit = queue.reviewerCost(repo),
+                .collapsed = collapsed,
             };
             const has_section = work.prepared.sections.len == 0 or progress.sections.index < work.prepared.sections.len;
             if (has_section and work.prepared.sections.len > 1 and

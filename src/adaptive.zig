@@ -14,6 +14,9 @@ pub const Plan = struct {
     evidence_context: ?[]const u8 = null,
     evidence: ?PinnedEvidence = null,
     completion_evidence: ?PinnedEvidence = null,
+    // Every review pass is a tool review whose findings Talos already checked,
+    // so synthesis only merges repeats.
+    collapsed: bool = false,
 };
 
 pub const PinnedEvidence = struct {
@@ -739,9 +742,19 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
         .reviewer = plan.repo.login,
         .author = author.login,
     } else null;
-    const input = try workflow.synthesisInput(a, context, progress.results, earlier, if (verify_claims) discussion else null);
+    const merge_only = plan.collapsed and verify_claims;
+    const input = if (merge_only)
+        try workflow.mergeInput(a, context, progress.results, earlier, discussion)
+    else
+        try workflow.synthesisInput(a, context, progress.results, earlier, if (verify_claims) discussion else null);
     const prompt = input.prompt;
     if (!verify_claims and (input.retained.len == 0 or prompt.len > core.review_context_limit)) {
+        outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
+        return;
+    }
+    if (merge_only and prompt.len > core.review_context_limit) {
+        // Checked findings stand unmerged rather than being dropped.
+        outcome.synthesis_summary = "The candidate findings exceeded the merge context limit and were kept unmerged.";
         outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
         return;
     }
@@ -793,7 +806,10 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
                 outcome.review_results = filtered;
                 return;
             }
-            const checked = workflow.verify(a, raw, candidates, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
+            const checked = (if (merge_only)
+                workflow.merge(a, raw, candidates, input.retained)
+            else
+                workflow.verify(a, raw, candidates, plan.prepared.snap.evidence, additional, input.retained)) catch |err| switch (err) {
                 error.InvalidSynthesis => {
                     progress.rejected_synthesizers |= bit;
                     continue;
@@ -808,6 +824,9 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
         }
     }
     if (!verify_claims) {
+        outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
+    } else if (merge_only and @popCount(progress.rejected_synthesizers) == plan.providers.len) {
+        outcome.synthesis_summary = "No reviewer returned a valid merge. The checked findings were kept unmerged.";
         outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
     } else if (@popCount(progress.rejected_synthesizers) == plan.providers.len) {
         const limited = try workflow.unverified(a, progress.results, "No reviewer returned a valid source verification. The candidate findings remain unverified.");
@@ -2310,4 +2329,12 @@ test "synthesis can verify a claim against source Talos re-read for a tool revie
     try t.expect(verified.review_results.?[0].review.complete);
     try t.expect(std.mem.indexOf(u8, with.mock.prompts[2], tool_evidence_heading) != null);
     try t.expect(std.mem.indexOf(u8, with.mock.prompts[0], tool_evidence_heading) == null);
+
+    // Collapsed synthesis only merges, so a checked finding stays even when synthesis cannot quote it.
+    plan.collapsed = true;
+    var merged: ToolReviewer = .{ .source = "" };
+    const kept = try run(a, &merged, plan);
+    try t.expectEqual(@as(usize, 1), kept.review_results.?[0].review.findings.len);
+    try t.expect(kept.review_results.?[0].review.complete);
+    try t.expect(std.mem.startsWith(u8, merged.mock.prompts[2], "Merge candidate findings"));
 }

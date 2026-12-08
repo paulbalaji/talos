@@ -30,6 +30,7 @@ pub fn parse(a: A, name: []const u8, previous: ?core.Repo, default_engines: []co
         repo.reviewer_efforts = old.reviewer_efforts;
         repo.claude_advisor = old.claude_advisor;
         repo.evidence_tools = old.evidence_tools;
+        repo.pipeline = old.pipeline;
         repo.allow_forks = old.allow_forks;
     }
     var programs = Programs.fromRepo(previous);
@@ -95,6 +96,8 @@ pub fn parse(a: A, name: []const u8, previous: ?core.Repo, default_engines: []co
                 repo.claude_advisor = std.meta.stringToEnum(core.ClaudeAdvisor, value) orelse return error.InvalidClaudeAdvisor;
             } else if (eq(u8, opt, "--evidence-tools")) {
                 repo.evidence_tools = std.meta.stringToEnum(core.EvidenceTools, value) orelse return error.InvalidEvidenceTools;
+            } else if (eq(u8, opt, "--pipeline")) {
+                repo.pipeline = std.meta.stringToEnum(core.Pipeline, value) orelse return error.InvalidPipeline;
             } else if (std.mem.startsWith(u8, opt, "--")) {
                 const tool = std.meta.stringToEnum(Tool, opt[2..]) orelse return error.Usage;
                 switch (tool) {
@@ -234,4 +237,17 @@ test "evidence tools stay off unless a repository opts in" {
     const disabled = try parse(a, "example/repo", enabled.repo, &.{.codex}, &.{ "--evidence-tools", "off" });
     try std.testing.expectEqual(core.EvidenceTools.off, disabled.repo.evidence_tools);
     try std.testing.expectError(error.InvalidEvidenceTools, parse(a, "example/repo", null, &.{.codex}, &.{ "--evidence-tools", "claude" }));
+}
+
+test "the pipeline stays staged unless a repository opts in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try parse(a, "example/repo", null, &.{.codex}, &.{});
+    try std.testing.expectEqual(core.Pipeline.staged, plain.repo.pipeline);
+    const collapsed = try parse(a, "example/repo", null, &.{.codex}, &.{ "--pipeline", "collapsed" });
+    try std.testing.expectEqual(core.Pipeline.collapsed, collapsed.repo.pipeline);
+    const retained = try parse(a, "example/repo", collapsed.repo, &.{.codex}, &.{"--comments"});
+    try std.testing.expectEqual(core.Pipeline.collapsed, retained.repo.pipeline);
+    try std.testing.expectError(error.InvalidPipeline, parse(a, "example/repo", null, &.{.codex}, &.{ "--pipeline", "fast" }));
 }

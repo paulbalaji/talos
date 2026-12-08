@@ -14,6 +14,17 @@ const eq = io.eq;
 
 const diff_limit = 48 * 1024;
 const context_limit = 24 * 1024;
+// Collapsed reviewers read source through tools, so the same snapshot budget
+// goes to the diff first and sections start only when it overflows.
+const collapsed_diff_limit = diff_limit + 16 * 1024;
+const collapsed_context_limit = context_limit - 16 * 1024;
+
+fn snapshotBudget(pipeline: core.Pipeline) struct { diff: usize, context: usize } {
+    return switch (pipeline) {
+        .staged => .{ .diff = diff_limit, .context = context_limit },
+        .collapsed => .{ .diff = collapsed_diff_limit, .context = collapsed_context_limit },
+    };
+}
 const max_blob_size = 16 * 1024;
 const batch_size = 32;
 const nearby_test_limit = 8;
@@ -343,10 +354,11 @@ pub const Git = struct {
         const priorities = self.diff_priority orelse try priorityPaths(a, threads);
         const ordered = try prioritizeFiles(a, files, priorities);
         const patch = try self.orderedDiff(path, merge_base, pr.headRefOid, ordered);
-        const prefix = patch[0..core.safePrefix(patch, diff_limit)];
+        const snapshot_budget = snapshotBudget(self.object_cache.repo.pipeline);
+        const prefix = patch[0..core.safePrefix(patch, snapshot_budget.diff)];
         if (!std.unicode.utf8ValidateSlice(prefix)) return error.NonUtf8Diff;
         var evidence: std.ArrayList(u8) = .empty;
-        var remaining: usize = context_limit;
+        var remaining: usize = snapshot_budget.context;
         const missing_threads = try self.appendThreadExcerpts(path, pr.headRefOid, files, threads, prefix.len == patch.len, &evidence, &remaining);
         if (evidence.items.len != 0) try evidence.appendSlice(a, "\n\n");
         try evidence.appendSlice(a, "Merge-base diff:\n");
@@ -3288,4 +3300,12 @@ test "changed lines read hunk headers and fall back when Git cannot finish" {
     try t.expectEqual(null, try git.readChangedLines(path, commits[0], commits[1], 16));
     try t.expectEqual(null, try git.readChangedLines(path, "cccccccccccccccccccccccccccccccccccccccc", commits[1], 4096));
     try t.expectEqual(null, try git.readChangedLines(path, "not-a-commit", commits[1], 4096));
+}
+
+test "a collapsed snapshot moves excerpt bytes to the diff within the same budget" {
+    const staged = snapshotBudget(.staged);
+    const collapsed = snapshotBudget(.collapsed);
+    try std.testing.expectEqual(staged.diff + staged.context, collapsed.diff + collapsed.context);
+    try std.testing.expect(collapsed.diff > staged.diff);
+    try std.testing.expect(collapsed.diff < core.review_context_limit);
 }

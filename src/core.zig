@@ -23,6 +23,9 @@ pub const ReviewEffort = enum { default, low, medium, high, xhigh, max };
 pub const ClaudeAdvisor = enum { fable, off };
 // Reviewers that read pinned source through Talos tools. Off by default.
 pub const EvidenceTools = enum { off, on };
+// Experimental. Collapsed skips screening, completion rounds and sectioning
+// that fits one prompt, and runs one tool review per engine. Staged by default.
+pub const Pipeline = enum { staged, collapsed };
 
 pub const ReviewerEfforts = struct {
     codex: ReviewEffort = .high,
@@ -62,6 +65,7 @@ pub const Repo = struct {
     reviewer_efforts: ReviewerEfforts = .{},
     claude_advisor: ClaudeAdvisor = .fable,
     evidence_tools: EvidenceTools = .off,
+    pipeline: Pipeline = .staged,
     comments: bool = false,
     approvals: bool = false,
     allow_forks: bool = false,
@@ -71,7 +75,7 @@ pub const Repo = struct {
     claude: []const u8 = "claude",
     kimi: []const u8 = "kimi",
 
-    /// Off is omitted so repository payloads and the review fingerprints that
+    /// Defaults (evidence tools off, staged pipeline) are omitted so repository payloads and the review fingerprints that
     /// hash them stay byte-identical for repositories that never opt in.
     pub fn jsonStringify(self: Repo, writer: anytype) !void {
         try writer.beginObject();
@@ -80,6 +84,8 @@ pub const Repo = struct {
             const value = @field(self, name);
             const omit = if (comptime eq(u8, name, "evidence_tools"))
                 value == .off
+            else if (comptime eq(u8, name, "pipeline"))
+                value == .staged
             else if (@typeInfo(Field) == .optional)
                 value == null and !writer.options.emit_null_optional_fields
             else

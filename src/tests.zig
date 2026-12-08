@@ -2826,4 +2826,10 @@ test "evidence tools off leaves repository payloads and review fingerprints as t
     const stored = try io.parse(a, core.Repo, try io.json(a, enabled));
     try t.expectEqual(core.EvidenceTools.on, stored.evidence_tools);
     try t.expectEqual(core.EvidenceTools.off, (try io.parse(a, core.Repo, try io.json(a, repo))).evidence_tools);
+
+    var collapsed = enabled;
+    collapsed.pipeline = .collapsed;
+    try t.expect(!std.mem.eql(u8, analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, collapsed, prepared), .lower)));
+    try t.expectEqual(core.Pipeline.collapsed, (try io.parse(a, core.Repo, try io.json(a, collapsed))).pipeline);
+    try t.expectEqual(core.Pipeline.staged, stored.pipeline);
 }

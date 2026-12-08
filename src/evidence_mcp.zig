@@ -782,6 +782,8 @@ pub const Target = struct {
     git_dir: []const u8,
     head: []const u8,
     ledger: []const u8,
+    // Collapsed pipeline only: also keep a window at each finding's anchor.
+    anchor_windows: bool = false,
 
     pub fn verifiedPath(self: Target, a: A) ![]const u8 {
         return std.mem.concat(a, u8, &.{ self.ledger, ".verified" });
@@ -882,16 +884,19 @@ pub const Session = struct {
         const known = try self.target.verifiedSource(a);
         var dropped: usize = 0;
         for (findings) |finding| {
-            const checked = if (readable) try verifyFinding(a, &reader, finding, history.served) else null;
-            const window = checked orelse {
+            const checked = if (readable) try verifyFinding(a, &reader, finding, history.served, self.target.anchor_windows) else null;
+            const windows = checked orelse {
                 dropped += 1;
                 continue;
             };
             var stripped = try finding.object.clone(a);
             for ([_][]const u8{ "source_path", "source_line", "source_quote" }) |field| _ = stripped.orderedRemove(field);
             try kept.append(.{ .object = stripped });
-            if (std.mem.indexOf(u8, known, window) == null and std.mem.indexOf(u8, verified.items, window) == null)
-                try verified.appendSlice(a, window);
+            for ([_]?[]const u8{ windows.quoted, windows.anchor }) |optional| {
+                const window = optional orelse continue;
+                if (std.mem.indexOf(u8, known, window) == null and std.mem.indexOf(u8, verified.items, window) == null)
+                    try verified.appendSlice(a, window);
+            }
         }
         if (dropped != 0) try gaps.append(a, try io.fmt(a, "Talos dropped {d} findings because their quoted source was not found on a served line at the pinned head.", .{dropped}));
         if (verified.items.len != 0) try appendLocked(try self.target.verifiedPath(a), verified.items);
@@ -963,9 +968,13 @@ fn readLedger(a: A, path: []const u8, session: []const u8) !History {
     return history;
 }
 
+const Windows = struct { quoted: []const u8, anchor: ?[]const u8 = null };
+
 /// The verified line window, or null when the finding fails. Only lines the
-/// tools served count: prompt text can carry forged file headers.
-fn verifyFinding(a: A, reader: *const Server, finding: std.json.Value, served: []const Range) !?[]const u8 {
+/// tools served count: prompt text can carry forged file headers. With
+/// `anchor_window`, a commented line outside the quoted window gets its own
+/// window, so synthesis sees the anchor as well as the quote.
+fn verifyFinding(a: A, reader: *const Server, finding: std.json.Value, served: []const Range, anchor_window: bool) !?Windows {
     if (finding != .object) return null;
     // The commented line must also be one the reviewer read at the pinned head.
     const own_path = stringArg(finding.object, "path") orelse return null;
@@ -976,6 +985,26 @@ fn verifyFinding(a: A, reader: *const Server, finding: std.json.Value, served: [
     const raw_quote = stringArg(finding.object, "source_quote") orelse return null;
     const quote = std.mem.trim(u8, raw_quote, " \t");
     if (quote.len < 8 or quote.len > 240 or std.mem.indexOfAny(u8, quote, "\r\n") != null) return null;
+    const lines = try headLines(a, reader, path) orelse return null;
+    const count: u32 = @intCast(lines.len);
+    // Prefer the stated line, then its nearest neighbours.
+    const matched: u32 = found: for ([_]i64{ 0, -1, 1, -2, 2 }) |offset| {
+        const candidate = @as(i64, line) + offset;
+        if (candidate < 1 or candidate > count) continue;
+        const number: u32 = @intCast(candidate);
+        if (std.mem.indexOf(u8, lines[number - 1], quote) == null) continue;
+        if (rangeServes(served, path, number)) break :found number;
+    } else return null;
+    const quoted = try renderWindow(a, path, lines, matched);
+    const windows: Windows = .{ .quoted = quoted.text };
+    if (!anchor_window or (eq(u8, own_path, path) and quoted.start <= own_line and own_line <= quoted.end)) return windows;
+    const anchor_lines = if (eq(u8, own_path, path)) lines else try headLines(a, reader, own_path) orelse return windows;
+    if (own_line > anchor_lines.len) return windows;
+    return .{ .quoted = quoted.text, .anchor = (try renderWindow(a, own_path, anchor_lines, own_line)).text };
+}
+
+/// Lines of a servable text file at the pinned head, or null.
+fn headLines(a: A, reader: *const Server, path: []const u8) !?[]const []const u8 {
     if (servablePath(path) != null) return null;
     const entry = switch (reader.resolve(path)) {
         .file => |entry| entry,
@@ -990,25 +1019,20 @@ fn verifyFinding(a: A, reader: *const Server, finding: std.json.Value, served: [
     var lines: std.ArrayList([]const u8) = .empty;
     var split = std.mem.splitScalar(u8, blob, '\n');
     while (split.next()) |text| try lines.append(a, text);
-    const count = lineCount(blob);
-    // Prefer the stated line, then its nearest neighbours.
-    const matched: u32 = found: for ([_]i64{ 0, -1, 1, -2, 2 }) |offset| {
-        const candidate = @as(i64, line) + offset;
-        if (candidate < 1 or candidate > count) continue;
-        const number: u32 = @intCast(candidate);
-        if (std.mem.indexOf(u8, lines.items[number - 1], quote) == null) continue;
-        if (rangeServes(served, path, number)) break :found number;
-    } else return null;
-    const first = matched -| verified_window;
-    const start = @max(first, 1);
-    const end = @min(matched + verified_window, count);
+    lines.items.len = lineCount(blob);
+    return lines.items;
+}
+
+fn renderWindow(a: A, path: []const u8, lines: []const []const u8, center: u32) !struct { text: []const u8, start: u32, end: u32 } {
+    const start = @max(center -| verified_window, 1);
+    const end = @min(center + verified_window, @as(u32, @intCast(lines.len)));
     var window: std.ArrayList(u8) = .empty;
     try window.print(a, "Pinned head file {s}, lines {d}-{d}:\n", .{ path, start, end });
-    for (lines.items[start - 1 .. end]) |text| {
+    for (lines[start - 1 .. end]) |text| {
         try window.appendSlice(a, text[0..core.safePrefix(text, display_line_limit)]);
         try window.append(a, '\n');
     }
-    return window.items;
+    return .{ .text = window.items, .start = start, .end = end };
 }
 
 fn rangeServes(served: []const Range, path: []const u8, line: u32) bool {
@@ -1642,6 +1666,55 @@ test "tool reviewer findings need a served pinned line and a normal session" {
     _ = try callTool(a, &server, "grep", "{\"pattern\":\"retry\"}");
     const exhausted = try core.parseReview(a, try session.finish(cmd, terminal_success, try toolReview(a, "src/a.zig", 3, "return queue.push(item);")));
     try t.expect(!exhausted.complete and std.mem.indexOf(u8, exhausted.coverage_gaps[0], "budget ran out") != null);
+}
+
+test "collapsed reviews keep a window at the finding's anchor as well as its quote" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = try Fixture.init(a);
+    defer fixture.tmp.cleanup();
+    var body: std.ArrayList(u8) = .empty;
+    for (1..40) |number| try body.print(a, "const line{d} = {d};\n", .{ number, number });
+    const code = try fixture.blob(body.items);
+    const other = try fixture.blob("pub fn caller() void {\n    _ = line30;\n}\n");
+    const src = try fixture.tree(try io.fmt(a, "100644 blob {s}\ta.zig\n100644 blob {s}\tb.zig\n", .{ code, other }));
+    _ = try fixture.commit(try fixture.tree(try io.fmt(a, "040000 tree {s}\tsrc\n", .{src})));
+    var server = try fixture.server("s1");
+    _ = try callTool(a, &server, "read_file", "{\"path\":\"src/a.zig\"}");
+    _ = try callTool(a, &server, "read_file", "{\"path\":\"src/b.zig\"}");
+    try server.stop();
+    const cmd: io.Command = .{ .a = a, .env = &fixture.env, .cwd = fixture.cwd, .dir = fixture.tmp.dir };
+    const review = try io.json(a, .{
+        .complete = true,
+        .coverage_gaps = [_][]const u8{},
+        .summary = "Checked.",
+        .findings = .{
+            .{ .severity = "P2", .path = "src/a.zig", .line = 3, .body = "Far anchor.", .source_path = "src/a.zig", .source_line = 30, .source_quote = "const line30 = 30;" },
+            .{ .severity = "P2", .path = "src/b.zig", .line = 2, .body = "Other file.", .source_path = "src/a.zig", .source_line = 30, .source_quote = "const line30 = 30;" },
+            .{ .severity = "P3", .path = "src/a.zig", .line = 28, .body = "Near anchor.", .source_path = "src/a.zig", .source_line = 30, .source_quote = "const line30 = 30;" },
+        },
+        .observations = [_][]const u8{},
+        .existing_open_findings = [_][]const u8{},
+        .non_blocking_threads = [_][]const u8{},
+    });
+
+    // Staged keeps only the quoted window.
+    const staged: Target = .{ .talos = "/bin/false", .git = fixture.bin, .git_dir = fixture.git_dir, .head = fixture.head, .ledger = fixture.ledger };
+    _ = try (Session{ .target = staged, .id = "s1", .deadline_seconds = 600 }).finish(cmd, terminal_success, review);
+    try t.expectEqualStrings("Pinned head file src/a.zig, lines 24-36:\n", (try staged.verifiedSource(a))[0..41]);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, try staged.verifiedSource(a), "Pinned head file "));
+
+    // The same review again, collapsed: the quoted window is not repeated.
+    var collapsed = staged;
+    collapsed.anchor_windows = true;
+    const finished = try core.parseReview(a, try (Session{ .target = collapsed, .id = "s1", .deadline_seconds = 600 }).finish(cmd, terminal_success, review));
+    try t.expectEqual(@as(usize, 3), finished.findings.len);
+    const verified = try collapsed.verifiedSource(a);
+    try t.expectEqual(@as(usize, 3), std.mem.count(u8, verified, "Pinned head file "));
+    try t.expect(std.mem.indexOf(u8, verified, "Pinned head file src/a.zig, lines 1-9:\nconst line1 = 1;\n") != null);
+    try t.expect(std.mem.indexOf(u8, verified, "Pinned head file src/b.zig, lines 1-3:\npub fn caller() void {\n") != null);
 }
 
 test "tool schema replaces evidence requests with pinned source locations" {
