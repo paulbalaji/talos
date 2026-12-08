@@ -2807,14 +2807,14 @@ test "evidence tools off leaves repository payloads and review fingerprints as t
     const prepared = (try core.prepare(a, &fake, repo, &job, .scheduled)).?;
     // Values recorded from main at bd6c458, before the setting existed. The
     // analysis key hashes the review prompt, so it was re-recorded when the
-    // gap wording changed.
+    // gap wording or open-thread wording changed.
     try t.expectEqualStrings(
         "{\"name\":\"example/repo\",\"login\":\"reviewer\",\"interval\":180,\"cache_mib\":128,\"cache_idle_days\":7,\"engine\":\"codex\",\"additional_engines\":[],\"model\":null," ++
             "\"additional_models\":[],\"fallback_engines\":[],\"light_models\":[],\"routing_mode\":\"fixed\",\"reviewer_efforts\":{\"codex\":\"high\",\"claude\":\"high\",\"kimi\":\"high\"}," ++
             "\"claude_advisor\":\"fable\",\"comments\":false,\"approvals\":false,\"allow_forks\":false,\"git\":\"git\",\"gh\":\"gh\",\"codex\":\"codex\",\"claude\":\"claude\",\"kimi\":\"kimi\"}",
         try io.json(a, core.Repo{ .name = "example/repo", .login = "reviewer" }),
     );
-    const analysis = "0405dc5b379b71fca0cc766ad46beffa275460af7bd40f4346cc3fb333e171c9";
+    const analysis = "db101ef429218f73319477f9eb9e872d05505c1576f7b765ff8df2cdf402a3d1";
     const section = "d89c7d5ee69ea4bc45315dec35ffc33e9c63b285e45ed48877a1b68a0d8302eb";
     try t.expectEqualStrings(analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, repo, prepared), .lower));
     try t.expectEqualStrings(section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, repo, prepared)).source, .lower));
