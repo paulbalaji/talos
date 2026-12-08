@@ -97,14 +97,15 @@ const SensitiveName = union(enum) {
             .prefix => |prefix| prefix ++ "*",
             .suffix => |suffix| "*" ++ suffix,
         };
-        return ":(exclude,glob)**/" ++ glob;
+        return ":(exclude,glob,icase)**/" ++ glob;
     }
 
+    // Case-insensitive: case-insensitive filesystems treat `.ENV` and `.env` alike.
     fn matches(self: SensitiveName, name: []const u8) bool {
         return switch (self) {
-            .exact => |exact| eq(u8, name, exact),
-            .prefix => |prefix| std.mem.startsWith(u8, name, prefix),
-            .suffix => |suffix| std.mem.endsWith(u8, name, suffix),
+            .exact => |exact| std.ascii.eqlIgnoreCase(name, exact),
+            .prefix => |prefix| std.ascii.startsWithIgnoreCase(name, prefix),
+            .suffix => |suffix| std.ascii.endsWithIgnoreCase(name, suffix),
         };
     }
 };
@@ -2350,25 +2351,25 @@ fn range(text: []const u8) ?LineRange {
     return .{ .start = start, .count = count };
 }
 
-test "sensitive names keep existing Git exclusions and match root and nested basenames" {
+test "sensitive names keep existing Git exclusions and match root and nested basenames in any case" {
     const t = std.testing;
     const previous = [_][]const u8{
-        ":(exclude,glob)**/.env*",
-        ":(exclude,glob)**/*.pem",
-        ":(exclude,glob)**/*.key",
-        ":(exclude,glob)**/*.p12",
-        ":(exclude,glob)**/*.pfx",
-        ":(exclude,glob)**/.npmrc",
-        ":(exclude,glob)**/.netrc",
-        ":(exclude,glob)**/id_rsa",
-        ":(exclude,glob)**/id_ed25519",
+        ":(exclude,glob,icase)**/.env*",
+        ":(exclude,glob,icase)**/*.pem",
+        ":(exclude,glob,icase)**/*.key",
+        ":(exclude,glob,icase)**/*.p12",
+        ":(exclude,glob,icase)**/*.pfx",
+        ":(exclude,glob,icase)**/.npmrc",
+        ":(exclude,glob,icase)**/.netrc",
+        ":(exclude,glob,icase)**/id_rsa",
+        ":(exclude,glob,icase)**/id_ed25519",
     };
     for (previous, excluded_paths) |expected, pathspec| try t.expectEqualStrings(expected, pathspec);
-    inline for (.{ ".env", ".envrc", ".env.production", ".pem", "ca.pem", "server.key", "client.p12", "client.pfx", ".npmrc", ".netrc", "id_rsa", "id_ed25519" }) |name| {
+    inline for (.{ ".env", ".envrc", ".env.production", ".pem", "ca.pem", "server.key", "client.p12", "client.pfx", ".npmrc", ".netrc", "id_rsa", "id_ed25519", ".ENV", ".ENV.local", "SERVER.PEM", "ca.PEM", "ID_RSA", ".NpmRc" }) |name| {
         try t.expect(sensitive(name));
         try t.expect(sensitive("nested/dir/" ++ name));
     }
-    inline for (.{ ".ENV.local", "env.local", "ca.PEM", "client.p12.txt", "server.key.example", ".npmrc.example", ".netrc.bak", "id_rsa.pub", "id_ed25519.pub" }) |name| {
+    inline for (.{ "env.local", "client.p12.txt", "server.key.example", ".npmrc.example", ".netrc.bak", "id_rsa.pub", "id_ed25519.pub" }) |name| {
         try t.expect(!sensitive(name));
         try t.expect(!sensitive("nested/dir/" ++ name));
     }
