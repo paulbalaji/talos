@@ -249,6 +249,7 @@ const Adapter = struct {
                 try provided.appendSlice(a, provided_excerpt.requests);
             } else {
                 limited = true;
+                omitted.partial +|= std.math.lossyCast(u16, provided_excerpt.requests.len);
                 for (provided_excerpt.requests) |request| {
                     if (request.directory() != null) try partial.append(a, request);
                 }

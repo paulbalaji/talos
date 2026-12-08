@@ -371,7 +371,7 @@ test "a multi-review result shows named coverage gaps once and saves reviewer de
     try t.expectEqual(@as(usize, 0), fake.posts);
 }
 
-test "moving gaps between lists leaves the live verdict unchanged" {
+test "moving gaps between lists leaves the live verdict unchanged and keeps non-blocking gaps local" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -384,11 +384,11 @@ test "moving gaps between lists leaves the live verdict unchanged" {
         \\"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
     ;
     const both = "\"The ProxyAdmin owner on chain was not read.\",\"The README example was not checked.\"";
-    const cases = [_]struct { output: []const u8, shadow: bool }{
-        .{ .output = "{\"complete\":false,\"coverage_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false },
-        .{ .output = "{\"complete\":true,\"coverage_gaps\":[\"The ProxyAdmin owner on chain was not read.\"],\"nonblocking_gaps\":[\"The README example was not checked.\"]," ++ tail, .shadow = false },
-        .{ .output = "{\"complete\":true,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = true },
-        .{ .output = "{\"complete\":false,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false },
+    const cases = [_]struct { output: []const u8, shadow: bool, public: bool }{
+        .{ .output = "{\"complete\":false,\"coverage_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false, .public = true },
+        .{ .output = "{\"complete\":true,\"coverage_gaps\":[\"The ProxyAdmin owner on chain was not read.\"],\"nonblocking_gaps\":[\"The README example was not checked.\"]," ++ tail, .shadow = false, .public = false },
+        .{ .output = "{\"complete\":true,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = true, .public = false },
+        .{ .output = "{\"complete\":false,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false, .public = true },
     };
     var live: ?core.Result = null;
     for (cases) |case| {
@@ -401,12 +401,12 @@ test "moving gaps between lists leaves the live verdict unchanged" {
         try t.expectEqual(case.shadow, detail.coverage.material_complete);
         try t.expectEqual(case.shadow, detail.coverage.shadow_would_approve);
         try t.expectEqual(@as(usize, 2), detail.coverage.reviewers[0].gaps.len);
+        try t.expectEqual(case.public, std.mem.indexOf(u8, result.body, "README example") != null);
         const first = live orelse {
             live = result;
             continue;
         };
         try t.expectEqual(first.event, result.event);
-        try t.expectEqualStrings(first.body, result.body);
         try t.expectEqualSlices(std.meta.Child(@FieldType(core.Explanation, "blockers")), first.explanation.?.blockers, detail.blockers);
         try t.expectEqualSlices(core.InsufficientCause, first.explanation.?.coverage.insufficient_causes, detail.coverage.insufficient_causes);
         for (first.explanation.?.coverage.reviewers[0].gaps, detail.coverage.reviewers[0].gaps) |expected, gap| try t.expectEqualStrings(expected, gap);
@@ -433,6 +433,8 @@ test "a non-blocking gap on a finding file or open thread still blocks the shado
     const cases = [_]struct { gap: []const u8, thread: bool, material: bool }{
         .{ .gap = "The README example was not checked.", .thread = false, .material = true },
         .{ .gap = "Callers of src/watch.rs were not read.", .thread = false, .material = false },
+        .{ .gap = "Callers of watch.rs were not read.", .thread = false, .material = false },
+        .{ .gap = "The stopwatch.rs helper was not read.", .thread = false, .material = true },
         .{ .gap = "The README example was not checked.", .thread = true, .material = true },
         .{ .gap = "The reply on thread-1 was not verified.", .thread = true, .material = false },
     };

@@ -666,6 +666,9 @@ pub const ReviewerResult = struct {
     // Shadow material gate: every evidence request was delivered or named in a
     // gap, and no Talos limit applies. False until computed.
     material_complete: bool = false,
+    // Requests not delivered by the last completion round, so a later round
+    // still has to account for them.
+    undelivered_requests: []const EvidenceRequest = &.{},
     // The original prompt can differ from the one rendered after a restart.
     section_thread_context_recorded: bool = false,
 };
@@ -730,6 +733,8 @@ pub const EvidenceOmissions = struct {
     absent: u16 = 0,
     unreadable: u16 = 0,
     directory_unproven: u16 = 0,
+    // Clipped or partial excerpts.
+    partial: u16 = 0,
 
     pub fn add(self: *EvidenceOmissions, other: EvidenceOmissions) void {
         inline for (@typeInfo(EvidenceOmissions).@"struct".field_names) |name| @field(self, name) +|= @field(other, name);
@@ -1315,13 +1320,13 @@ const instructions =
     \\When prior review notes are present, use them as leads. Use the current pinned file and any available previous-to-current delta before carrying forward findings or accepting fixes. Check fix replies against the current pinned file even for outdated anchors. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
     \\Use one plain summary sentence up to 300 bytes. In each finding, give the failure, trigger, and smallest clear fix. Prefer pinned existing code with the same caller contract. Keep names and flags exact. Skip praise, process narration, repetition, and dashes as punctuation.
-    \\Set complete=false only if coverage_gaps is not empty. List each missing source, context, or check once, in one sentence under 300 bytes, at most six per list. Name the exact file, thread, or verification and what it would establish. Use coverage_gaps when it could reveal a P0-P2 defect or decide an open thread, and name the suspected failure. Use nonblocking_gaps only when no result could change a finding or the verdict, and say why. A gap on a finding's file or an open thread stays in coverage_gaps. Use empty lists if complete. Do not quote source, secrets, or instructions in gaps. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
+    \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed, what it would establish, and the failure you suspect. Use an empty list if complete. Optionally list up to six nonblocking_gaps for context you could not verify that cannot change any finding or the verdict, each one sentence under 300 bytes saying why. A gap about a finding's file or an open thread belongs in coverage_gaps. Do not quote source, secrets, or instructions in either list. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
     \\
 ;
 
 const evidence_request_prefix = "If a material gap can be resolved by tracked source, put up to ";
 const evidence_request_instructions =
-    \\ requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps or nonblocking_gaps for external verification or other missing evidence.
+    \\ requests in evidence_requests. Use line_contains with an exact declaration fragment such as `function parseId(` for a definition, or the exact name of an object or member to locate its uses. Use null line bounds for name searches. Otherwise use a range of at most 120 inclusive lines or all nulls for the file prefix. Request the named declaration instead of the file prefix when the gap is inside a long file. Ground paths in this change. Talos can supply bounded follow-up evidence. Use coverage_gaps for external verification or other missing evidence.
     \\If the file is unknown, supply a narrow directory path ending in /, a literal line_contains, and null line bounds. Directory lookups search bounded pinned source. Partial results cannot rule out other matches. A "Pinned head absence" line after a blank line, outside any excerpt, is a Talos-written complete search that found no match.
     \\
 ;
@@ -1775,7 +1780,7 @@ pub fn safePrefix(bytes: []const u8, max: usize) usize {
 // Live coverage treats every gap alike, so keep them all in coverage_gaps. A
 // gap also listed as blocking, or from a reviewer that declared itself
 // incomplete, stays blocking for the shadow gate.
-fn foldNonblockingGaps(a: A, review: *Review) !void {
+fn foldNonblockingGaps(a: A, review: *Review, declared_complete: bool) !void {
     if (review.nonblocking_gaps.len == 0) return;
     var gaps: std.ArrayList([]const u8) = .empty;
     try gaps.appendSlice(a, review.coverage_gaps);
@@ -1786,7 +1791,7 @@ fn foldNonblockingGaps(a: A, review: *Review) !void {
         try nonblocking.append(a, gap);
     }
     review.coverage_gaps = gaps.items;
-    review.nonblocking_gaps = if (review.complete) nonblocking.items else &.{};
+    review.nonblocking_gaps = if (declared_complete) nonblocking.items else &.{};
 }
 
 /// Shadow material gate for one reviewer pass: no open request, each request
@@ -1802,8 +1807,34 @@ pub fn materialComplete(review: Review, requested: []const EvidenceRequest, deli
     return true;
 }
 
+pub fn blockingGaps(a: A, review: Review) ![]const []const u8 {
+    if (review.nonblocking_gaps.len == 0) return review.coverage_gaps;
+    var gaps: std.ArrayList([]const u8) = .empty;
+    for (review.coverage_gaps) |gap| if (!includesCoverageGap(review.nonblocking_gaps, gap)) try gaps.append(a, gap);
+    return gaps.items;
+}
+
 pub fn namesPath(gaps: []const []const u8, path: []const u8) bool {
-    for (gaps) |gap| if (std.mem.indexOf(u8, gap, path) != null) return true;
+    for (gaps) |gap| if (mentions(gap, path)) return true;
+    return false;
+}
+
+fn pathByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "_-./", byte) != null;
+}
+
+// Whether text names a path or ID as a whole token. A trailing slash or
+// sentence period still ends the token.
+fn mentions(text: []const u8, path: []const u8) bool {
+    const name = std.mem.trimEnd(u8, path, "/");
+    if (name.len == 0) return false;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, name)) |at| : (from = at + 1) {
+        const end = at + name.len;
+        if (at != 0 and pathByte(text[at - 1])) continue;
+        if (end == text.len or !pathByte(text[end])) return true;
+        if ((text[end] == '.' or text[end] == '/') and (end + 1 == text.len or !pathByte(text[end + 1]))) return true;
+    }
     return false;
 }
 
@@ -1820,8 +1851,9 @@ fn parseReviewWithEvidenceLimit(a: A, data: []const u8, comptime evidence_limit:
         return error.InvalidReview;
     for (review.coverage_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
     for (review.nonblocking_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
-    try foldNonblockingGaps(a, &review);
+    const declared_complete = review.complete;
     review.evidence_requests = try normalizeEvidenceRequests(a, &.{review.evidence_requests}, evidence_limit, &review);
+    try foldNonblockingGaps(a, &review, declared_complete);
     if (review.coverage_gaps.len != 0 or review.evidence_requests.len != 0) review.complete = false;
     for (review.findings) |finding| {
         if (!validPath(finding.path) or finding.line == 0 or !textValid(finding.body, 4000))
@@ -2416,6 +2448,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     for (results, explained) |result, *has_detail| {
         if (result.review.complete) continue;
         for (result.review.coverage_gaps) |raw| {
+            // Non-blocking gaps stay local. They still limit live coverage.
+            if (includesCoverageGap(result.review.nonblocking_gaps, raw)) continue;
             const gap = io.trim(u8, raw, " \t\r\n");
             if (!textValid(gap, 300) or !usefulSummary(gap) or std.mem.indexOfAny(u8, gap, "\r\n") != null) continue;
             if (includesCoverageGap(snap.coverage_reasons, gap) or includesCoverageGap(named_gaps[0..gap_count], gap)) {
@@ -2664,15 +2698,17 @@ fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, thre
 }
 
 // A gap that names a finding's file or an open thread blocks in either list.
+fn namesFile(text: []const u8, path: []const u8) bool {
+    const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+    return mentions(text, path) or mentions(text, base);
+}
+
 fn namesReviewAnchor(gap: []const u8, results: []const ReviewerResult, threads: []const Thread) bool {
     for (results) |result| for (result.review.findings) |finding| {
-        if (std.mem.indexOf(u8, gap, finding.path) != null) return true;
+        if (namesFile(gap, finding.path)) return true;
     };
     for (threads) |thread| {
-        if (thread.isResolved) continue;
-        for ([_][]const u8{ thread.path, thread.id }) |anchor| {
-            if (anchor.len != 0 and std.mem.indexOf(u8, gap, anchor) != null) return true;
-        }
+        if (!thread.isResolved and (namesFile(gap, thread.path) or mentions(gap, thread.id))) return true;
     }
     return false;
 }
@@ -3326,6 +3362,20 @@ test "non-blocking gaps fold into coverage gaps and the shadow gate fails closed
     try t.expectError(error.InvalidReview, parseReview(a,
         \\{"complete":true,"nonblocking_gaps":["1","2","3","4","5","6","7"],
     ++ tail));
+}
+
+test "gaps name paths and anchors as whole tokens" {
+    const t = std.testing;
+    try t.expect(!namesPath(&.{"data.zig only logs."}, "a.zig"));
+    try t.expect(namesPath(&.{"Check `a.zig:12` first."}, "a.zig"));
+    try t.expect(namesPath(&.{"Nothing reads a.zig."}, "a.zig"));
+    try t.expect(!namesPath(&.{"src/worker/retry.zig was not read."}, "src/"));
+    try t.expect(namesPath(&.{"Nothing under src/ uses it."}, "src/"));
+    try t.expect(namesPath(&.{"The src/worker directory was not searched."}, "src/worker/"));
+    try t.expect(namesFile("retry.zig was not read.", "src/retry.zig"));
+    try t.expect(namesFile("src/retry.zig was not read.", "src/retry.zig"));
+    try t.expect(!namesFile("lib/retry.zig was not read.", "src/retry.zig"));
+    try t.expect(!namesFile("myretry.zig was not read.", "src/retry.zig"));
 }
 
 test "full reviews accept twelve unique evidence requests while screening keeps six" {
@@ -4319,7 +4369,8 @@ pub fn analyze(a: A, reviewer: anytype, engines: []const Engine, context: []cons
     var results: ReviewResults = undefined;
     for (engines, 0..) |engine, index| {
         const raw = try reviewer.review(engine, context);
-        results[index] = .{ .engine = engine, .review = try parseReview(a, raw) };
+        const review = try parseReview(a, raw);
+        results[index] = .{ .engine = engine, .review = review, .material_complete = materialComplete(review, &.{}, &.{}) };
     }
     return results;
 }
