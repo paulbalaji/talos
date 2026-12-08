@@ -1,4 +1,6 @@
 const std = @import("std");
+const core = @import("../core.zig");
+const evidence = @import("../evidence_mcp.zig");
 const io = @import("../io.zig");
 const shared = @import("shared.zig");
 const telemetry = @import("../telemetry.zig");
@@ -13,17 +15,26 @@ pub fn configureEnv(env: *std.process.Environ.Map, profile: shared.Profile) !voi
 }
 
 pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8) !shared.Invocation {
+    return prepareWith(cmd, bin, profile, prompt, schema, null);
+}
+
+/// Full review passes can add the Talos source tools. Built-in tools stay off.
+pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8, tools: ?*const evidence.Session) !shared.Invocation {
+    const session = if (io.eq(u8, schema, core.schema)) tools else null;
+    const review_schema = if (session != null) try evidence.toolSchema(cmd.a, schema) else schema;
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(cmd.a, &.{
         bin,                                "-p",                                                            "--restricted",             "--tools",                  "",
         "--setting-sources",                "",                                                              "--strict-mcp-config",      "--disable-slash-commands", "--no-chrome",
         "--settings",                       "{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}", "--no-session-persistence", "--permission-mode",        "dontAsk",
-        "--output-format",                  "json",                                                          "--json-schema",            schema,                     "--model",
+        "--output-format",                  "json",                                                          "--json-schema",            review_schema,              "--model",
         profile.model orelse default_model,
     });
     if (profile.effort != .default) try args.appendSlice(cmd.a, &.{ "--effort", @tagName(profile.effort) });
     if (profile.advisor) |advisor| try args.appendSlice(cmd.a, &.{ "--advisor", advisor });
-    return .{ .args = args.items, .stdin = prompt };
+    const active = session orelse return .{ .args = args.items, .stdin = prompt };
+    try args.appendSlice(cmd.a, &.{ "--mcp-config", try active.mcpConfig(cmd.a), "--allowedTools", evidence.allowed_tools });
+    return .{ .args = args.items, .stdin = try std.mem.concat(cmd.a, u8, &.{ evidence.instructions, prompt }) };
 }
 
 pub fn result(cmd: io.Command, output: []const u8) ![]const u8 {

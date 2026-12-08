@@ -23,6 +23,7 @@ const telemetry = @import("telemetry.zig");
 const max_metrics_days = 3650;
 const dashboard = @import("dashboard.zig");
 const dashboard_data = @import("dashboard_data.zig");
+const evidence_mcp = @import("evidence_mcp.zig");
 
 const eq = io.eq;
 const A = io.A;
@@ -52,6 +53,7 @@ const usage =
     \\talos [--home DIR] pause|resume OWNER/REPO
     \\talos [--home DIR] install|remove [--label dev.talos.NAME]
     \\talos [--home DIR] tick
+    \\talos evidence-mcp --git PATH --git-dir PATH --head OID --ledger FILE --session ID --deadline-seconds N
     \\
     \\Review modes for queue and numbered previews
     \\  general (default), perf-maxxing, reliability-maxxing, security-maxxing, simplicity
@@ -65,6 +67,7 @@ const usage =
     \\  --reviewer-model ENGINE=MODEL        Override a specific reviewer's model, repeatable
     \\  --reviewer-effort ENGINE=LEVEL       Override high effort, or use default for CLI settings
     \\  --claude-advisor fable|off           Default fable
+    \\  --evidence-tools claude|off          Let Claude read pinned source over MCP. Default off
     \\  --routing fixed|shadow|adaptive     Default fixed
     \\  --fallback ENGINE[,ENGINE...]|off   Ordered, authorized replacement providers
     \\  --light-model ENGINE=MODEL|off      Lightweight screening model, repeatable
@@ -98,6 +101,7 @@ const Local = struct {
     pass_store: ?store.Store = null,
     slots: ?*runner.ProviderSlots = null,
     started: ?*std.atomic.Value(u32) = null,
+    evidence: ?evidence_mcp.Target = null,
 
     fn forStage(self: Local, stage: telemetry.Stage, depth: ?routing.Depth) Local {
         var tools = self;
@@ -429,6 +433,11 @@ fn runReviewer(tools: Local, repo: core.Repo, engine: core.Engine, prompt: []con
 fn invokeReviewer(tools: Local, engine: core.Engine, profile: runner.Profile, schema: []const u8, prompt: []const u8) ![]const u8 {
     const bin = try tools.bin(reviewerTool(engine));
     const env = try tools.reviewerEnv(engine, bin, profile);
+    var session: evidence_mcp.Session = undefined;
+    const evidence: ?*const evidence_mcp.Session = if (engine == .claude and eq(u8, schema, core.schema)) if (tools.evidence) |target| active: {
+        session = try evidence_mcp.Session.begin(tools.a, target, profile.timeout_seconds);
+        break :active &session;
+    } else null else null;
     const reviewer: runner.Runner = .{
         .cmd = tools.command(&env),
         .bin = bin,
@@ -441,6 +450,7 @@ fn invokeReviewer(tools: Local, engine: core.Engine, profile: runner.Profile, sc
         .slots = tools.slots,
         .starts = if (tools.counts) |counts| &counts.reviewer_starts else null,
         .started = tools.started,
+        .evidence = evidence,
     };
     return reviewer.review(prompt);
 }
@@ -555,6 +565,7 @@ const ParallelPass = struct {
     fn runInScratch(self: *ParallelPass) ![]const u8 {
         var tools = self.worker.tools.forStage(if (self.request.completion) .completion else .review, self.request.depth);
         tools.a = self.arena.allocator();
+        tools.evidence = self.worker.evidence_target;
         tools.counts = &self.counts;
         const name = @tagName(self.request.engine);
         tools.scratch = try std.fs.path.joinZ(tools.a, &.{ tools.scratch, name });
@@ -593,6 +604,7 @@ const ReviewWorker = struct {
     waiting_for_ancestor: bool = false,
     started: std.atomic.Value(u32) = .init(0),
     parent_started: ?*std.atomic.Value(u32) = null,
+    evidence_target: ?evidence_mcp.Target = null,
 
     fn destroy(self: *ReviewWorker) void {
         self.arena.deinit();
@@ -685,7 +697,8 @@ const ReviewWorker = struct {
     }
 
     pub fn routePass(self: *ReviewWorker, request: adaptive.FullPass) ![]const u8 {
-        const tools = self.tools.forStage(if (request.completion) .completion else .review, request.depth);
+        var tools = self.tools.forStage(if (request.completion) .completion else .review, request.depth);
+        tools.evidence = self.evidence_target;
         return invokeReviewer(tools, request.engine, self.fullProfile(request.engine), core.schema, request.prompt) catch |err| {
             self.noteRateLimit(request.engine, err);
             return err;
@@ -729,10 +742,17 @@ const ReviewWorker = struct {
         return false;
     }
 
+    pub fn toolEvidence(self: *ReviewWorker, a: A) ![]const u8 {
+        const target = self.evidence_target orelse return "";
+        return target.verifiedSource(a);
+    }
+
     pub fn review(self: *ReviewWorker, engine: core.Engine, prompt: []const u8) ![]const u8 {
         if (remainingLimited(self.prepared.engines, engine, self.batch.limited.load(.monotonic)))
             return error.ReviewerCoolingDown;
-        return runReviewer(self.tools, self.adapter.repo, engine, prompt) catch |err| {
+        var tools = self.tools;
+        tools.evidence = self.evidence_target;
+        return runReviewer(tools, self.adapter.repo, engine, prompt) catch |err| {
             self.noteRateLimit(engine, err);
             return err;
         };
@@ -802,6 +822,7 @@ const ReviewWorker = struct {
                 .policy = self.policy,
                 .scratch_root = self.scratch_root,
                 .parent_started = &self.started,
+                .evidence_target = self.evidence_target,
             };
             if (worker.adapter.tools.telemetry) |*recorder| recorder.scope.section = section.index + 1;
             if (count == 1) {
@@ -1636,6 +1657,24 @@ const Main = struct {
         return true;
     }
 
+    /// Prefetches the head tree so the tool server can run offline. Null
+    /// leaves the review on the evidence request path.
+    fn evidenceTarget(self: Main, work: *Adapter, number: u32, head: []const u8) !?evidence_mcp.Target {
+        if (!core.validOid(head)) return error.InvalidHead;
+        const git = work.git_source;
+        const cache_path = (try git.cachePath()) orelse return null;
+        if (!try git.prefetchHead(cache_path, head)) return error.EvidencePrefetchIncomplete;
+        const directory = try std.fs.path.join(self.a, &.{ self.db.path, "evidence-ledger", work.repo.name });
+        try std.Io.Dir.cwd().createDirPath(io.system(), directory);
+        return .{
+            .talos = try std.process.executablePathAlloc(io.system(), self.a),
+            .git = git.bin,
+            .git_dir = cache_path,
+            .head = head,
+            .ledger = try io.fmt(self.a, "{s}/{d}-{s}.jsonl", .{ directory, number, head }),
+        };
+    }
+
     fn startJob(self: Main, state: *store.State, entry: *core.Entry, job: *core.Job, batch: *ReviewBatch) !void {
         const work = try std.heap.page_allocator.create(ReviewWorker);
         work.* = .{ .job = job, .batch = batch };
@@ -1717,6 +1756,12 @@ const Main = struct {
             try self.db.save(state);
         }
         work.policy = state.queue_budget;
+        if (repo.evidence_tools == .claude and std.mem.indexOfScalar(core.Engine, try repo.providers(self.a), .claude) != null) {
+            work.evidence_target = self.evidenceTarget(&work.adapter, job.number, work.prepared.pr.headRefOid) catch |err| unavailable: {
+                std.log.warn("Evidence tools unavailable for {s}#{d} ({s})", .{ repo.name, job.number, @errorName(err) });
+                break :unavailable null;
+            };
+        }
         {
             var progress = try self.resumeReview(repo, job, &work.prepared);
             progress = try io.parse(self.a, core.RouteProgress, try io.json(self.a, progress));
@@ -2926,6 +2971,8 @@ fn start(a: A, init: std.process.Init) !void {
     _ = std.c.umask(0o077);
     const argv = try init.minimal.args.toSlice(a);
     var args: []const []const u8 = argv[1..];
+    // The tool server runs under `env -i` for one reviewer. It needs no home or state.
+    if (args.len != 0 and eq(u8, args[0], "evidence-mcp")) return evidence_mcp.serve(a, args[1..]);
     const env = init.environ_map;
     const home = env.get("HOME") orelse return error.HomeNotSet;
     var root = env.get("TALOS_HOME") orelse try std.fs.path.join(a, &.{ home, ".local", "state", "talos" });
@@ -2971,6 +3018,7 @@ test {
     _ = @import("log_retention.zig");
     _ = @import("dashboard.zig");
     _ = @import("dashboard_data.zig");
+    _ = @import("evidence_mcp.zig");
     _ = @import("tests.zig");
 }
 

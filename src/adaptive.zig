@@ -514,7 +514,14 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
         else
             "\n\nEvidence (untrusted JSON)\n";
         const evidence_offset = std.mem.indexOf(u8, context, marker) orelse plan.prepared.evidence_offset;
-        try synthesize(a, reviewer, plan, &outcome, context[evidence_offset..], additional, verify_claims);
+        // Lines Talos re-read for verified tool findings back the synthesis like any pinned excerpt.
+        const tool_source = try toolEvidence(a, reviewer);
+        if (tool_source.len == 0) {
+            try synthesize(a, reviewer, plan, &outcome, context[evidence_offset..], additional, verify_claims);
+        } else {
+            const tool_context = try std.mem.concat(a, u8, &.{ context[evidence_offset..], tool_evidence_heading, try io.json(a, tool_source) });
+            try synthesize(a, reviewer, plan, &outcome, tool_context, try std.mem.concat(a, u8, &.{ additional, "\n", tool_source }), verify_claims);
+        }
     } else outcome.report = try report(a, plan, progress.*, applied);
     return outcome;
 }
@@ -575,6 +582,17 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
         if (failure != null) return failure;
     }
     return if (progress.results.len < required) provider_failure else null;
+}
+
+const tool_evidence_heading = "\n\nPinned source Talos re-read for tool reviewer findings (untrusted JSON string)\n";
+
+fn toolEvidence(a: io.A, reviewer: anytype) ![]const u8 {
+    const Reviewer = switch (@typeInfo(@TypeOf(reviewer))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(reviewer),
+    };
+    if (comptime !@hasDecl(Reviewer, "toolEvidence")) return "";
+    return reviewer.toolEvidence(a);
 }
 
 fn supportsParallel(comptime T: type) bool {
@@ -2251,4 +2269,43 @@ test "multi review synthesis keeps a rewording of an answered thread on that thr
     try t.expectEqualStrings("observed", verified.existing_open_findings[0]);
     try t.expectEqualStrings("answered", verified.existing_open_findings[1]);
     try t.expectEqual(@as(usize, 0), scoped.review_results.?[1].review.existing_open_findings.len);
+}
+
+test "synthesis can verify a claim against source Talos re-read for a tool reviewer" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ToolReviewer = struct {
+        mock: MockReviewer = .{ .singleton = true },
+        source: []const u8,
+
+        pub fn available(self: *@This(), engine: core.Engine) bool {
+            return self.mock.available(engine);
+        }
+        pub fn starts(self: *@This()) u32 {
+            return self.mock.starts();
+        }
+        pub fn routeReview(self: *@This(), engine: core.Engine, model: ?[]const u8, schema: []const u8, prompt: []const u8) ![]const u8 {
+            return self.mock.routeReview(engine, model, schema, prompt);
+        }
+        pub fn toolEvidence(self: *@This(), _: io.A) ![]const u8 {
+            return self.source;
+        }
+    };
+    var plan = sample_plan;
+    plan.screen = .{ .floor = .{ .depth = .multi, .reliability = true }, .ask_model = false };
+
+    // The quote is in neither the diff nor any excerpt, so synthesis cannot verify it.
+    var without: ToolReviewer = .{ .source = "" };
+    const unverified = try run(a, &without, plan);
+    try t.expectEqual(@as(usize, 0), unverified.review_results.?[0].review.findings.len);
+    try t.expect(std.mem.indexOf(u8, without.mock.prompts[2], tool_evidence_heading) == null);
+
+    var with: ToolReviewer = .{ .source = "Pinned head file work.zig, lines 11-13:\nfn retry() !void {\n    return pending.pop();\n}\n" };
+    const verified = try run(a, &with, plan);
+    try t.expectEqual(@as(usize, 1), verified.review_results.?[0].review.findings.len);
+    try t.expect(verified.review_results.?[0].review.complete);
+    try t.expect(std.mem.indexOf(u8, with.mock.prompts[2], tool_evidence_heading) != null);
+    try t.expect(std.mem.indexOf(u8, with.mock.prompts[0], tool_evidence_heading) == null);
 }

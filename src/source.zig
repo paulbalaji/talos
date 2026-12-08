@@ -39,6 +39,9 @@ const directory_match_limit = 4;
 // ls-tree spends 54 bytes plus the path per entry, filtered entries included.
 const directory_tree_limit = 512 * 1024;
 const directory_seconds = 8;
+const prefetch_file_limit = 50_000;
+const prefetch_tree_limit = 16 * 1024 * 1024;
+const prefetch_seconds = 60;
 // Time left for local reads after a cold-blob fetch fails or times out.
 const directory_read_seconds = 2;
 const exact_source_seconds = 30;
@@ -117,7 +120,7 @@ const sensitive_names = [_]SensitiveName{
     .{ .exact = "id_rsa" },
     .{ .exact = "id_ed25519" },
 };
-const excluded_paths = specs: {
+pub const excluded_paths = specs: {
     var result: [sensitive_names.len][]const u8 = undefined;
     for (sensitive_names, &result) |rule, *pathspec| pathspec.* = rule.gitPathspec();
     break :specs result;
@@ -130,9 +133,9 @@ pub fn sensitive(path: []const u8) bool {
 }
 
 // Directory search skips these rather than fetching them.
-const binary_suffixes = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tgz", ".wasm", ".woff", ".woff2", ".ttf", ".so", ".dylib" };
+pub const binary_suffixes = [_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tgz", ".wasm", ".woff", ".woff2", ".ttf", ".so", ".dylib" };
 
-fn binaryName(path: []const u8) bool {
+pub fn binaryName(path: []const u8) bool {
     for (binary_suffixes) |suffix| if (std.ascii.endsWithIgnoreCase(path, suffix)) return true;
     return false;
 }
@@ -246,10 +249,10 @@ pub const Git = struct {
         return self.gitWithin(path, args, input, 180);
     }
 
-    fn gitWithin(self: Git, path: []const u8, args: []const []const u8, input: []const u8, seconds: u32) ![]const u8 {
+    /// An empty `gh` runs Git offline: no credential helper and no allowed protocol.
+    pub fn gitWithin(self: Git, path: []const u8, args: []const []const u8, input: []const u8, seconds: u32) ![]const u8 {
         const a = self.cmd.a;
         var argv: std.ArrayList([]const u8) = .empty;
-        const helper = try io.fmt(a, "credential.helper=!{s} auth git-credential", .{try shellQuote(a, self.gh)});
         try argv.appendSlice(a, &.{
             self.bin,
             "--no-replace-objects",
@@ -258,17 +261,14 @@ pub const Git = struct {
             "core.hooksPath=/dev/null",
             "-c",
             "credential.helper=",
-            "-c",
-            helper,
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-            "-c",
-            "gc.auto=0",
-            "-c",
-            "maintenance.auto=false",
         });
+        if (self.gh.len != 0) {
+            const helper = try io.fmt(a, "credential.helper=!{s} auth git-credential", .{try shellQuote(a, self.gh)});
+            try argv.appendSlice(a, &.{ "-c", helper });
+        }
+        try argv.appendSlice(a, &.{ "-c", "protocol.allow=never" });
+        if (self.gh.len != 0) try argv.appendSlice(a, &.{ "-c", "protocol.https.allow=always" });
+        try argv.appendSlice(a, &.{ "-c", "gc.auto=0", "-c", "maintenance.auto=false" });
         try argv.appendSlice(a, args);
         const deadline = self.exact_deadline orelse return self.cmd.run(argv.items, input, seconds);
         const left = io.Timer.clock.now(io.system()).durationTo(deadline).toSeconds();
@@ -1130,6 +1130,43 @@ pub const Git = struct {
         return self.cmd.a.dupe([]const u8, routes[0..count]);
     }
 
+    /// The bare object cache, when it exists.
+    pub fn cachePath(self: Git) !?[]const u8 {
+        var repo_dir = (try self.object_cache.repoDir(false)) orelse return null;
+        defer repo_dir.close(io.system());
+        var dir = (try cache.openCache(repo_dir)) orelse return null;
+        dir.close(io.system());
+        const parent = try repo_dir.realPathFileAlloc(io.system(), ".", self.cmd.a);
+        return try std.fs.path.join(self.cmd.a, &.{ parent, cache.directory });
+    }
+
+    /// Fetches the head tree's missing text blobs in one bounded request, so
+    /// an offline reader sees the whole tree. False when any stay missing.
+    pub fn prefetchHead(self: Git, cache_path: []const u8, head: []const u8) !bool {
+        const a = self.cmd.a;
+        var env = try self.cmd.env.clone(a);
+        defer env.deinit();
+        try env.put("GIT_NO_LAZY_FETCH", "1");
+        try env.put("GIT_ALLOW_PROTOCOL", "");
+        var local = self;
+        local.cmd.env = &env;
+        local.cmd.output_limit = @min(self.cmd.output_limit, prefetch_tree_limit);
+        const tree = try local.gitWithin(cache_path, &.{ "ls-tree", "-rz", "--full-tree", head }, "", 30);
+        const listing = try directoryFiles(a, tree, "", prefetch_file_limit);
+        if (listing.incomplete) return false;
+        if (listing.files.len == 0) return true;
+        var input: std.ArrayList(u8) = .empty;
+        for (listing.files) |file| try input.print(a, "{s}\n", .{file.oid});
+        local.cmd.output_limit = @min(self.cmd.output_limit, listing.files.len * 96);
+        var info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, 30);
+        if (try self.fetchMissing(cache_path, listing.files, info, prefetch_seconds))
+            info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, 30);
+        for (listing.files) |file| {
+            if (missingObject(try takeLine(&info), file.oid)) return false;
+        }
+        return true;
+    }
+
     pub fn supplement(self: Git, pr: core.Pull, previous_head: ?[]const u8, requests: []const core.EvidenceRequest) !Supplement {
         const a = self.cmd.a;
         const previous = if (previous_head) |oid| if (eq(u8, oid, pr.headRefOid)) null else oid else null;
@@ -1520,7 +1557,7 @@ pub const Git = struct {
         local.cmd.output_limit = @min(self.cmd.output_limit, directory_tree_limit);
         const pathspec = try io.fmt(a, ":(literal){s}", .{scope});
         const tree = try local.gitWithin(cache_path, &.{ "ls-tree", "-rz", "--full-tree", head, "--", pathspec }, "", try search.seconds());
-        var directory = try directoryFiles(a, tree, scope);
+        var directory = try directoryFiles(a, tree, scope, directory_file_limit);
         if (directory.files.len == 0) return directory;
 
         var input: std.ArrayList(u8) = .empty;
@@ -1528,7 +1565,7 @@ pub const Git = struct {
         const framing_limit = directory.files.len * 96;
         local.cmd.output_limit = @min(self.cmd.output_limit, framing_limit);
         var info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, try search.seconds());
-        if (try self.fetchMissing(cache_path, directory.files, info, search))
+        if (try self.fetchMissing(cache_path, directory.files, info, try search.seconds()))
             info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, try search.seconds());
         input.clearRetainingCapacity();
         const headers = try a.alloc(?BlobHeader, directory.files.len);
@@ -1577,7 +1614,7 @@ pub const Git = struct {
     }
 
     /// Fetches cold directory blobs in one request, like a promisor lazy fetch.
-    fn fetchMissing(self: Git, cache_path: []const u8, files: []const DirectoryFile, info: []const u8, search: *DirectorySearch) !bool {
+    fn fetchMissing(self: Git, cache_path: []const u8, files: []const DirectoryFile, info: []const u8, seconds: u32) !bool {
         const a = self.cmd.a;
         var wants: std.ArrayList(u8) = .empty;
         var rest = info;
@@ -1585,7 +1622,6 @@ pub const Git = struct {
             if (missingObject(try takeLine(&rest), file.oid)) try wants.print(a, "{s}\n", .{file.oid});
         }
         if (wants.items.len == 0) return false;
-        const seconds = try search.seconds();
         if (seconds <= directory_read_seconds) return false;
         const kept = tempPacks(a, cache_path) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1863,7 +1899,8 @@ const DirectorySearch = struct {
     }
 };
 
-fn directoryFiles(a: A, tree: []const u8, scope: []const u8) !DirectoryContents {
+// An empty scope lists the whole tree.
+fn directoryFiles(a: A, tree: []const u8, scope: []const u8, limit: usize) !DirectoryContents {
     var result: DirectoryContents = .{ .path = scope };
     if (tree.len == 0) return result;
     if (tree[tree.len - 1] != 0) return error.InvalidTreeEntry;
@@ -1876,7 +1913,7 @@ fn directoryFiles(a: A, tree: []const u8, scope: []const u8) !DirectoryContents 
         const prefix = "100644 blob ";
         const name = record[separator + 1 ..];
         if ((!std.mem.startsWith(u8, header, prefix) and !std.mem.startsWith(u8, header, "100755 blob ")) or
-            name.len <= scope.len or !std.mem.startsWith(u8, name, scope) or name[scope.len] != '/' or
+            (scope.len != 0 and (name.len <= scope.len or !std.mem.startsWith(u8, name, scope) or name[scope.len] != '/')) or
             !core.validPath(name) or sensitiveComponent(name))
         {
             result.skipped = true;
@@ -1889,7 +1926,7 @@ fn directoryFiles(a: A, tree: []const u8, scope: []const u8) !DirectoryContents 
         }
         const oid = header[prefix.len..];
         if (!core.validOid(oid)) return error.InvalidTreeEntry;
-        if (files.items.len == directory_file_limit) {
+        if (files.items.len == limit) {
             result.incomplete = true;
             break;
         }
@@ -2432,12 +2469,12 @@ test "scoped search caps eligible regular paths before reading blobs" {
     for (0..directory_file_limit) |index| {
         try tree.print(a, "100755 blob {s}\tsrc/file-{d}.zig\x00", .{ oid, index });
     }
-    const all = try directoryFiles(a, tree.items, "src");
+    const all = try directoryFiles(a, tree.items, "src", directory_file_limit);
     try t.expect(!all.incomplete);
     try t.expectEqual(@as(usize, directory_file_limit), all.files.len);
     try t.expectEqualStrings("src/file-0.zig", all.files[0].path);
     try tree.print(a, "100644 blob {s}\tsrc/too-many.zig\x00", .{oid});
-    const limited = try directoryFiles(a, tree.items, "src");
+    const limited = try directoryFiles(a, tree.items, "src", directory_file_limit);
     try t.expect(limited.incomplete);
     try t.expectEqual(@as(usize, directory_file_limit), limited.files.len);
 }

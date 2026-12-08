@@ -8,6 +8,7 @@ const shared = @import("reviewers/shared.zig");
 const usage = @import("usage.zig");
 const metrics = @import("telemetry.zig");
 const store = @import("store.zig");
+const evidence = @import("evidence_mcp.zig");
 pub const Profile = shared.Profile;
 
 pub const ProviderSlots = struct {
@@ -147,6 +148,8 @@ pub const Runner = struct {
     schema: []const u8 = core.schema,
     pass_store: ?store.Store = null,
     slots: ?*ProviderSlots = null,
+    // Claude full review passes read pinned source through Talos tools.
+    evidence: ?*const evidence.Session = null,
 
     fn passKey(self: Runner, scope: metrics.Scope, prompt: []const u8) ![32]u8 {
         const metadata = try io.json(self.cmd.a, .{
@@ -162,6 +165,7 @@ pub const Runner = struct {
         hash.update(self.schema);
         hash.update("\x00");
         hash.update(prompt);
+        if (self.evidence != null) hash.update("\x00talos-evidence-tools-v1");
         return hash.finalResult();
     }
 
@@ -210,7 +214,10 @@ pub const Runner = struct {
         switch (self.engine) {
             inline else => |engine| {
                 const reviewer = adapter(engine);
-                const invocation = try reviewer.prepare(self.cmd, self.bin, self.profile, prompt, self.schema);
+                const invocation = if (engine == .claude)
+                    try claude.prepareWith(self.cmd, self.bin, self.profile, prompt, self.schema, self.evidence)
+                else
+                    try reviewer.prepare(self.cmd, self.bin, self.profile, prompt, self.schema);
                 if (self.meter) |meter| try meter.start(engine, io.timestamp());
                 if (self.starts) |count| count.* +|= 1;
                 if (self.started) |count| _ = count.fetchAdd(1, .monotonic);
@@ -281,7 +288,12 @@ pub const Runner = struct {
             else => reviewer.failure,
         };
         if (report) |capture| capture.* = reviewer.report(cmd.a, output);
-        return reviewer.result(self.cmd, output);
+        const raw = try reviewer.result(self.cmd, output);
+        if (engine == .claude and io.eq(u8, self.schema, core.schema)) {
+            // The gate's rewrite is what a scheduled pass stores.
+            if (self.evidence) |session| return session.finish(self.cmd, output, raw, invocation.stdin);
+        }
+        return raw;
     }
 };
 
@@ -440,4 +452,51 @@ test "reviewers cannot launch a saved high-speed model" {
         .profile = .{ .model = "kimi-code/k3.1-pro-highspeed[1m]" },
     };
     try std.testing.expectError(error.PremiumSpeedModelDisabled, reviewer.review("prompt"));
+}
+
+test "claude argv is unchanged without evidence tools and adds only the Talos server with them" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = std.process.Environ.Map.init(a);
+    const cmd: io.Command = .{ .a = a, .env = &env, .cwd = ".", .dir = std.Io.Dir.cwd() };
+    const today = [_][]const u8{
+        "claude",            "-p",                                                            "--restricted",             "--tools",                  "",
+        "--setting-sources", "",                                                              "--strict-mcp-config",      "--disable-slash-commands", "--no-chrome",
+        "--settings",        "{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}", "--no-session-persistence", "--permission-mode",        "dontAsk",
+        "--output-format",   "json",                                                          "--json-schema",            core.schema,                "--model",
+        "opus",              "--effort",                                                      "high",
+    };
+    const session: evidence.Session = .{
+        .target = .{ .talos = "/opt/talos", .git = "/usr/bin/git", .git_dir = "/state/objects.git", .head = io.repeat("a", 40), .ledger = "/state/ledger.jsonl" },
+        .id = "0123456789abcdef01234567",
+        .deadline_seconds = 600,
+    };
+    // Off, and screen or synthesis passes with a session, keep today's argv byte for byte.
+    for ([_]?*const evidence.Session{ null, &session }, [_][]const u8{ core.schema, core.screen_schema }) |tools, schema| {
+        const invocation = try claude.prepareWith(cmd, "claude", .{}, "prompt", schema, tools);
+        try t.expectEqual(today.len, invocation.args.len);
+        for (today, invocation.args) |expected, actual| try t.expectEqualStrings(if (expected.ptr == core.schema.ptr) schema else expected, actual);
+        try t.expectEqualStrings("prompt", invocation.stdin);
+    }
+    const plain = try claude.prepare(cmd, "claude", .{}, "prompt", core.schema);
+    for (today, plain.args) |expected, actual| try t.expectEqualStrings(expected, actual);
+
+    const tooled = try claude.prepareWith(cmd, "claude", .{}, "prompt", core.schema, &session);
+    try t.expectEqual(today.len + 4, tooled.args.len);
+    for (today[0..18], tooled.args[0..18]) |expected, actual| try t.expectEqualStrings(expected, actual);
+    try t.expect(std.mem.indexOf(u8, tooled.args[18], "source_quote") != null);
+    try t.expect(std.mem.indexOf(u8, tooled.args[18], "evidence_requests") == null);
+    for (today[19..], tooled.args[19..today.len]) |expected, actual| try t.expectEqualStrings(expected, actual);
+    try t.expectEqualStrings("--mcp-config", tooled.args[today.len]);
+    const Config = struct { mcpServers: struct { talos: struct { command: []const u8, args: []const []const u8 } } };
+    const config = (try io.parse(a, Config, tooled.args[today.len + 1])).mcpServers.talos;
+    try t.expectEqualStrings("/usr/bin/env", config.command);
+    try t.expectEqualStrings("-i", config.args[0]);
+    try t.expectEqualStrings("/opt/talos", config.args[1]);
+    try t.expectEqualStrings("evidence-mcp", config.args[2]);
+    try t.expectEqualStrings("--allowedTools", tooled.args[today.len + 2]);
+    try t.expectEqualStrings("mcp__talos__read_file,mcp__talos__grep,mcp__talos__list_dir", tooled.args[today.len + 3]);
+    try t.expect(std.mem.startsWith(u8, tooled.stdin, evidence.instructions) and std.mem.endsWith(u8, tooled.stdin, "prompt"));
 }

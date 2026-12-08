@@ -21,6 +21,8 @@ pub const engine_count = @typeInfo(Engine).@"enum".field_names.len;
 pub const ReviewerModel = struct { engine: Engine, model: []const u8 };
 pub const ReviewEffort = enum { default, low, medium, high, xhigh, max };
 pub const ClaudeAdvisor = enum { fable, off };
+// Reviewers that read pinned source through Talos tools. Off by default.
+pub const EvidenceTools = enum { off, claude };
 
 pub const ReviewerEfforts = struct {
     codex: ReviewEffort = .high,
@@ -59,6 +61,7 @@ pub const Repo = struct {
 
     reviewer_efforts: ReviewerEfforts = .{},
     claude_advisor: ClaudeAdvisor = .fable,
+    evidence_tools: EvidenceTools = .off,
     comments: bool = false,
     approvals: bool = false,
     allow_forks: bool = false,

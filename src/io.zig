@@ -285,6 +285,8 @@ pub const Command = struct {
     transport: ?Transport = null,
     failure_stdout: ?FailureOutput = null,
     output_limit: usize = default_output_limit,
+    // Another exit code that still carries a result, such as git grep's 1 for no match.
+    accept_exit: ?u8 = null,
 
     // Unlinked files bound memory usage and avoid stdin/stdout pipe deadlocks.
     fn stream(self: Command, name: []const u8) !std.Io.File {
@@ -360,8 +362,12 @@ pub const Command = struct {
             const duration = @min(output_check_ns, deadline - elapsed);
             if (watch) |event| event.wait(duration) else sleep(duration);
         }
+        const accepted = if (self.accept_exit) |code|
+            c.W.IFEXITED(@bitCast(status)) and c.W.EXITSTATUS(@bitCast(status)) == code
+        else
+            false;
         // The wrappers identify the failed step. Child diagnostics can contain credentials or PR text.
-        if (status != 0) {
+        if (status != 0 and !accepted) {
             if (self.transport) |transport| {
                 // Read only the tail and discard the diagnostic after classification.
                 var tail: [8192]u8 = undefined;
