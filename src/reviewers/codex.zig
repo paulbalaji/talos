@@ -25,19 +25,26 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
     };
     try io.write(cmd.dir, "schema.json", if (session != null) try evidence.toolSchema(cmd.a, schema) else schema);
     var args: std.ArrayList([]const u8) = .empty;
+    // Codex 0.174.0 takes code mode and multi-agent v2 from the gpt-6.x model
+    // catalog, so `--disable multi_agent_v2` and `--disable code_mode` still
+    // offer spawn_agent and exec (checked with `codex debug prompt-input`).
+    // disable_native_tools drops the declared collaboration namespace and
+    // view_image leaves exec's tool list. Exec can still reach deferred tools,
+    // so neither is proven unreachable. No flag removes exec or its apply_patch.
     try args.appendSlice(cmd.a, &.{
-        bin,                                "exec",                  "--ignore-user-config",     "--ignore-rules",
-        "--ephemeral",                      "--skip-git-repo-check", "--sandbox",                "read-only",
-        "--json",                           "--color",               "never",                    "--disable",
-        "shell_tool",                       "--disable",             "apps",                     "--disable",
-        "plugins",                          "--disable",             "hooks",                    "--disable",
-        "computer_use",                     "--disable",             "browser_use",              "--disable",
-        "multi_agent_v2",                   "--disable",             "code_mode",                "-c",
-        "approval_policy=\"never\"",        "-c",                    "web_search=\"disabled\"",  "-c",
-        "project_doc_max_bytes=0",          "--disable",             "fast_mode",                "--disable",
-        "ultrafast_mode",                   "-c",                    "service_tier=\"default\"", "--output-schema",
-        "schema.json",                      "--output-last-message", "result.json",              "-m",
-        profile.model orelse default_model,
+        bin,                                                 "exec",                  "--ignore-user-config",             "--ignore-rules",
+        "--ephemeral",                                       "--skip-git-repo-check", "--sandbox",                        "read-only",
+        "--json",                                            "--color",               "never",                            "--disable",
+        "shell_tool",                                        "--disable",             "apps",                             "--disable",
+        "plugins",                                           "--disable",             "hooks",                            "--disable",
+        "computer_use",                                      "--disable",             "browser_use",                      "--disable",
+        "multi_agent_v2",                                    "--disable",             "multi_agent",                      "-c",
+        "features.multi_agent_v2.disable_native_tools=true", "--disable",             "view_image",                       "--disable",
+        "code_mode",                                         "-c",                    "approval_policy=\"never\"",        "-c",
+        "web_search=\"disabled\"",                           "-c",                    "project_doc_max_bytes=0",          "--disable",
+        "fast_mode",                                         "--disable",             "ultrafast_mode",                   "-c",
+        "service_tier=\"default\"",                          "--output-schema",       "schema.json",                      "--output-last-message",
+        "result.json",                                       "-m",                    profile.model orelse default_model,
     });
     if (profile.effort != .default) {
         const setting = try io.fmt(cmd.a, "model_reasoning_effort=\"{s}\"", .{@tagName(profile.effort)});
@@ -64,6 +71,9 @@ const Event = struct {
 };
 
 /// With tools on, every event must be a message, reasoning, or a call to a Talos tool.
+/// A backstop, not a gate: the read-only sandbox and the flags in prepareWith
+/// limit what Codex can do, but it still offers exec. This only rejects tool
+/// items Codex reports, after the run.
 pub fn toolResult(cmd: io.Command, output: []const u8) ![]const u8 {
     var lines = std.mem.tokenizeScalar(u8, output, '\n');
     while (lines.next()) |line| {

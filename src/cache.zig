@@ -4,7 +4,7 @@ const io = @import("io.zig");
 
 pub const directory = "objects.git";
 const marker = "talos-cache-v1";
-// Evidence sessions hold this shared while their server reads the cache.
+// An evidence job holds this shared from its head prefetch to its last reviewer.
 pub const session_lock = "evidence-session.lock";
 pub const check_interval = 60 * 60;
 const day_seconds = 24 * 60 * 60;

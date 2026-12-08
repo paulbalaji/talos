@@ -69,6 +69,8 @@ pub const Options = struct {
     ledger: []const u8,
     session: []const u8,
     deadline_seconds: u32,
+    // One per server process. The gate pairs each start with its own end.
+    instance: []const u8 = "",
 };
 
 /// Git runs offline with a fixed environment, never the reviewer's.
@@ -86,6 +88,7 @@ pub fn offlineEnv(a: A) !std.process.Environ.Map {
 
 const Record = struct {
     session: []const u8,
+    instance: []const u8 = "",
     at: i64,
     event: []const u8,
     tool: ?[]const u8 = null,
@@ -222,6 +225,7 @@ pub const Server = struct {
     fn ledger(self: *const Server, a: A, record: Record) !void {
         var entry = record;
         entry.session = self.options.session;
+        entry.instance = self.options.instance;
         entry.at = io.timestamp();
         const line = try io.json(a, entry);
         try appendLocked(self.options.ledger, try std.mem.concat(a, u8, &.{ line, "\n" }));
@@ -471,11 +475,12 @@ pub const Server = struct {
         var omitted = false;
         for (self.entries.keys(), self.entries.values()) |name, entry| {
             if (!within(name, scope) or eq(u8, name, scope)) continue;
+            // List only what read_file or grep can serve. A directory of
+            // links, submodules, binaries or sensitive names stays hidden.
+            if (entry.kind != .regular or servablePath(name) != null) continue;
             const rest = if (scope.len == 0) name else name[scope.len + 1 ..];
             const slash = std.mem.indexOfScalar(u8, rest, '/');
             const child = rest[0 .. slash orelse rest.len];
-            if (source.sensitive(child)) continue;
-            if (slash == null and entry.kind != .regular) continue;
             const label = if (slash != null) try io.fmt(a, "{s}/", .{child}) else child;
             if ((try seen.getOrPut(a, label)).found_existing) continue;
             if (listed == list_entry_limit or text.items.len + label.len + 1 > output_limit) {
@@ -485,7 +490,7 @@ pub const Server = struct {
             try text.print(a, "{s}\n", .{label});
             listed += 1;
         }
-        if (listed == 0) return refused("not_found", "No tracked directory exists at this path at the pinned head.");
+        if (listed == 0) return refused("not_found", "No tracked directory with readable files exists at this path at the pinned head.");
         if (omitted) try text.appendSlice(a, "[More entries omitted.]\n");
         return .{ .text = text.items, .path = scope };
     }
@@ -581,7 +586,7 @@ fn rpcError(a: A, id: std.json.Value, code: i32, message: []const u8) ![]const u
 }
 
 // One line: stdio JSON-RPC frames messages by newline.
-const tool_list = "{\"tools\":[" ++ "{\"name\":\"read_file\",\"description\":\"Read numbered lines of a tracked text file at the pinned PR head. At most 400 lines and 16 KiB per call.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the repository root\"},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"end_line\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}," ++ "{\"name\":\"grep\",\"description\":\"Search tracked text files at the pinned PR head. Literal by default. Set regex for a POSIX extended regular expression. Returns up to 100 path:line matches.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"Directory or file to search. Defaults to the whole tree.\"},\"regex\":{\"type\":\"boolean\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}," ++ "{\"name\":\"list_dir\",\"description\":\"List files and subdirectories directly under a directory at the pinned PR head.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory. Defaults to the repository root.\"}},\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}" ++ "]}";
+const tool_list = "{\"tools\":[" ++ "{\"name\":\"read_file\",\"description\":\"Read numbered lines of a tracked text file at the pinned PR head. At most 400 lines and 16 KiB per call.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the repository root\"},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"end_line\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}," ++ "{\"name\":\"grep\",\"description\":\"Search tracked text files at the pinned PR head. Literal by default. Set regex for a POSIX extended regular expression. Returns up to 100 path:line matches.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"Directory or file to search. Defaults to the whole tree.\"},\"regex\":{\"type\":\"boolean\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}," ++ "{\"name\":\"list_dir\",\"description\":\"List readable files and subdirectories directly under a directory at the pinned PR head. Binary, sensitive, linked and submodule paths are hidden.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory. Defaults to the repository root.\"}},\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}" ++ "]}";
 
 /// `talos evidence-mcp`. The engine launches it with an empty environment.
 /// Codex, Claude and Kimi all stop MCP servers with SIGTERM rather than by
@@ -603,11 +608,11 @@ const Shutdown = struct {
     var tail_len: usize = 0;
 
     /// Captures the ledger path and the end record around its timestamp.
-    fn prepare(a: A, ledger: []const u8, session: []const u8) !void {
+    fn prepare(a: A, ledger: []const u8, session: []const u8, instance: []const u8) !void {
         if (ledger.len >= path.len) return error.Usage;
         @memcpy(path[0..ledger.len], ledger);
         path[ledger.len] = 0;
-        const record = try io.json(a, Record{ .session = session, .at = 0, .event = "end", .reason = "terminated" });
+        const record = try io.json(a, Record{ .session = session, .instance = instance, .at = 0, .event = "end", .reason = "terminated" });
         const at = std.mem.indexOf(u8, record, ",\"at\":0,") orelse return error.Usage;
         const before = record[0 .. at + ",\"at\":".len];
         const after = record[at + ",\"at\":0".len ..];
@@ -690,8 +695,12 @@ pub fn serve(a: A, args: []const []const u8) !void {
     for ([_][]const u8{ options.git, options.git_dir, options.ledger }) |path| {
         if (!std.fs.path.isAbsolute(path)) return error.Usage;
     }
+    var random: [12]u8 = undefined;
+    io.system().random(&random);
+    const instance = std.fmt.bytesToHex(random, .lower);
+    options.instance = &instance;
     var env = try offlineEnv(a);
-    try Shutdown.prepare(a, options.ledger, options.session);
+    try Shutdown.prepare(a, options.ledger, options.session, options.instance);
     Shutdown.install();
     if (!Shutdown.enter()) Shutdown.wait();
     var server = try Server.init(a, &env, ".", std.Io.Dir.cwd(), options);
@@ -775,30 +784,30 @@ pub const Target = struct {
     }
 };
 
+/// Holds the repository's evidence-session lock shared, so cache eviction
+/// skips it. Take it before the head prefetch and keep it until the last
+/// reviewer session ends, or eviction can discard the fetched blobs.
+pub fn holdCache(a: A, git_dir: []const u8) !std.Io.File {
+    const repo_dir = std.fs.path.dirname(git_dir) orelse return error.InvalidGitDir;
+    const lock_path = try std.fs.path.join(a, &.{ repo_dir, cache.session_lock });
+    return std.Io.Dir.cwd().createFile(io.system(), lock_path, .{ .truncate = false, .lock = .shared, .permissions = .fromMode(0o600) });
+}
+
 pub const Session = struct {
     target: Target,
     id: []const u8,
     deadline_seconds: u32,
-    // Shared while the session lives, so cache eviction skips this repository.
-    lock: ?std.Io.File = null,
 
     pub fn begin(a: A, target: Target, reviewer_seconds: u32) !Session {
         var random: [12]u8 = undefined;
         io.system().random(&random);
         // Leave the reviewer time to write its JSON after the tools stop.
         const reserve = @max(reviewer_seconds / 3, 2 * std.time.s_per_min);
-        const repo_dir = std.fs.path.dirname(target.git_dir) orelse return error.InvalidGitDir;
-        const lock_path = try std.fs.path.join(a, &.{ repo_dir, cache.session_lock });
         return .{
             .target = target,
             .id = try a.dupe(u8, &std.fmt.bytesToHex(random, .lower)),
             .deadline_seconds = @max(reviewer_seconds -| reserve, 60),
-            .lock = try std.Io.Dir.cwd().createFile(io.system(), lock_path, .{ .truncate = false, .lock = .shared, .permissions = .fromMode(0o600) }),
         };
-    }
-
-    pub fn release(self: *const Session) void {
-        if (self.lock) |file| file.close(io.system());
     }
 
     /// Arguments for `server_command`.
@@ -822,7 +831,7 @@ pub const Session = struct {
         };
         var history = try readLedger(a, self.target.ledger, self.id);
         var waited: u32 = 0;
-        while (history.started and !history.ended and history.failure == null and waited < end_wait_ms) : (waited += 100) {
+        while (history.started and history.open != 0 and history.failure == null and waited < end_wait_ms) : (waited += 100) {
             io.sleep(100 * std.time.ns_per_ms);
             history = try readLedger(a, self.target.ledger, self.id);
         }
@@ -831,7 +840,7 @@ pub const Session = struct {
             reason
         else if (!history.started)
             "the server did not start"
-        else if (!history.ended)
+        else if (history.open != 0)
             "the server did not end cleanly"
         else if (!ended_normally)
             "the reviewer did not finish normally"
@@ -887,16 +896,20 @@ pub const Session = struct {
     }
 };
 
-const History = struct { started: bool = false, ended: bool = false, failure: ?[]const u8 = null, served: []const Range = &.{} };
+// `open` counts server instances that started and have not ended. An engine
+// can start more than one in a session, so one clean end does not cover another.
+const History = struct { started: bool = false, open: usize = 0, failure: ?[]const u8 = null, served: []const Range = &.{} };
 
 fn readLedger(a: A, path: []const u8, session: []const u8) !History {
     const text = io.readFile(std.Io.Dir.cwd(), a, path, ledger_read_limit) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .failure = "the ledger could not be read" },
     };
-    const Line = struct { session: []const u8 = "", event: []const u8 = "", reason: ?[]const u8 = null, served: []const Range = &.{} };
+    const Line = struct { session: []const u8 = "", instance: []const u8 = "", event: []const u8 = "", reason: ?[]const u8 = null, served: []const Range = &.{} };
     var history: History = .{};
     var served: std.ArrayList(Range) = .empty;
+    // Instance id to whether it has ended.
+    var instances: std.StringHashMapUnmanaged(bool) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -904,8 +917,25 @@ fn readLedger(a: A, path: []const u8, session: []const u8) !History {
         // Served ranges count from every session of this review.
         try served.appendSlice(a, entry.served);
         if (!eq(u8, entry.session, session)) continue;
-        if (eq(u8, entry.event, "start")) history.started = true;
-        if (eq(u8, entry.event, "end")) history.ended = true;
+        if (eq(u8, entry.event, "start")) {
+            history.started = true;
+            const slot = try instances.getOrPut(a, entry.instance);
+            if (slot.found_existing) {
+                history.failure = history.failure orelse "a server instance started twice";
+            } else {
+                slot.value_ptr.* = false;
+                history.open += 1;
+            }
+        }
+        if (eq(u8, entry.event, "end")) {
+            const ended = instances.getPtr(entry.instance);
+            if (ended == null or ended.?.*) {
+                history.failure = history.failure orelse "a server end has no matching start";
+            } else {
+                ended.?.* = true;
+                history.open -= 1;
+            }
+        }
         if (history.failure == null) {
             if (eq(u8, entry.event, "budget_exhausted")) history.failure = "the evidence budget ran out";
             if (eq(u8, entry.event, "error")) history.failure = "the server could not read the pinned source";
@@ -1194,8 +1224,12 @@ test "evidence server refuses sensitive, linked, traversal and oversize reads an
     try expectRefused(a, &server, "grep", "{\"pattern\":\"retry\",\"path\":\"linkdir\"}", "symlink");
 
     const root = try callTool(a, &server, "list_dir", "{}");
-    try t.expectEqualStrings("big.txt\nconf/\nimage.png\nkeys/\nsrc/\nvendor/\n", root.text);
+    // Binary, sensitive, linked and submodule names stay hidden, and so do
+    // directories holding only those.
+    try t.expectEqualStrings("big.txt\nsrc/\n", root.text);
     try expectRefused(a, &server, "list_dir", "{\"path\":\"conf\"}", "No tracked directory");
+    try expectRefused(a, &server, "list_dir", "{\"path\":\"keys\"}", "No tracked directory");
+    try expectRefused(a, &server, "list_dir", "{\"path\":\"vendor\"}", "No tracked directory");
     try expectRefused(a, &server, "list_dir", "{\"path\":\"linkdir\"}", "symlink");
 
     const history = try readLedger(a, fixture.ledger, "s1");
@@ -1205,7 +1239,7 @@ test "evidence server refuses sensitive, linked, traversal and oversize reads an
     try t.expect(!rangeServes(history.served, "src/a.zig", 1));
     const ledger = try io.readFile(std.Io.Dir.cwd(), a, fixture.ledger, 1024 * 1024);
     try t.expect(std.mem.indexOf(u8, ledger, "SECRET") == null);
-    try t.expectEqual(@as(usize, 1 + 30), std.mem.count(u8, ledger, "\n"));
+    try t.expectEqual(@as(usize, 1 + 32), std.mem.count(u8, ledger, "\n"));
 }
 
 test "grep refuses patterns that can exhaust Git's memory" {
@@ -1312,7 +1346,7 @@ test "ledger fields are clipped" {
     try t.expect(std.mem.indexOf(u8, ledger, "\"status\":\"unknown_tool\"") != null);
 }
 
-test "cache eviction waits for a live evidence session" {
+test "cache eviction waits while an evidence job holds the cache" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1325,11 +1359,10 @@ test "cache eviction waits for a live evidence session" {
     try repo_dir.createDirPath(io.system(), cache.directory);
     const root = try tmp.dir.realPathFileAlloc(io.system(), ".", a);
     const git_dir = try std.fs.path.join(a, &.{ root, "repos", "example", "repo", cache.directory });
-    const target: Target = .{ .talos = "/bin/false", .git = "/usr/bin/git", .git_dir = git_dir, .head = io.repeat("a", 40), .ledger = "/dev/null" };
-    const session = try Session.begin(a, target, 900);
+    const held = try holdCache(a, git_dir);
     try object_cache.evict(repo_dir, io.timestamp());
     try repo_dir.access(io.system(), cache.directory, .{});
-    session.release();
+    held.close(io.system());
     try object_cache.evict(repo_dir, io.timestamp());
     try t.expectError(error.FileNotFound, repo_dir.access(io.system(), cache.directory, .{}));
 }
@@ -1618,6 +1651,75 @@ test "head prefetch fetches missing text blobs once and leaves sensitive and bin
     try t.expect(try git.prefetchHead(fixture.git_dir, fixture.head));
 }
 
+test "head prefetch shrinks its chunks near the byte limit" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = try Fixture.init(a);
+    defer fixture.tmp.cleanup();
+    const origin = try std.fs.path.join(a, &.{ fixture.cwd, "origin.git" });
+    _ = try fixture.git(origin, &.{ "init", "--bare", "--template=", origin }, "");
+    _ = try fixture.git(origin, &.{ "config", "uploadpack.allowAnySHA1InWant", "true" }, "");
+    var oids: [40][]const u8 = undefined;
+    var entries: std.ArrayList(u8) = .empty;
+    for (&oids, 0..) |*oid, index| {
+        // 1 KiB each.
+        oid.* = try fixture.git(origin, &.{ "hash-object", "-w", "--stdin" }, try io.fmt(a, "{d:0>1023}\n", .{index}));
+        try entries.print(a, "100644 blob {s}\tf{d:0>2}.zig\n", .{ oid.*, index });
+    }
+    _ = try fixture.commit(try fixture.tree(entries.items));
+    _ = try fixture.git(fixture.git_dir, &.{ "config", "remote.origin.promisor", "true" }, "");
+    _ = try fixture.git(fixture.git_dir, &.{ "config", "remote.origin.url", try io.fmt(a, "file://{s}", .{origin}) }, "");
+    try fixture.env.put("GIT_NO_LAZY_FETCH", "1");
+    const git: source.Git = .{
+        .cmd = .{ .a = a, .env = &fixture.env, .cwd = fixture.cwd, .dir = fixture.tmp.dir },
+        .bin = fixture.bin,
+        .gh = "",
+        .object_cache = .{ .a = a, .root = fixture.tmp.dir, .repo = .{ .name = "example/repo", .login = "reviewer" } },
+    };
+    // 32 blobs fit 35 KiB. The next chunks are 3 blobs, then 1, which crosses it.
+    // A fixed chunk would have fetched all 40.
+    try t.expect(!try git.prefetchLimited(fixture.git_dir, fixture.head, 35 * 1024));
+    var present: usize = 0;
+    for (oids) |oid| {
+        if (fixture.git(fixture.git_dir, &.{ "cat-file", "-e", oid }, "")) |_| present += 1 else |_| {}
+    }
+    try t.expectEqual(@as(usize, 36), present);
+}
+
+test "the gate pairs each server start with its own end" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io.system(), ".", a);
+    const Case = struct { events: []const [2][]const u8, open: usize, failed: bool };
+    const cases = [_]Case{
+        // The first instance died mid-call. The second ending cleanly does not cover it.
+        .{ .events = &.{ .{ "a", "start" }, .{ "a", "call" }, .{ "b", "start" }, .{ "b", "end" } }, .open = 1, .failed = false },
+        .{ .events = &.{ .{ "a", "start" }, .{ "a", "end" }, .{ "b", "start" }, .{ "b", "end" } }, .open = 0, .failed = false },
+        .{ .events = &.{ .{ "a", "start" }, .{ "a", "error" }, .{ "a", "end" }, .{ "b", "start" }, .{ "b", "end" } }, .open = 0, .failed = true },
+        .{ .events = &.{ .{ "a", "start" }, .{ "a", "end" }, .{ "b", "start" }, .{ "b", "error" }, .{ "b", "end" } }, .open = 0, .failed = true },
+        .{ .events = &.{ .{ "a", "start" }, .{ "a", "end" }, .{ "a", "end" } }, .open = 0, .failed = true },
+        .{ .events = &.{ .{ "a", "start" }, .{ "a", "start" }, .{ "a", "end" } }, .open = 0, .failed = true },
+    };
+    for (cases, 0..) |case, index| {
+        const ledger = try std.fs.path.join(a, &.{ root, try io.fmt(a, "{d}.jsonl", .{index}) });
+        // Another session's records never pair with this one.
+        try appendLocked(ledger, "{\"session\":\"s2\",\"instance\":\"a\",\"at\":1,\"event\":\"end\"}\n");
+        for (case.events) |event| {
+            try appendLocked(ledger, try io.fmt(a, "{{\"session\":\"s1\",\"instance\":\"{s}\",\"at\":1,\"event\":\"{s}\"}}\n", .{ event[0], event[1] }));
+        }
+        const history = try readLedger(a, ledger, "s1");
+        try t.expect(history.started);
+        try t.expectEqual(case.open, history.open);
+        try t.expectEqual(case.failed, history.failure != null);
+    }
+}
+
 test "a server stopped by signal records its end only when idle" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1626,12 +1728,13 @@ test "a server stopped by signal records its end only when idle" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const ledger = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io.system(), ".", a), "ledger.jsonl" });
-    try appendLocked(ledger, "{\"session\":\"s1\",\"at\":1,\"event\":\"start\"}\n");
-    try Shutdown.prepare(a, ledger, "s1");
+    try appendLocked(ledger, "{\"session\":\"s1\",\"instance\":\"i1\",\"at\":1,\"event\":\"start\"}\n");
+    try Shutdown.prepare(a, ledger, "s1", "i1");
     Shutdown.writeEnd();
     const history = try readLedger(a, ledger, "s1");
-    try t.expect(history.started and history.ended and history.failure == null);
+    try t.expect(history.started and history.open == 0 and history.failure == null);
     const text = try io.readFile(std.Io.Dir.cwd(), a, ledger, 64 * 1024);
+    try t.expect(std.mem.indexOf(u8, text, "\"instance\":\"i1\",\"at\":") != null);
     try t.expect(std.mem.indexOf(u8, text, "\"event\":\"end\"") != null and std.mem.indexOf(u8, text, "\"reason\":\"terminated\"}\n") != null);
 
     // A signal during a call only marks it; the process then exits without an end record.
