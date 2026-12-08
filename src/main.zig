@@ -26,6 +26,7 @@ const dashboard_data = @import("dashboard_data.zig");
 
 const eq = io.eq;
 const A = io.A;
+const screening_evidence_limit = 32 * 1024;
 const usage =
     \\Talos tracks open GitHub pull requests and reviews new commits.
     \\
@@ -1827,7 +1828,9 @@ const Main = struct {
             progress.onchain_observations = try live.onchainReads(plan.prepared.pr, progress.onchain_reads);
         }
         if (progress.evidence_requests.len != 0) {
-            const pinned = try live.reviewEvidence(plan.prepared.pr, progress.evidence_requests, adaptive.evidenceCapacity(packet));
+            // Screening evidence stays small enough to leave completion room in the same prompt.
+            const capacity = @min(adaptive.evidenceCapacity(packet), screening_evidence_limit);
+            const pinned = try live.reviewEvidence(plan.prepared.pr, progress.evidence_requests, capacity);
             plan.evidence = pinned;
             var hash = std.crypto.hash.sha2.Sha256.init(.{});
             hash.update(pinned.source);
@@ -1849,7 +1852,7 @@ const Main = struct {
                 const context = section.context_for_completion orelse packet.context;
                 packet.context_for_completion = try core.withStandardDescription(self.a, context, section.pr.body);
                 plan.evidence_context = packet.context_for_completion;
-                const capacity = try adaptive.completionCapacity(packet, screen_evidence, progress.onchain_observations orelse &.{}, self.a);
+                const capacity = @min(try adaptive.completionCapacity(packet, screen_evidence, progress.onchain_observations orelse &.{}, self.a), source.supplement_limit);
                 const combined = if (progress.prior_completion_requests.len == 0) requests else try std.mem.concat(self.a, core.EvidenceRequest, &.{ progress.prior_completion_requests, requests });
                 plan.completion_evidence = try live.reviewEvidence(plan.prepared.pr, combined, capacity);
             }
@@ -2240,7 +2243,7 @@ const Main = struct {
         var packet = prepared.*;
         const base = packet.context_for_completion orelse packet.context;
         packet.context_for_completion = try core.withStandardDescription(self.a, base, packet.pr.body);
-        const capacity = try adaptive.completionCapacity(packet, "", prepared.onchain_observations, self.a);
+        const capacity = @min(try adaptive.completionCapacity(packet, "", prepared.onchain_observations, self.a), source.supplement_limit);
         const evidence = try adapter_.reviewEvidence(prepared.pr, requests, capacity);
         var repo = adapter_.repo;
         repo.routing_mode = .fixed;

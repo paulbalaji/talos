@@ -23,8 +23,8 @@ const thread_context_limit = 12 * 1024;
 const thread_excerpt_limit = 2 * 1024;
 const max_thread_excerpts = 12;
 pub const max_requests = core.max_supplement_requests;
-// Encoded bytes of requested excerpts and omission lines. Prompt capacity usually binds first.
-const supplement_limit = 64 * 1024;
+// Encoded bytes of requested excerpts and omission lines for a completion pass.
+pub const supplement_limit = 64 * 1024;
 const scraper_context_limit = 10 * 1024;
 const delta_limit = 12 * 1024;
 const excerpt_blob_limit = 128 * 1024;
@@ -1231,7 +1231,7 @@ pub const Git = struct {
         // inside one JSON string. Each request holds room for its omission line until delivered whole.
         var held: usize = if (requests.len > max_requests) encodedLen(request_budget_omission) else 0;
         for (bounded) |request| held += omissionRoom(request);
-        var remaining: usize = @min(self.evidence_capacity -| 2, supplement_limit) -| held;
+        var remaining: usize = (self.evidence_capacity -| 2) -| held;
         var order: [max_requests]usize = undefined;
         var exact: usize = 0;
         var directories = bounded.len;
