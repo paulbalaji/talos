@@ -21,6 +21,8 @@ pub const engine_count = @typeInfo(Engine).@"enum".field_names.len;
 pub const ReviewerModel = struct { engine: Engine, model: []const u8 };
 pub const ReviewEffort = enum { default, low, medium, high, xhigh, max };
 pub const ClaudeAdvisor = enum { fable, off };
+// Reviewers that read pinned source through Talos tools. Off by default.
+pub const EvidenceTools = enum { off, on };
 
 pub const ReviewerEfforts = struct {
     codex: ReviewEffort = .high,
@@ -59,6 +61,7 @@ pub const Repo = struct {
 
     reviewer_efforts: ReviewerEfforts = .{},
     claude_advisor: ClaudeAdvisor = .fable,
+    evidence_tools: EvidenceTools = .off,
     comments: bool = false,
     approvals: bool = false,
     allow_forks: bool = false,
@@ -67,6 +70,27 @@ pub const Repo = struct {
     codex: []const u8 = "codex",
     claude: []const u8 = "claude",
     kimi: []const u8 = "kimi",
+
+    /// Off is omitted so repository payloads and the review fingerprints that
+    /// hash them stay byte-identical for repositories that never opt in.
+    pub fn jsonStringify(self: Repo, writer: anytype) !void {
+        try writer.beginObject();
+        const fields = @typeInfo(Repo).@"struct";
+        inline for (fields.field_names, fields.field_types) |name, Field| {
+            const value = @field(self, name);
+            const omit = if (comptime eq(u8, name, "evidence_tools"))
+                value == .off
+            else if (@typeInfo(Field) == .optional)
+                value == null and !writer.options.emit_null_optional_fields
+            else
+                false;
+            if (!omit) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 
     pub fn providerCount(self: Repo) usize {
         return self.reviewSize() + self.fallback_engines.len;

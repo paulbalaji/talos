@@ -1,4 +1,6 @@
 const std = @import("std");
+const core = @import("../core.zig");
+const evidence = @import("../evidence_mcp.zig");
 const io = @import("../io.zig");
 const shared = @import("shared.zig");
 const telemetry = @import("../telemetry.zig");
@@ -6,6 +8,12 @@ const telemetry = @import("../telemetry.zig");
 pub const auth_env = [_][]const u8{ "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN" };
 pub const failure = error.ClaudeFailed;
 pub const default_model = "opus";
+pub const tool_env = [_][2][]const u8{};
+const allowed_tools = names: {
+    var list: []const u8 = "";
+    for (evidence.tool_names, 0..) |name, index| list = list ++ (if (index == 0) "" else ",") ++ "mcp__" ++ evidence.server_name ++ "__" ++ name;
+    break :names list;
+};
 
 pub fn configureEnv(env: *std.process.Environ.Map, profile: shared.Profile) !void {
     try env.put("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
@@ -13,17 +21,37 @@ pub fn configureEnv(env: *std.process.Environ.Map, profile: shared.Profile) !voi
 }
 
 pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8) !shared.Invocation {
+    return prepareWith(cmd, bin, profile, prompt, schema, null);
+}
+
+/// Full review passes can add the Talos source tools. Built-in tools stay off.
+pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8, tools: ?*const evidence.Session) !shared.Invocation {
+    const session = evidence.active(tools, schema);
+    const review_schema = if (session != null) try evidence.toolSchema(cmd.a, schema) else schema;
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(cmd.a, &.{
         bin,                                "-p",                                                            "--restricted",             "--tools",                  "",
         "--setting-sources",                "",                                                              "--strict-mcp-config",      "--disable-slash-commands", "--no-chrome",
         "--settings",                       "{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}", "--no-session-persistence", "--permission-mode",        "dontAsk",
-        "--output-format",                  "json",                                                          "--json-schema",            schema,                     "--model",
+        "--output-format",                  "json",                                                          "--json-schema",            review_schema,              "--model",
         profile.model orelse default_model,
     });
     if (profile.effort != .default) try args.appendSlice(cmd.a, &.{ "--effort", @tagName(profile.effort) });
     if (profile.advisor) |advisor| try args.appendSlice(cmd.a, &.{ "--advisor", advisor });
-    return .{ .args = args.items, .stdin = prompt };
+    const active = session orelse return .{ .args = args.items, .stdin = prompt };
+    const config = try io.json(cmd.a, .{ .mcpServers = .{ .talos = .{ .type = "stdio", .command = evidence.server_command, .args = try active.serverArgs(cmd.a) } } });
+    try args.appendSlice(cmd.a, &.{ "--mcp-config", config, "--allowedTools", allowed_tools });
+    return .{ .args = args.items, .stdin = try evidence.toolPrompt(cmd.a, prompt) };
+}
+
+/// Claude's built-in tools stay off, so its structured output is the whole result.
+pub fn toolResult(cmd: io.Command, output: []const u8) ![]const u8 {
+    return result(cmd, output);
+}
+
+pub fn endedNormally(a: io.A, output: []const u8) bool {
+    const terminal = io.parse(a, struct { subtype: ?[]const u8 = null }, output) catch return false;
+    return io.eq(u8, terminal.subtype orelse return false, "success");
 }
 
 pub fn result(cmd: io.Command, output: []const u8) ![]const u8 {
