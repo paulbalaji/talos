@@ -1195,14 +1195,49 @@ pub const Git = struct {
     }
 
     fn previousDiff(self: Git, cache_path: []const u8, previous: []const u8, head: []const u8) ![]const u8 {
+        try self.fetchPrevious(cache_path, previous);
+        return self.diff(cache_path, previous, head);
+    }
+
+    fn fetchPrevious(self: Git, cache_path: []const u8, previous: []const u8) !void {
         if (!core.validOid(previous)) return error.InvalidCommit;
         const commit = try io.fmt(self.cmd.a, "{s}^{{commit}}", .{previous});
-        _ = self.git(cache_path, &.{ "cat-file", "-e", commit }, "") catch blk: {
-            const target = try io.fmt(self.cmd.a, "+{s}:refs/talos/previous", .{previous});
-            const args = fetch_flags ++ [_][]const u8{ "origin", target };
-            break :blk try self.git(cache_path, &args, "");
+        if (self.git(cache_path, &.{ "cat-file", "-e", commit }, "")) |_| return else |_| {}
+        const target = try io.fmt(self.cmd.a, "+{s}:refs/talos/previous", .{previous});
+        const args = fetch_flags ++ [_][]const u8{ "origin", target };
+        _ = try self.git(cache_path, &args, "");
+    }
+
+    // Hunk headers since the previous reviewed head, unbounded by the prompt
+    // delta limit. Null when Git cannot produce the whole diff in bounds.
+    pub fn changedLines(self: Git, pr: core.Pull, previous: []const u8) !?[]const u8 {
+        const a = self.cmd.a;
+        var repo_dir = (try self.object_cache.repoDir(true)) orelse return null;
+        defer repo_dir.close(io.system());
+        const cache_path = try std.fs.path.join(a, &.{ try repo_dir.realPathFileAlloc(io.system(), ".", a), cache.directory });
+        const pinned = self.cachedPinsMatch(cache_path, pr) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => false,
         };
-        return self.diff(cache_path, previous, head);
+        if (!pinned) self.pin(repo_dir, cache_path, pr) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        return self.readChangedLines(cache_path, previous, pr.headRefOid, 4 * 1024 * 1024);
+    }
+
+    fn readChangedLines(self: Git, cache_path: []const u8, previous: []const u8, head: []const u8, limit: usize) !?[]const u8 {
+        var bounded = self;
+        bounded.cmd.output_limit = limit;
+        bounded.fetchPrevious(cache_path, previous) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        const args = [_][]const u8{ "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--find-renames", "--unified=0", previous, head, "--" } ++ excluded_paths;
+        return bounded.gitWithin(cache_path, &args, "", 30) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
     }
 
     fn readSupplement(self: Git, cache_path: []const u8, head: []const u8, previous: ?[]const u8, exact_seconds: u32, requests: []const core.EvidenceRequest) !Supplement {
@@ -3088,4 +3123,44 @@ test "an exact source anchor fetches a declaration beyond the first excerpt" {
     try t.expect(repeated.limited);
     try t.expectEqual(@as(usize, max_anchor_matches), repeated.len);
     try t.expectError(error.ExcerptAnchorMissing, anchorMatches(source, "function absent("));
+}
+
+test "changed lines read hunk headers and fall back when Git cannot finish" {
+    const t = std.testing;
+    const bin = "/usr/bin/git";
+    std.Io.Dir.accessAbsolute(io.system(), bin, .{}) catch return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    var dir = try std.Io.Dir.openDirAbsolute(io.system(), path, .{});
+    defer dir.close(io.system());
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_AUTHOR_NAME", "Talos fixture");
+    try env.put("GIT_AUTHOR_EMAIL", "talos@example.invalid");
+    try env.put("GIT_COMMITTER_NAME", "Talos fixture");
+    try env.put("GIT_COMMITTER_EMAIL", "talos@example.invalid");
+    const git: Git = .{
+        .cmd = .{ .a = a, .env = &env, .cwd = path, .dir = dir },
+        .bin = bin,
+        .gh = "/bin/false",
+        .object_cache = .{ .a = a, .root = dir, .repo = .{ .name = "example/repo", .login = "reviewer" } },
+    };
+    _ = try git.cmd.run(&.{ bin, "init", "--bare", "--template=", path }, "", 10);
+    var commits: [2][]const u8 = undefined;
+    for (&commits, [_][]const u8{ "1\n2\n3\n4\n5\n6\n7\n", "1\n2\n3\nfour\n5\n6\n7\n" }) |*commit, content| {
+        const blob = io.trim(u8, try git.git(path, &.{ "hash-object", "-w", "--stdin" }, content), "\n");
+        const tree = io.trim(u8, try git.git(path, &.{"mktree"}, try io.fmt(a, "100644 blob {s}\ta.zig\n", .{blob})), "\n");
+        commit.* = io.trim(u8, try git.git(path, &.{ "commit-tree", tree, "-m", "fixture" }, ""), "\n");
+    }
+    const patch = (try git.readChangedLines(path, commits[0], commits[1], 4096)).?;
+    try t.expect(std.mem.indexOf(u8, patch, "+++ b/a.zig\n@@ -4 +4 @@") != null);
+    try t.expect(std.mem.indexOf(u8, patch, "\n 3\n") == null);
+    try t.expectEqual(null, try git.readChangedLines(path, commits[0], commits[1], 16));
+    try t.expectEqual(null, try git.readChangedLines(path, "cccccccccccccccccccccccccccccccccccccccc", commits[1], 4096));
+    try t.expectEqual(null, try git.readChangedLines(path, "not-a-commit", commits[1], 4096));
 }

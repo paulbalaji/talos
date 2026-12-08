@@ -218,6 +218,10 @@ const Adapter = struct {
         return self.git_source.supplement(pr, previous, requests);
     }
 
+    pub fn changedLines(self: *Adapter, pr: core.Pull, previous: []const u8) !?[]const u8 {
+        return self.git_source.changedLines(pr, previous);
+    }
+
     fn reviewEvidence(self: *Adapter, pr: core.Pull, requests: []const core.EvidenceRequest, capacity: usize) !adaptive.PinnedEvidence {
         if (capacity == 0) return .{ .limited = true };
         return fitEvidence(self.db.a, try self.supplement(pr, null, requests), capacity);

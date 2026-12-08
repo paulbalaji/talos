@@ -38,27 +38,31 @@ pub fn includesHeadPath(patch: []const u8, path: []const u8) bool {
     return false;
 }
 
-// Reports whether a head-side line falls in a hunk, counting context lines.
-// Null means a header could not be read, so the line is not proven unchanged.
-pub fn touchesHeadLine(patch: []const u8, path: []const u8, line: u32) ?bool {
+// Head-side lines a hunk changed. A deletion keeps the two lines around it.
+pub const ChangedSpan = struct { path: []const u8, first: u32, last: u32 };
+
+// Reads only file and hunk headers, so a --unified=0 diff is enough. Null means
+// a header could not be read and no line is proven unchanged.
+pub fn changedSpans(a: std.mem.Allocator, patch: []const u8) !?[]const ChangedSpan {
+    var spans: std.ArrayList(ChangedSpan) = .empty;
     var offset: usize = 0;
     var seen_file = false;
-    var target = false;
+    var target: ?[]const u8 = null;
     while (nextBlock(patch, &offset)) |block| {
         const text = patch[block.start..block.end];
         if (block.file) {
             seen_file = true;
-            target = false;
+            target = null;
             var lines = std.mem.splitScalar(u8, text, '\n');
             while (lines.next()) |header| {
                 if (!std.mem.startsWith(u8, header, "+++ ") or std.mem.eql(u8, header, "+++ /dev/null")) continue;
                 if (!std.mem.startsWith(u8, header, "+++ b/")) return null;
-                target = std.mem.eql(u8, std.mem.trimEnd(u8, header["+++ b/".len..], "\t\r"), path);
+                target = std.mem.trimEnd(u8, header["+++ b/".len..], "\t\r");
             }
             continue;
         }
         if (!seen_file) return null;
-        if (!target) continue;
+        const path = target orelse continue;
         const header = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
         const plus = std.mem.indexOf(u8, header, " +") orelse return null;
         const right = header[plus + 2 ..];
@@ -66,7 +70,15 @@ pub fn touchesHeadLine(patch: []const u8, path: []const u8, line: u32) ?bool {
         const start = std.fmt.parseUnsigned(u32, bounds.first(), 10) catch return null;
         const count = if (bounds.next()) |value| std.fmt.parseUnsigned(u32, value, 10) catch return null else 1;
         if (bounds.next() != null) return null;
-        if (line >= start and line - start < count) return true;
+        try spans.append(a, .{ .path = path, .first = start, .last = if (count == 0) start +| 1 else start +| (count - 1) });
+    }
+    return spans.items;
+}
+
+// Count the four context lines a reviewer sees around each change as changed.
+pub fn nearChange(spans: []const ChangedSpan, path: []const u8, line: u32) bool {
+    for (spans) |span| {
+        if (std.mem.eql(u8, span.path, path) and line +| 4 >= span.first and line <= span.last +| 4) return true;
     }
     return false;
 }
@@ -175,22 +187,24 @@ test "a large hunk gets its own section with intact line coordinates" {
     try t.expect(!splitter.omitted);
 }
 
-test "head line lookup counts hunk context and rejects unreadable headers" {
+test "changed spans widen hunks by four lines and reject unreadable headers" {
     const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const renamed = "diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n";
     const patch = "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n" ++ renamed ++
-        "@@ -10,3 +12,4 @@ fn caller\n ctx\n-old\n+new\n+++ added\n ctx\n" ++
+        "@@ -10 +20 @@ fn caller\n-old\n+new\n@@ -40,2 +50,0 @@\n-a\n-b\n" ++
         "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
-    try t.expectEqual(@as(?bool, true), touchesHeadLine(patch, "new.ts", 12));
-    try t.expectEqual(@as(?bool, true), touchesHeadLine(patch, "new.ts", 15));
-    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "new.ts", 16));
-    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "new.ts", 11));
-    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "added", 1));
-    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "x", 1));
-    try t.expectEqual(@as(?bool, false), touchesHeadLine("", "x", 1));
-    try t.expectEqual(@as(?bool, null), touchesHeadLine("diff --git \"a/\\t\" \"b/\\t\"\n--- \"a/\\t\"\n+++ \"b/\\t\"\n@@ -1 +1 @@\n-a\n+b\n", "x", 1));
-    try t.expectEqual(@as(?bool, null), touchesHeadLine(renamed ++ "@@ -1 +bad @@\n+a\n", "new.ts", 1));
-    try t.expectEqual(@as(?bool, null), touchesHeadLine("New changeset entry.", "x", 1));
+    const spans = (try changedSpans(a, patch)).?;
+    try t.expectEqual(@as(usize, 2), spans.len);
+    for ([_]u32{ 16, 20, 24, 46, 50, 51, 55 }) |line| try t.expect(nearChange(spans, "new.ts", line));
+    for ([_]u32{ 15, 25, 45, 56 }) |line| try t.expect(!nearChange(spans, "new.ts", line));
+    try t.expect(!nearChange(spans, "x", 1));
+    try t.expectEqual(@as(usize, 0), (try changedSpans(a, "")).?.len);
+    try t.expectEqual(null, try changedSpans(a, "diff --git \"a/\\t\" \"b/\\t\"\n--- \"a/\\t\"\n+++ \"b/\\t\"\n@@ -1 +1 @@\n-a\n+b\n"));
+    try t.expectEqual(null, try changedSpans(a, renamed ++ "@@ -1 +bad @@\n+a\n"));
+    try t.expectEqual(null, try changedSpans(a, "not a diff"));
 }
 
 test "source plan counts clipped hunks and metadata separately" {

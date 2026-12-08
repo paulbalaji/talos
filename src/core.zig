@@ -787,6 +787,8 @@ pub const ReviewRecord = struct {
     notes: []const ReviewNote,
     omitted: bool = false,
     clean_source: ?CleanSourceProof = null,
+    // A general review can scope the next rereview to what changed after it.
+    general: bool = false,
 };
 
 const CleanSourceProof = struct { key: [32]u8, providers: []const Engine, route: routing.Depth };
@@ -1369,28 +1371,28 @@ const PriorDelta = struct {
     coverage_reasons: []const []const u8 = &.{},
 };
 
-// Requested focuses and all-model reviews keep their full scope.
-fn reviewDelta(prior_delta: PriorDelta, options: ReviewOptions) ?[]const u8 {
-    if (prior_delta.coverage_reasons.len != 0 or !options.general() or options.all_models) return null;
-    const evidence = prior_delta.evidence;
-    if (!std.mem.startsWith(u8, evidence, "Previous reviewed head ")) return null;
-    const heading_end = std.mem.indexOfScalar(u8, evidence, '\n') orelse return null;
-    // The supplement ends the diff with one extra newline.
-    const delta = evidence[heading_end + 1 ..];
-    return if (std.mem.endsWith(u8, delta, "\n")) delta[0 .. delta.len - 1] else delta;
+// Lines changed since the last general review. Requested focuses and
+// all-model reviews keep their full scope. Null when Git cannot prove which
+// lines are unchanged.
+fn changedSinceReview(a: A, adapter: anytype, pr: Pull, last_review: ?ReviewRecord, options: ReviewOptions) !?[]const review_sections.ChangedSpan {
+    const record = last_review orelse return null;
+    if (!record.general or !options.general() or options.all_models) return null;
+    if (eq(u8, record.head, pr.headRefOid)) return &.{};
+    if (!@hasDecl(std.meta.Child(@TypeOf(adapter)), "changedLines")) return null;
+    const patch = try adapter.changedLines(pr, record.head) orelse return null;
+    return review_sections.changedSpans(a, patch);
 }
 
 // Each new head gets a full rereview, and reviewers can raise fresh nits on
 // code that earlier rounds already saw. Keep those local so the author can
-// converge. Blockers and findings in the delta still publish.
+// converge. Blockers and findings near changed lines still publish.
 fn unchangedSinceReview(prepared: Prepared, group: FindingGroup) bool {
-    const delta = prepared.review_delta orelse return false;
+    const changed = prepared.changed_lines orelse return false;
     for (group.notes.items) |note| if (@backingInt(note.severity) < @backingInt(Severity.P2)) return false;
-    // The delta excludes sensitive paths, so it cannot prove them unchanged.
+    // The changed-line diff excludes sensitive paths, so it cannot prove them unchanged.
     var parts = std.mem.splitScalar(u8, group.path, '/');
     while (parts.next()) |part| if (source_files.sensitive(part)) return false;
-    const touched = review_sections.touchesHeadLine(delta, group.path, group.line) orelse return false;
-    return !touched;
+    return !review_sections.nearChange(changed, group.path, group.line);
 }
 
 fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const u8 {
@@ -2009,6 +2011,7 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
         .merge_base = prepared.snap.merge_base,
         .notes = try notes.toOwnedSlice(a),
         .omitted = omitted,
+        .general = prepared.options.general(),
     };
 }
 
@@ -2674,8 +2677,7 @@ pub const Prepared = struct {
     synthesis_summary: ?[]const u8 = null,
     additional_evidence_limited: bool = false,
     historical_coverage_reasons: []const []const u8 = &.{},
-    // The complete Git diff since the previous reviewed head, for a general rereview.
-    review_delta: ?[]const u8 = null,
+    changed_lines: ?[]const review_sections.ChangedSpan = null,
     rereview: bool = false,
     routing_delta: []const u8 = "",
     evidence_requests: []const EvidenceRequest = &.{},
@@ -4047,7 +4049,7 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         .dry = dry,
         .review_input = review_input,
         .historical_coverage_reasons = prior_delta.coverage_reasons,
-        .review_delta = reviewDelta(prior_delta, options),
+        .changed_lines = try changedSinceReview(a, adapter, pr, job.last_review, options),
         .rereview = previous != null,
         .routing_delta = if (sections.len != 0 and prior_delta.coverage_reasons.len == 0) prior_delta.evidence else "",
         .onchain_available = registryMain(repo, pr) and !snap.registry_logo_only and repo.routing_mode == .adaptive and options.allowRouting(),

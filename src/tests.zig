@@ -42,6 +42,7 @@ const Fake = struct {
     all_anchors: bool = false,
     optional_source: []const u8 = "",
     previous_delta: []const u8 = "",
+    changed_lines: ?[]const u8 = null,
     historical_coverage_reasons: []const []const u8 = &.{},
     pull_reads: usize = 0,
     identity_reads: usize = 0,
@@ -110,6 +111,10 @@ const Fake = struct {
         coverage_reasons: []const []const u8,
     } {
         return .{ .evidence = self.previous_delta, .coverage_reasons = self.historical_coverage_reasons };
+    }
+
+    pub fn changedLines(self: *Fake, _: core.Pull, _: []const u8) !?[]const u8 {
+        return self.changed_lines;
     }
 
     pub fn stackContext(self: *Fake, _: core.Pull, _: bool) !stack.Context {
@@ -261,7 +266,8 @@ test "same-head discussion changes get one new receipt and survive an ambiguous 
     job.observeReviewInput(try core.ReviewInput.init(a, repo, fixture_pull, base, try fake.reviewDiscussion(42)), false, repo.approvals);
     try t.expectEqual(core.Phase.pending, job.phase);
     fake.lose_response = true;
-    fake.result = finding;
+    // A same-head rereview keeps new P2 and P3 findings local, so post a blocker.
+    fake.result = findingAt("P1");
     try t.expectError(error.GitHubPostUnconfirmed, core.run(a, &fake, repo, &job, .scheduled));
     try t.expectEqual(core.Phase.uncertain, job.phase);
     try t.expectEqual(@as(usize, 2), fake.posts);
@@ -2277,38 +2283,38 @@ test "a rereview keeps lower severity findings on unchanged code local" {
     const a = arena.allocator();
     var configured = repo;
     configured.approvals = true;
-    const heading = "Previous reviewed head " ++ changed ++ " to current head " ++ head ++ ":\n";
-    const elsewhere = heading ++ "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-old\n+new\n\n";
-    const nearby = heading ++ "diff --git a/src/watch.rs b/src/watch.rs\n--- a/src/watch.rs\n+++ b/src/watch.rs\n@@ -14,9 +14,9 @@\n ctx\n ctx\n ctx\n ctx\n-old\n+new\n ctx\n ctx\n ctx\n ctx\n\n";
+    const elsewhere = "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    const nearby = "diff --git a/src/watch.rs b/src/watch.rs\n--- a/src/watch.rs\n+++ b/src/watch.rs\n@@ -16 +16 @@\n-old\n+new\n";
     const Case = struct {
         name: []const u8,
-        result: []const u8,
-        delta: []const u8 = elsewhere,
-        reasons: []const []const u8 = &.{},
-        first_review: bool = false,
+        result: []const u8 = findingAt("P3"),
+        changed_lines: ?[]const u8 = elsewhere,
+        previous: ?[]const u8 = changed,
+        previous_general: bool = true,
         options: core.ReviewOptions = .{},
         source_limited: bool = false,
         kept_local: bool = false,
     };
     const cases = [_]Case{
-        .{ .name = "P3 on an unchanged line", .result = findingAt("P3"), .kept_local = true },
-        .{ .name = "P3 on an unchanged line with limited coverage", .result = findingAt("P3"), .source_limited = true, .kept_local = true },
-        .{ .name = "P2 with an empty delta", .result = findingAt("P2"), .delta = heading ++ "\n", .kept_local = true },
-        .{ .name = "P3 on a changed line", .result = findingAt("P3"), .delta = nearby },
+        .{ .name = "P3 on an unchanged line", .kept_local = true },
+        .{ .name = "P3 on an unchanged line with limited coverage", .source_limited = true, .kept_local = true },
+        .{ .name = "P2 on a same-head rereview", .result = findingAt("P2"), .previous = head, .changed_lines = null, .kept_local = true },
+        .{ .name = "P3 within four lines of a change", .changed_lines = nearby },
         .{ .name = "P1 on an unchanged line", .result = findingAt("P1") },
-        .{ .name = "partial delta", .result = findingAt("P3"), .reasons = &.{"The previous diff exceeded the byte limit."} },
-        .{ .name = "unreadable delta", .result = findingAt("P3"), .delta = "New changeset entry: fee config." },
-        .{ .name = "focused rereview", .result = findingAt("P3"), .options = .{ .focus = .@"perf-maxxing", .explicit_mode = true } },
-        .{ .name = "first review", .result = findingAt("P3"), .first_review = true },
+        .{ .name = "changed lines unavailable", .changed_lines = null },
+        .{ .name = "unreadable diff", .changed_lines = "New changeset entry: fee config." },
+        .{ .name = "previous review was focused", .previous_general = false },
+        .{ .name = "focused rereview", .options = .{ .focus = .@"perf-maxxing", .explicit_mode = true } },
+        .{ .name = "first review", .previous = null },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
-        var fake: Fake = .{ .a = a, .result = case.result, .previous_delta = case.delta, .historical_coverage_reasons = case.reasons, .source_limited = case.source_limited };
+        var fake: Fake = .{ .a = a, .result = case.result, .changed_lines = case.changed_lines, .source_limited = case.source_limited };
         var job: core.Job = .{
             .number = fixture_pull.number,
             .head = head,
             .options = case.options,
-            .last_review = if (case.first_review) null else .{ .head = changed, .base = .fromPull(fixture_pull), .merge_base = base, .notes = &.{} },
+            .last_review = if (case.previous) |previous| .{ .head = previous, .base = .fromPull(fixture_pull), .merge_base = base, .notes = &.{}, .general = case.previous_general } else null,
         };
         const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
         const local = std.mem.indexOf(u8, result.body, "1 lower-severity finding on code unchanged since the last review stayed local:\n- src/watch.rs:20.") != null;
@@ -2316,6 +2322,7 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         try t.expectEqual(@as(usize, @intFromBool(case.kept_local)), result.explanation.?.coverage.unchanged_findings);
         for (result.explanation.?.blockers) |blocker| try t.expect(!case.kept_local or blocker != .new_findings);
         try t.expectEqualStrings("src/watch.rs", job.last_review.?.notes[0].path.?);
+        try t.expectEqual(!case.options.explicit_mode, job.last_review.?.general);
         if (case.source_limited) {
             try t.expectEqual(@as(usize, 0), fake.posts);
             try t.expectEqual(core.Event.COMMENT, result.event);
