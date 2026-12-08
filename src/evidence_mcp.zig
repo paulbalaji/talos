@@ -29,6 +29,8 @@ const message_limit = 1024 * 1024;
 const ledger_read_limit = 16 * 1024 * 1024;
 const max_coverage_gaps = 6;
 const verified_window = 6;
+// The engine closes the server's stdin as it exits. Allow the end record to land.
+const end_wait_ms = 5000;
 pub const verified_source_limit = 16 * 1024;
 
 // Prefetch leaves these cold. Excluding them keeps grep from reporting each one.
@@ -207,6 +209,12 @@ pub const Server = struct {
             self.failure = @errorName(err);
             try self.ledger(self.a, .{ .session = "", .at = 0, .event = "error", .reason = self.failure });
         };
+    }
+
+    /// Records a clean end. The gate requires it, so a server that dies or
+    /// cannot write the ledger leaves the session incomplete.
+    pub fn stop(self: *Server) !void {
+        try self.ledger(self.a, .{ .session = "", .at = 0, .event = "end" });
     }
 
     /// Handles one JSON-RPC line and returns the response line, if any.
@@ -541,6 +549,8 @@ pub fn serve(a: A, args: []const []const u8) !void {
         } orelse continue;
         try std.Io.File.stdout().writeStreamingAll(io.system(), try std.mem.concat(scratch.allocator(), u8, &.{ response, "\n" }));
     }
+    // A ledger write failure anywhere returns an error, so the process exits 1.
+    try server.stop();
 }
 
 // Coordinator side.
@@ -607,14 +617,21 @@ pub const Session = struct {
             .array => |items| items.items,
             else => return error.InvalidReview,
         };
-        const history = try readLedger(a, self.target.ledger, self.id);
+        var history = try readLedger(a, self.target.ledger, self.id);
+        var waited: u32 = 0;
+        while (history.started and !history.ended and history.failure == null and waited < end_wait_ms) : (waited += 100) {
+            io.sleep(100 * std.time.ns_per_ms);
+            history = try readLedger(a, self.target.ledger, self.id);
+        }
         var gaps: std.ArrayList([]const u8) = .empty;
         const Terminal = struct { subtype: ?[]const u8 = null };
         const ended = (io.parse(a, Terminal, terminal) catch Terminal{}).subtype orelse "unknown";
-        const failure: ?[]const u8 = if (!history.started)
-            "the server did not start"
-        else if (history.failure) |reason|
+        const failure: ?[]const u8 = if (history.failure) |reason|
             reason
+        else if (!history.started)
+            "the server did not start"
+        else if (!history.ended)
+            "the server did not end cleanly"
         else if (!eq(u8, ended, "success"))
             "the reviewer did not finish normally"
         else
@@ -670,7 +687,7 @@ pub const Session = struct {
     }
 };
 
-const History = struct { started: bool = false, failure: ?[]const u8 = null, served: []const Range = &.{} };
+const History = struct { started: bool = false, ended: bool = false, failure: ?[]const u8 = null, served: []const Range = &.{} };
 
 fn readLedger(a: A, path: []const u8, session: []const u8) !History {
     const text = io.readFile(std.Io.Dir.cwd(), a, path, ledger_read_limit) catch |err| switch (err) {
@@ -688,6 +705,7 @@ fn readLedger(a: A, path: []const u8, session: []const u8) !History {
         try served.appendSlice(a, entry.served);
         if (!eq(u8, entry.session, session)) continue;
         if (eq(u8, entry.event, "start")) history.started = true;
+        if (eq(u8, entry.event, "end")) history.ended = true;
         if (history.failure == null) {
             if (eq(u8, entry.event, "budget_exhausted")) history.failure = "the evidence budget ran out";
             if (eq(u8, entry.event, "error")) history.failure = "the server could not read the pinned source";
@@ -1099,6 +1117,18 @@ test "evidence server refuses sensitive, linked, traversal and oversize reads an
     try t.expectEqual(@as(usize, 1 + 25), std.mem.count(u8, ledger, "\n"));
 }
 
+test "evidence server fails when it cannot write its ledger" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = try Fixture.init(a);
+    defer fixture.tmp.cleanup();
+    try fixture.standard();
+    fixture.ledger = try std.fs.path.join(a, &.{ fixture.cwd, "absent", "ledger.jsonl" });
+    try t.expectError(error.FileNotFound, fixture.server("s1"));
+}
+
 test "evidence server budgets end the session and are ledgered" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1232,6 +1262,15 @@ test "tool reviewer findings need a served pinned line and a normal session" {
     const cmd: io.Command = .{ .a = a, .env = &fixture.env, .cwd = fixture.cwd, .dir = fixture.tmp.dir };
     var server = try fixture.server("s1");
     _ = try callTool(a, &server, "read_file", "{\"path\":\"src/a.zig\",\"start_line\":2,\"end_line\":3}");
+
+    // Without the server's own end record the session is incomplete, as it is with no readable ledger.
+    const unended = try core.parseReview(a, try session.finish(cmd, terminal_success, try toolReview(a, "src/a.zig", 3, "return queue.push(item);"), ""));
+    try t.expect(!unended.complete and std.mem.indexOf(u8, unended.coverage_gaps[0], "did not end cleanly") != null);
+    var unledgered = session;
+    unledgered.target.ledger = try std.fs.path.join(a, &.{ fixture.cwd, "missing.jsonl" });
+    const unread = try core.parseReview(a, try unledgered.finish(cmd, terminal_success, try toolReview(a, "src/a.zig", 3, "return queue.push(item);"), ""));
+    try t.expect(!unread.complete and std.mem.indexOf(u8, unread.coverage_gaps[0], "ledger could not be read") != null);
+    try server.stop();
 
     // A served line within two lines of the stated one passes and loses its source fields.
     const passed = try session.finish(cmd, terminal_success, try toolReview(a, "src/a.zig", 4, "return queue.push(item);"), "");
