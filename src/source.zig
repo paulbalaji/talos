@@ -2812,6 +2812,10 @@ test "requested evidence fits its encoded capacity instead of being dropped afte
     try env.put("PATH", "/usr/bin:/bin");
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
     try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_AUTHOR_NAME", "Talos fixture");
+    try env.put("GIT_AUTHOR_EMAIL", "talos@example.invalid");
+    try env.put("GIT_COMMITTER_NAME", "Talos fixture");
+    try env.put("GIT_COMMITTER_EMAIL", "talos@example.invalid");
     var git: Git = .{
         .cmd = .{ .a = a, .env = &env, .cwd = path, .dir = dir },
         .bin = bin,
