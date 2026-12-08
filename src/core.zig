@@ -4,6 +4,7 @@ const io = @import("io.zig");
 const stack = @import("stack.zig");
 const routing = @import("routing.zig");
 const review_sections = @import("review_sections.zig");
+const source_files = @import("source.zig");
 const repeat_review = @import("repeat_review.zig");
 const warp_check = @import("warp_check.zig");
 const A = io.A;
@@ -688,6 +689,8 @@ const Coverage = struct {
     truncated_threads: usize,
     truncated_open_threads: usize = 0,
     omitted_findings: usize,
+    // New P2 and P3 findings on code unchanged since the previous reviewed head stay local.
+    unchanged_findings: usize = 0,
     reviewers: []const ReviewerCoverage,
     unassessed_thread: ?UnassessedThread = null,
     coverage_plan: ?CoveragePlan = null,
@@ -1365,6 +1368,30 @@ const PriorDelta = struct {
     evidence: []const u8 = "",
     coverage_reasons: []const []const u8 = &.{},
 };
+
+// Requested focuses and all-model reviews keep their full scope.
+fn reviewDelta(prior_delta: PriorDelta, options: ReviewOptions) ?[]const u8 {
+    if (prior_delta.coverage_reasons.len != 0 or !options.general() or options.all_models) return null;
+    const evidence = prior_delta.evidence;
+    if (!std.mem.startsWith(u8, evidence, "Previous reviewed head ")) return null;
+    const heading_end = std.mem.indexOfScalar(u8, evidence, '\n') orelse return null;
+    // The supplement ends the diff with one extra newline.
+    const delta = evidence[heading_end + 1 ..];
+    return if (std.mem.endsWith(u8, delta, "\n")) delta[0 .. delta.len - 1] else delta;
+}
+
+// Each new head gets a full rereview, and reviewers can raise fresh nits on
+// code that earlier rounds already saw. Keep those local so the author can
+// converge. Blockers and findings in the delta still publish.
+fn unchangedSinceReview(prepared: Prepared, group: FindingGroup) bool {
+    const delta = prepared.review_delta orelse return false;
+    for (group.notes.items) |note| if (@backingInt(note.severity) < @backingInt(Severity.P2)) return false;
+    // The delta excludes sensitive paths, so it cannot prove them unchanged.
+    var parts = std.mem.splitScalar(u8, group.path, '/');
+    while (parts.next()) |part| if (source_files.sensitive(part)) return false;
+    const touched = review_sections.touchesHeadLine(delta, group.path, group.line) orelse return false;
+    return !touched;
+}
 
 fn reviewPrompt(a: A, repo: Repo, pr: Pull, snap: Snapshot, discussion: Discussion, previous: ?[]const u8, last_review: ?ReviewRecord, prior_delta: PriorDelta, inherited: stack.Context, options: ReviewOptions) ![]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
@@ -2284,7 +2311,9 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .simplicity => "simplicity review",
     };
     try body.print(a, "{c}{s} of `{s}`.", .{ std.ascii.toUpper(scope[0]), scope[1..], pr.headRefOid[0..10] });
-    if (groups.len == 0 and open_findings.len == 0) {
+    var scoped_groups = groups.len;
+    for (groups) |group| scoped_groups -= @intFromBool(unchangedSinceReview(prepared, group));
+    if (scoped_groups == 0 and open_findings.len == 0) {
         try body.appendSlice(a, if (complete) " No new findings." else " No verified new findings.");
     }
     const summary = prepared.synthesis_summary orelse if (results.len == 1) results[0].review.summary else "";
@@ -2298,6 +2327,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const details_start = body.items.len;
     var omitted: usize = 0;
     var repeated: usize = 0;
+    var unchanged: std.ArrayList(u8) = .empty;
+    var unchanged_count: usize = 0;
     for (groups) |group| {
         std.mem.sort(Note, group.notes.items, {}, Note.higherPriority);
         var message: std.ArrayList(u8) = .empty;
@@ -2311,18 +2342,23 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
                 omitted += 1;
             }
         }
-        if (try adapter.anchor(pr, snap, group.path, group.line)) {
-            for (threads) |thread| {
-                if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
-                    eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break;
-            } else {
-                try ranked_comments.append(a, .{
-                    .comment = .{ .path = group.path, .line = group.line, .body = message.items },
-                    .severity = group.notes.items[0].severity,
-                });
-                continue;
-            }
+        const anchored = try adapter.anchor(pr, snap, group.path, group.line);
+        const repeats = anchored and for (threads) |thread| {
+            if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
+                eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break true;
+        } else false;
+        if (repeats) {
             repeated += 1;
+        } else if (unchangedSinceReview(prepared, group)) {
+            unchanged_count += 1;
+            try unchanged.appendSlice(a, "\n- ");
+            try escape(a, &unchanged, group.path);
+            try unchanged.print(a, ":{d}. {s}", .{ group.line, message.items });
+        } else if (anchored) {
+            try ranked_comments.append(a, .{
+                .comment = .{ .path = group.path, .line = group.line, .body = message.items },
+                .severity = group.notes.items[0].severity,
+            });
         } else {
             const before = body.items.len;
             try body.appendSlice(a, "\n\n");
@@ -2346,6 +2382,11 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     }
     if (repeated != 0) try body.print(a, "\n\n{d} finding{s} already covered by open threads.", .{ repeated, if (repeated == 1) " is" else "s are" });
     if (omitted != 0) try body.print(a, "\n\n{d} findings exceeded the review body limit.", .{omitted});
+    if (unchanged_count != 0) {
+        try body.print(a, "\n\n{d} lower-severity finding{s} on code unchanged since the last review stayed local:{s}", .{
+            unchanged_count, if (unchanged_count == 1) "" else "s", unchanged.items,
+        });
+    }
     complete = complete and omitted == 0;
     if (!complete) {
         try body.appendSlice(a, "\n\nReview coverage was limited.");
@@ -2370,7 +2411,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var blockers: std.EnumSet(ApprovalBlocker) = .empty;
     blockers.setPresent(.focused_review, !options.general());
     blockers.setPresent(.limited_coverage, !complete);
-    blockers.setPresent(.new_findings, groups.len != repeated);
+    blockers.setPresent(.new_findings, groups.len != repeated + unchanged_count);
     blockers.setPresent(.open_findings, open_findings.len != 0 or repeated != 0);
     var clean = blockers.count() == 0;
     var unassessed_thread: ?UnassessedThread = null;
@@ -2432,7 +2473,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .public_body = if (requested_summary.items.len != 0) requested_summary.items else unanchored,
         .observations = observations,
         .has_new_findings = unanchored.len != 0 or comments.len != 0,
-        .has_findings = groups.len != 0 or open_findings.len != 0,
+        .has_findings = scoped_groups != 0 or open_findings.len != 0,
         .blockers = blockers,
         .coverage = .{
             .complete = complete,
@@ -2443,6 +2484,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .truncated_threads = truncated_threads,
             .truncated_open_threads = truncated_open_threads,
             .omitted_findings = omitted,
+            .unchanged_findings = unchanged_count,
             .reviewers = reviewer_coverage,
             .unassessed_thread = unassessed_thread,
             .coverage_plan = prepared.coverage_plan,
@@ -2632,6 +2674,8 @@ pub const Prepared = struct {
     synthesis_summary: ?[]const u8 = null,
     additional_evidence_limited: bool = false,
     historical_coverage_reasons: []const []const u8 = &.{},
+    // The complete Git diff since the previous reviewed head, for a general rereview.
+    review_delta: ?[]const u8 = null,
     rereview: bool = false,
     routing_delta: []const u8 = "",
     evidence_requests: []const EvidenceRequest = &.{},
@@ -4003,6 +4047,7 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         .dry = dry,
         .review_input = review_input,
         .historical_coverage_reasons = prior_delta.coverage_reasons,
+        .review_delta = reviewDelta(prior_delta, options),
         .rereview = previous != null,
         .routing_delta = if (sections.len != 0 and prior_delta.coverage_reasons.len == 0) prior_delta.evidence else "",
         .onchain_available = registryMain(repo, pr) and !snap.registry_logo_only and repo.routing_mode == .adaptive and options.allowRouting(),

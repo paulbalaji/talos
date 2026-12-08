@@ -38,6 +38,39 @@ pub fn includesHeadPath(patch: []const u8, path: []const u8) bool {
     return false;
 }
 
+// Reports whether a head-side line falls in a hunk, counting context lines.
+// Null means a header could not be read, so the line is not proven unchanged.
+pub fn touchesHeadLine(patch: []const u8, path: []const u8, line: u32) ?bool {
+    var offset: usize = 0;
+    var seen_file = false;
+    var target = false;
+    while (nextBlock(patch, &offset)) |block| {
+        const text = patch[block.start..block.end];
+        if (block.file) {
+            seen_file = true;
+            target = false;
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |header| {
+                if (!std.mem.startsWith(u8, header, "+++ ") or std.mem.eql(u8, header, "+++ /dev/null")) continue;
+                if (!std.mem.startsWith(u8, header, "+++ b/")) return null;
+                target = std.mem.eql(u8, std.mem.trimEnd(u8, header["+++ b/".len..], "\t\r"), path);
+            }
+            continue;
+        }
+        if (!seen_file) return null;
+        if (!target) continue;
+        const header = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+        const plus = std.mem.indexOf(u8, header, " +") orelse return null;
+        const right = header[plus + 2 ..];
+        var bounds = std.mem.splitScalar(u8, right[0 .. std.mem.indexOf(u8, right, " @@") orelse return null], ',');
+        const start = std.fmt.parseUnsigned(u32, bounds.first(), 10) catch return null;
+        const count = if (bounds.next()) |value| std.fmt.parseUnsigned(u32, value, 10) catch return null else 1;
+        if (bounds.next() != null) return null;
+        if (line >= start and line - start < count) return true;
+    }
+    return false;
+}
+
 // A unit is one hunk or a file change with metadata and no hunks.
 pub fn countUnits(patch: []const u8, end: usize) Counts {
     var counts: Counts = .{ .total_units = 0, .included_units = 0 };
@@ -140,6 +173,24 @@ test "a large hunk gets its own section with intact line coordinates" {
     try t.expectEqualStrings(header ++ last, (try splitter.next(a)).?.patch);
     try t.expectEqual(null, try splitter.next(a));
     try t.expect(!splitter.omitted);
+}
+
+test "head line lookup counts hunk context and rejects unreadable headers" {
+    const t = std.testing;
+    const renamed = "diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n";
+    const patch = "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n" ++ renamed ++
+        "@@ -10,3 +12,4 @@ fn caller\n ctx\n-old\n+new\n+++ added\n ctx\n" ++
+        "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+    try t.expectEqual(@as(?bool, true), touchesHeadLine(patch, "new.ts", 12));
+    try t.expectEqual(@as(?bool, true), touchesHeadLine(patch, "new.ts", 15));
+    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "new.ts", 16));
+    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "new.ts", 11));
+    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "added", 1));
+    try t.expectEqual(@as(?bool, false), touchesHeadLine(patch, "x", 1));
+    try t.expectEqual(@as(?bool, false), touchesHeadLine("", "x", 1));
+    try t.expectEqual(@as(?bool, null), touchesHeadLine("diff --git \"a/\\t\" \"b/\\t\"\n--- \"a/\\t\"\n+++ \"b/\\t\"\n@@ -1 +1 @@\n-a\n+b\n", "x", 1));
+    try t.expectEqual(@as(?bool, null), touchesHeadLine(renamed ++ "@@ -1 +bad @@\n+a\n", "new.ts", 1));
+    try t.expectEqual(@as(?bool, null), touchesHeadLine("New changeset entry.", "x", 1));
 }
 
 test "source plan counts clipped hunks and metadata separately" {

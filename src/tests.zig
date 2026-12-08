@@ -2266,6 +2266,69 @@ test "a new automation-only thread does not discard a completed review" {
     try t.expectEqual(@as(usize, 1), fake.posts);
 }
 
+fn findingAt(comptime severity: []const u8) []const u8 {
+    return "{\"complete\":true,\"summary\":\"Static review.\",\"findings\":[{\"severity\":\"" ++ severity ++
+        "\",\"path\":\"src/watch.rs\",\"line\":20,\"body\":\"The cursor skips a height.\"}],\"existing_open_findings\":[],\"non_blocking_threads\":[]}";
+}
+
+test "a rereview keeps lower severity findings on unchanged code local" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configured = repo;
+    configured.approvals = true;
+    const heading = "Previous reviewed head " ++ changed ++ " to current head " ++ head ++ ":\n";
+    const elsewhere = heading ++ "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1 +1 @@\n-old\n+new\n\n";
+    const nearby = heading ++ "diff --git a/src/watch.rs b/src/watch.rs\n--- a/src/watch.rs\n+++ b/src/watch.rs\n@@ -14,9 +14,9 @@\n ctx\n ctx\n ctx\n ctx\n-old\n+new\n ctx\n ctx\n ctx\n ctx\n\n";
+    const Case = struct {
+        name: []const u8,
+        result: []const u8,
+        delta: []const u8 = elsewhere,
+        reasons: []const []const u8 = &.{},
+        first_review: bool = false,
+        options: core.ReviewOptions = .{},
+        source_limited: bool = false,
+        kept_local: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .name = "P3 on an unchanged line", .result = findingAt("P3"), .kept_local = true },
+        .{ .name = "P3 on an unchanged line with limited coverage", .result = findingAt("P3"), .source_limited = true, .kept_local = true },
+        .{ .name = "P2 with an empty delta", .result = findingAt("P2"), .delta = heading ++ "\n", .kept_local = true },
+        .{ .name = "P3 on a changed line", .result = findingAt("P3"), .delta = nearby },
+        .{ .name = "P1 on an unchanged line", .result = findingAt("P1") },
+        .{ .name = "partial delta", .result = findingAt("P3"), .reasons = &.{"The previous diff exceeded the byte limit."} },
+        .{ .name = "unreadable delta", .result = findingAt("P3"), .delta = "New changeset entry: fee config." },
+        .{ .name = "focused rereview", .result = findingAt("P3"), .options = .{ .focus = .@"perf-maxxing", .explicit_mode = true } },
+        .{ .name = "first review", .result = findingAt("P3"), .first_review = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        var fake: Fake = .{ .a = a, .result = case.result, .previous_delta = case.delta, .historical_coverage_reasons = case.reasons, .source_limited = case.source_limited };
+        var job: core.Job = .{
+            .number = fixture_pull.number,
+            .head = head,
+            .options = case.options,
+            .last_review = if (case.first_review) null else .{ .head = changed, .base = .fromPull(fixture_pull), .merge_base = base, .notes = &.{} },
+        };
+        const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+        const local = std.mem.indexOf(u8, result.body, "1 lower-severity finding on code unchanged since the last review stayed local:\n- src/watch.rs:20.") != null;
+        try t.expectEqual(case.kept_local, local);
+        try t.expectEqual(@as(usize, @intFromBool(case.kept_local)), result.explanation.?.coverage.unchanged_findings);
+        for (result.explanation.?.blockers) |blocker| try t.expect(!case.kept_local or blocker != .new_findings);
+        try t.expectEqualStrings("src/watch.rs", job.last_review.?.notes[0].path.?);
+        if (case.source_limited) {
+            try t.expectEqual(@as(usize, 0), fake.posts);
+            try t.expectEqual(core.Event.COMMENT, result.event);
+            try t.expectEqual(core.PublicationDisposition.insufficient_evidence, result.explanation.?.disposition.?);
+            continue;
+        }
+        const posted = fake.posted_result.?;
+        try t.expectEqual(@as(usize, @intFromBool(!case.kept_local)), posted.comments.len);
+        try t.expectEqual(if (case.kept_local) core.Event.APPROVE else core.Event.COMMENT, posted.event);
+        try t.expect(std.mem.indexOf(u8, posted.body, "cursor skips") == null);
+    }
+}
+
 test "a clipped historical delta permits approval only with complete current evidence and assessed threads" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
