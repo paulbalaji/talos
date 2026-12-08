@@ -438,6 +438,7 @@ fn invokeReviewer(tools: Local, engine: core.Engine, profile: runner.Profile, sc
         session = try evidence_mcp.Session.begin(tools.a, target, profile.timeout_seconds);
         break :active &session;
     } else null else null;
+    defer if (evidence) |active| active.release();
     const reviewer: runner.Runner = .{
         .cmd = tools.command(&env),
         .bin = bin,
@@ -1664,7 +1665,7 @@ const Main = struct {
         const git = work.git_source;
         const cache_path = (try git.cachePath()) orelse return null;
         if (!try git.prefetchHead(cache_path, head)) return error.EvidencePrefetchIncomplete;
-        const directory = try std.fs.path.join(self.a, &.{ self.db.path, "evidence-ledger", work.repo.name });
+        const directory = try std.fs.path.join(self.a, &.{ self.db.path, evidence_mcp.ledger_directory, work.repo.name });
         try std.Io.Dir.cwd().createDirPath(io.system(), directory);
         return .{
             .talos = try std.process.executablePathAlloc(io.system(), self.a),
@@ -2497,6 +2498,8 @@ const Main = struct {
             std.log.warn("diagnostic log maintenance failed ({s})", .{@errorName(err)});
         const result: anyerror!void = tick: {
             self.cleanReviewScratch() catch |err| break :tick err;
+            evidence_mcp.pruneLedgers(self.db.dir, std.Io.Clock.real.now(io.system()).nanoseconds) catch |err|
+                std.log.warn("evidence ledger retention failed ({s})", .{@errorName(err)});
             self.db.recoverPasses(io.timestamp()) catch |err| break :tick err;
             var state = self.db.load() catch |err| break :tick err;
             break :tick self.withUsage(&state, lock, null);

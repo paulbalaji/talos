@@ -42,6 +42,13 @@ const directory_seconds = 8;
 const prefetch_file_limit = 50_000;
 const prefetch_tree_limit = 16 * 1024 * 1024;
 const prefetch_seconds = 60;
+// Fetched head text. The default cache budget is 128 MiB, so a full prefetch
+// stays well under it and does not force the next snapshot to evict the cache.
+// Partial clones cannot see a blob's size before fetching it, so Talos fetches
+// in chunks and stops once the measured total passes the limit. The overshoot
+// is at most one chunk.
+const prefetch_byte_limit = 64 * 1024 * 1024;
+const prefetch_chunk = 256;
 // Time left for local reads after a cold-blob fetch fails or times out.
 const directory_read_seconds = 2;
 const exact_source_seconds = 30;
@@ -1144,6 +1151,10 @@ pub const Git = struct {
     /// Fetches the head tree's missing text blobs in one bounded request, so
     /// an offline reader sees the whole tree. False when any stay missing.
     pub fn prefetchHead(self: Git, cache_path: []const u8, head: []const u8) !bool {
+        return self.prefetchLimited(cache_path, head, prefetch_byte_limit);
+    }
+
+    pub fn prefetchLimited(self: Git, cache_path: []const u8, head: []const u8, byte_limit: u64) !bool {
         const a = self.cmd.a;
         var env = try self.cmd.env.clone(a);
         defer env.deinit();
@@ -1160,10 +1171,32 @@ pub const Git = struct {
         for (listing.files) |file| try input.print(a, "{s}\n", .{file.oid});
         local.cmd.output_limit = @min(self.cmd.output_limit, listing.files.len * 96);
         var info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, 30);
-        if (try self.fetchMissing(cache_path, listing.files, info, prefetch_seconds))
-            info = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, input.items, 30);
+        var missing: std.ArrayList(DirectoryFile) = .empty;
         for (listing.files) |file| {
-            if (missingObject(try takeLine(&info), file.oid)) return false;
+            if (missingObject(try takeLine(&info), file.oid)) try missing.append(a, file);
+        }
+        const timer = try io.Timer.start();
+        var fetched: u64 = 0;
+        var index: usize = 0;
+        while (index < missing.items.len) {
+            const chunk = missing.items[index..@min(index + prefetch_chunk, missing.items.len)];
+            index += chunk.len;
+            const elapsed: u32 = @intCast(@min(timer.read() / std.time.ns_per_s, prefetch_seconds));
+            var wants: std.ArrayList(u8) = .empty;
+            var cold: std.ArrayList(u8) = .empty;
+            for (chunk) |file| {
+                try wants.print(a, "{s}\n", .{file.oid});
+                try cold.print(a, "{s} missing\n", .{file.oid});
+            }
+            if (!try self.fetchMissing(cache_path, chunk, cold.items, prefetch_seconds - elapsed)) return false;
+            var sizes = try local.gitWithin(cache_path, &.{ "cat-file", "--batch-check", "--buffer" }, wants.items, 30);
+            for (chunk) |file| {
+                const line = try takeLine(&sizes);
+                if (missingObject(line, file.oid)) return false;
+                const size = std.mem.lastIndexOfScalar(u8, line, ' ') orelse return error.InvalidGitBatch;
+                fetched +|= std.fmt.parseUnsigned(u64, line[size + 1 ..], 10) catch return error.InvalidGitBatch;
+            }
+            if (fetched > byte_limit) return false;
         }
         return true;
     }

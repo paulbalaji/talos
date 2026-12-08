@@ -2,6 +2,7 @@
 //! head in one repository's object cache, its per-review ledger, and the
 //! checks Talos applies to a tool reviewer's findings afterwards.
 const std = @import("std");
+const cache = @import("cache.zig");
 const core = @import("core.zig");
 const io = @import("io.zig");
 const source = @import("source.zig");
@@ -623,6 +624,37 @@ pub fn serve(a: A, args: []const []const u8) !void {
 
 // Coordinator side.
 
+pub const ledger_directory = "evidence-ledger";
+const ledger_retention_ns = 30 * std.time.ns_per_day;
+
+/// Deletes ledgers and verified sidecars untouched for 30 days. A live review
+/// appends to its ledger, so only finished reviews age out.
+pub fn pruneLedgers(state: std.Io.Dir, now_ns: i96) !void {
+    var root = state.openDir(io.system(), ledger_directory, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer root.close(io.system());
+    var owners = root.iterate();
+    while (try owners.next(io.system())) |owner| {
+        if (owner.kind != .directory) continue;
+        var owner_dir = try root.openDir(io.system(), owner.name, .{ .iterate = true, .follow_symlinks = false });
+        defer owner_dir.close(io.system());
+        var repos = owner_dir.iterate();
+        while (try repos.next(io.system())) |repo| {
+            if (repo.kind != .directory) continue;
+            var repo_dir = try owner_dir.openDir(io.system(), repo.name, .{ .iterate = true, .follow_symlinks = false });
+            defer repo_dir.close(io.system());
+            var files = repo_dir.iterate();
+            while (try files.next(io.system())) |file| {
+                if (file.kind != .file) continue;
+                const stat = try repo_dir.statFile(io.system(), file.name, .{ .follow_symlinks = false });
+                if (now_ns - stat.mtime.nanoseconds >= ledger_retention_ns) try repo_dir.deleteFile(io.system(), file.name);
+            }
+        }
+    }
+}
+
 pub const Target = struct {
     talos: []const u8,
     git: []const u8,
@@ -653,17 +685,26 @@ pub const Session = struct {
     target: Target,
     id: []const u8,
     deadline_seconds: u32,
+    // Shared while the session lives, so cache eviction skips this repository.
+    lock: ?std.Io.File = null,
 
     pub fn begin(a: A, target: Target, reviewer_seconds: u32) !Session {
         var random: [12]u8 = undefined;
         io.system().random(&random);
         // Leave the reviewer time to write its JSON after the tools stop.
         const reserve = @max(reviewer_seconds / 3, 2 * std.time.s_per_min);
+        const repo_dir = std.fs.path.dirname(target.git_dir) orelse return error.InvalidGitDir;
+        const lock_path = try std.fs.path.join(a, &.{ repo_dir, cache.session_lock });
         return .{
             .target = target,
             .id = try a.dupe(u8, &std.fmt.bytesToHex(random, .lower)),
             .deadline_seconds = @max(reviewer_seconds -| reserve, 60),
+            .lock = try std.Io.Dir.cwd().createFile(io.system(), lock_path, .{ .truncate = false, .lock = .shared, .permissions = .fromMode(0o600) }),
         };
+    }
+
+    pub fn release(self: *const Session) void {
+        if (self.lock) |file| file.close(io.system());
     }
 
     pub fn mcpConfig(self: Session, a: A) ![]const u8 {
@@ -1167,6 +1208,51 @@ test "ledger fields are clipped" {
     try t.expect(std.mem.indexOf(u8, ledger, "\"status\":\"unknown_tool\"") != null);
 }
 
+test "cache eviction waits for a live evidence session" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const object_cache: cache.Cache = .{ .a = a, .root = tmp.dir, .repo = .{ .name = "example/repo", .login = "reviewer", .cache_mib = 0 } };
+    var repo_dir = (try object_cache.repoDir(true)).?;
+    defer repo_dir.close(io.system());
+    try repo_dir.createDirPath(io.system(), cache.directory);
+    const root = try tmp.dir.realPathFileAlloc(io.system(), ".", a);
+    const git_dir = try std.fs.path.join(a, &.{ root, "repos", "example", "repo", cache.directory });
+    const target: Target = .{ .talos = "/bin/false", .git = "/usr/bin/git", .git_dir = git_dir, .head = io.repeat("a", 40), .ledger = "/dev/null" };
+    const session = try Session.begin(a, target, 900);
+    try object_cache.evict(repo_dir, io.timestamp());
+    try repo_dir.access(io.system(), cache.directory, .{});
+    session.release();
+    try object_cache.evict(repo_dir, io.timestamp());
+    try t.expectError(error.FileNotFound, repo_dir.access(io.system(), cache.directory, .{}));
+}
+
+test "ledgers older than the retention window are deleted" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io.system(), ledger_directory ++ "/example/repo");
+    var repo = try tmp.dir.openDir(io.system(), ledger_directory ++ "/example/repo", .{});
+    defer repo.close(io.system());
+    try io.write(repo, "1-old.jsonl", "{}\n");
+    try io.write(repo, "1-old.jsonl.verified", "x");
+    try io.write(repo, "2-new.jsonl", "{}\n");
+    const now = std.Io.Clock.real.now(io.system()).nanoseconds;
+    for ([_][]const u8{ "1-old.jsonl", "1-old.jsonl.verified" }) |name| {
+        const file = try repo.openFile(io.system(), name, .{ .mode = .read_write });
+        defer file.close(io.system());
+        const old: std.Io.Timestamp = .fromNanoseconds(@intCast(now - 31 * std.time.ns_per_day));
+        try file.setTimestamps(io.system(), .{ .access_timestamp = .{ .new = old }, .modify_timestamp = .{ .new = old } });
+    }
+    try pruneLedgers(tmp.dir, now);
+    try t.expectError(error.FileNotFound, repo.access(io.system(), "1-old.jsonl", .{}));
+    try t.expectError(error.FileNotFound, repo.access(io.system(), "1-old.jsonl.verified", .{}));
+    try repo.access(io.system(), "2-new.jsonl", .{});
+}
+
 test "evidence server fails when it cannot write its ledger" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1416,6 +1502,8 @@ test "head prefetch fetches missing text blobs once and leaves sensitive and bin
     };
     try t.expect(!try git.prefetchHead(fixture.git_dir, fixture.head));
     _ = try fixture.git(fixture.git_dir, &.{ "config", "remote.origin.url", try io.fmt(a, "file://{s}", .{origin}) }, "");
+    // The fetched bytes count against the limit.
+    try t.expect(!try git.prefetchLimited(fixture.git_dir, fixture.head, 8));
     try t.expect(try git.prefetchHead(fixture.git_dir, fixture.head));
     _ = try fixture.git(fixture.git_dir, &.{ "cat-file", "-e", cold }, "");
     for ([_][]const u8{ secret, image }) |kept_cold| {

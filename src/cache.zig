@@ -4,6 +4,8 @@ const io = @import("io.zig");
 
 pub const directory = "objects.git";
 const marker = "talos-cache-v1";
+// Evidence sessions hold this shared while their server reads the cache.
+pub const session_lock = "evidence-session.lock";
 pub const check_interval = 60 * 60;
 const day_seconds = 24 * 60 * 60;
 
@@ -39,7 +41,14 @@ pub const Cache = struct {
             return err;
         };
         dir.close(io.system());
-        if (remove) try repo_dir.deleteTree(io.system(), directory);
+        if (!remove) return;
+        // Keep the cache while a live evidence session reads it. A later check evicts it.
+        const lock = repo_dir.createFile(io.system(), session_lock, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => return,
+            else => return err,
+        };
+        defer lock.close(io.system());
+        try repo_dir.deleteTree(io.system(), directory);
     }
 
     fn shouldEvict(self: Cache, dir: std.Io.Dir, now: i64) !bool {
