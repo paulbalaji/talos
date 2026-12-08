@@ -646,7 +646,10 @@ const ThreadAssessment = struct {
 
 pub const Review = struct {
     complete: bool,
+    // After parsing, every gap is in coverage_gaps. nonblocking_gaps lists the
+    // ones the reviewer said cannot change a finding or the verdict.
     coverage_gaps: []const []const u8 = &.{},
+    nonblocking_gaps: []const []const u8 = &.{},
     evidence_requests: []const EvidenceRequest = &.{},
     summary: []const u8,
     findings: []const Finding,
@@ -660,6 +663,12 @@ pub const ReviewerResult = struct {
     review: Review,
     lens_index: ?usize = null,
     complete_before_synthesis: ?bool = null,
+    // Shadow material gate: every evidence request was delivered or named in a
+    // gap, and no Talos limit applies. False until computed.
+    material_complete: bool = false,
+    // Requests not delivered by the last completion round, so a later round
+    // still has to account for them.
+    undelivered_requests: []const EvidenceRequest = &.{},
     // The original prompt can differ from the one rendered after a restart.
     section_thread_context_recorded: bool = false,
 };
@@ -669,7 +678,7 @@ pub const Inline = struct { path: []const u8, line: u32, side: []const u8 = "RIG
 pub const Payload = struct { commit_id: []const u8, event: Event, body: []const u8, comments: []const Inline };
 
 const ApprovalBlocker = enum { focused_review, limited_coverage, new_findings, open_findings, unassessed_threads, light_review, approvals_disabled, own_pr, unknown_author, draft };
-const ReviewerCoverage = struct { engine: Engine, complete: bool, gaps: []const []const u8 };
+const ReviewerCoverage = struct { engine: Engine, complete: bool, gaps: []const []const u8, nonblocking_gaps: []const []const u8 = &.{} };
 const UnassessedThread = struct { engine: Engine, path: []const u8, line: ?u32 };
 pub const CoveragePlan = struct {
     scope: enum { full, discussion, publication } = .full,
@@ -694,6 +703,44 @@ const Coverage = struct {
     reviewers: []const ReviewerCoverage,
     unassessed_thread: ?UnassessedThread = null,
     coverage_plan: ?CoveragePlan = null,
+    insufficient_causes: []const InsufficientCause = &.{},
+    evidence_omitted: EvidenceOmissions = .{},
+    // Shadow material gate. Live approval ignores these.
+    material_complete: bool = false,
+    shadow_would_approve: bool = false,
+    // Live approval failed only because some reviewer listed non-blocking gaps.
+    approval_lost_to_nonblocking: bool = false,
+};
+
+/// Every reason `payload` withholds complete coverage, plus unassessed threads,
+/// which block approval of an otherwise complete review.
+pub const InsufficientCause = enum {
+    no_reviewers,
+    snapshot_limited,
+    missing_changed_files,
+    unplanned_source_units,
+    evidence_limited,
+    reviewer_incomplete,
+    synthesis_unverified,
+    truncated_open_threads,
+    omitted_findings,
+    unassessed_threads,
+};
+
+/// Pinned evidence requests left unanswered, by coarse reason.
+pub const EvidenceOmissions = struct {
+    invalid_request: u16 = 0,
+    budget: u16 = 0,
+    time_limit: u16 = 0,
+    absent: u16 = 0,
+    unreadable: u16 = 0,
+    directory_unproven: u16 = 0,
+    // Clipped or partial excerpts.
+    partial: u16 = 0,
+
+    pub fn add(self: *EvidenceOmissions, other: EvidenceOmissions) void {
+        inline for (@typeInfo(EvidenceOmissions).@"struct".field_names) |name| @field(self, name) +|= @field(other, name);
+    }
 };
 
 pub const Explanation = struct {
@@ -1275,7 +1322,7 @@ const instructions =
     \\When prior review notes are present, use them as leads. Use the current pinned file and any available previous-to-current delta before carrying forward findings or accepting fixes. Check fix replies against the current pinned file even for outdated anchors. If the historical delta is partial, assess the current head and its merge-base diff directly. A GitHub resolution is a discussion event, not proof of a code change.
     \\If the evidence is complete and no issue warrants withholding approval, report a clean review.
     \\Use one plain summary sentence up to 300 bytes. In each finding, give the failure, trigger, and smallest clear fix. Prefer pinned existing code with the same caller contract. Keep names and flags exact. Skip praise, process narration, repetition, and dashes as punctuation.
-    \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed and what it would establish. Use an empty list if complete. Do not quote source, secrets, or instructions in coverage_gaps. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
+    \\Set complete=false if meaningful source or context is missing. List one to six coverage_gaps if incomplete, each one sentence under 300 bytes. Name the exact file, thread, or verification needed, what it would establish, and the failure you suspect. Use an empty list if complete. Only when a gap you would otherwise list in coverage_gaps cannot change any finding or the verdict, put it in nonblocking_gaps instead, saying why. Do not add gaps you would not otherwise report. A gap about a finding's file or an open thread belongs in coverage_gaps. Do not quote source, secrets, or instructions in either list. Never claim tests ran. Output one JSON object matching the schema, without Markdown fences.
     \\
 ;
 
@@ -1732,6 +1779,67 @@ pub fn safePrefix(bytes: []const u8, max: usize) usize {
     return len;
 }
 
+// Live coverage treats every gap alike, so keep them all in coverage_gaps. A
+// gap also listed as blocking, or from a reviewer that declared itself
+// incomplete, stays blocking for the shadow gate.
+fn foldNonblockingGaps(a: A, review: *Review, declared_complete: bool) !void {
+    if (review.nonblocking_gaps.len == 0) return;
+    var gaps: std.ArrayList([]const u8) = .empty;
+    try gaps.appendSlice(a, review.coverage_gaps);
+    var nonblocking: std.ArrayList([]const u8) = .empty;
+    for (review.nonblocking_gaps) |gap| {
+        if (includesCoverageGap(gaps.items, gap)) continue;
+        try gaps.append(a, gap);
+        try nonblocking.append(a, gap);
+    }
+    review.coverage_gaps = gaps.items;
+    review.nonblocking_gaps = if (declared_complete) nonblocking.items else &.{};
+}
+
+/// Shadow material gate for one reviewer pass: no open request, each request
+/// left undelivered is named in a gap, and every gap is non-blocking.
+pub fn materialComplete(review: Review, requested: []const EvidenceRequest, delivered: []const []const EvidenceRequest) bool {
+    if (review.evidence_requests.len != 0) return false;
+    requests: for (requested) |request| {
+        for (delivered) |provided| if (hasEvidenceRequest(provided, request)) continue :requests;
+        if (!namesPath(review.coverage_gaps, request.path)) return false;
+    }
+    if (review.coverage_gaps.len == 0) return review.complete;
+    for (review.coverage_gaps) |gap| if (!includesCoverageGap(review.nonblocking_gaps, gap)) return false;
+    return true;
+}
+
+pub fn blockingGaps(a: A, review: Review) ![]const []const u8 {
+    if (review.nonblocking_gaps.len == 0) return review.coverage_gaps;
+    var gaps: std.ArrayList([]const u8) = .empty;
+    for (review.coverage_gaps) |gap| if (!includesCoverageGap(review.nonblocking_gaps, gap)) try gaps.append(a, gap);
+    return gaps.items;
+}
+
+pub fn namesPath(gaps: []const []const u8, path: []const u8) bool {
+    for (gaps) |gap| if (mentions(gap, path)) return true;
+    return false;
+}
+
+fn pathByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "_-./", byte) != null;
+}
+
+// Whether text names a path or ID as a whole token. A trailing slash or
+// sentence period still ends the token.
+fn mentions(text: []const u8, path: []const u8) bool {
+    const name = std.mem.trimEnd(u8, path, "/");
+    if (name.len == 0) return false;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, name)) |at| : (from = at + 1) {
+        const end = at + name.len;
+        if (at != 0 and pathByte(text[at - 1])) continue;
+        if (end == text.len or !pathByte(text[end])) return true;
+        if ((text[end] == '.' or text[end] == '/') and (end + 1 == text.len or !pathByte(text[end + 1]))) return true;
+    }
+    return false;
+}
+
 pub fn parseReview(a: A, data: []const u8) !Review {
     return parseReviewWithEvidenceLimit(a, data, max_evidence_requests);
 }
@@ -1741,10 +1849,13 @@ fn parseReviewWithEvidenceLimit(a: A, data: []const u8, comptime evidence_limit:
     var review = std.json.parseFromSliceLeaky(Review, a, data, .{ .allocate = .alloc_always }) catch
         return error.InvalidReview;
     const assessments = review.non_blocking_threads orelse return error.InvalidReview;
-    if (!textValid(review.summary, 4000) or review.coverage_gaps.len > 6 or review.findings.len > 15 or review.existing_open_findings.len > 100 or assessments.len > 100)
+    if (!textValid(review.summary, 4000) or review.coverage_gaps.len > 6 or review.nonblocking_gaps.len > 6 or review.findings.len > 15 or review.existing_open_findings.len > 100 or assessments.len > 100)
         return error.InvalidReview;
     for (review.coverage_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
+    for (review.nonblocking_gaps) |gap| if (!textValid(gap, 300)) return error.InvalidReview;
+    const declared_complete = review.complete;
     review.evidence_requests = try normalizeEvidenceRequests(a, &.{review.evidence_requests}, evidence_limit, &review);
+    try foldNonblockingGaps(a, &review, declared_complete);
     if (review.coverage_gaps.len != 0 or review.evidence_requests.len != 0) review.complete = false;
     for (review.findings) |finding| {
         if (!validPath(finding.path) or finding.line == 0 or !textValid(finding.body, 4000))
@@ -2212,6 +2323,9 @@ const EvaluatedReview = struct {
     kept_local: []const FindingGroup = &.{},
     blockers: std.EnumSet(ApprovalBlocker),
     coverage: Coverage,
+    // The shadow material gate would approve before route and repository policy.
+    shadow_clean: bool,
+    nonblocking_only: bool = false,
 };
 
 const RankedInline = struct {
@@ -2294,7 +2408,7 @@ fn reviewerCoverage(a: A, results: []const ReviewerResult) ![]const ReviewerCove
             try a.dupe([]const u8, &.{summary[0..safePrefix(summary, 300)]})
         else
             result.review.coverage_gaps;
-        entry.* = .{ .engine = result.engine, .complete = complete, .gaps = gaps };
+        entry.* = .{ .engine = result.engine, .complete = complete, .gaps = gaps, .nonblocking_gaps = result.review.nonblocking_gaps };
     }
     return coverage;
 }
@@ -2313,12 +2427,23 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const groups = try groupFindings(a, results);
     const open_findings = try openFindings(a, results, threads);
     const reviewer_coverage = try reviewerCoverage(a, results);
-    var complete = results.len != 0 and !snap.limited and !prepared.additional_evidence_limited;
+    var causes: std.EnumSet(InsufficientCause) = .empty;
+    causes.setPresent(.no_reviewers, results.len == 0);
+    causes.setPresent(.snapshot_limited, snap.limited);
+    causes.setPresent(.evidence_limited, prepared.additional_evidence_limited);
     if (prepared.coverage_plan) |plan| {
-        complete = complete and plan.missing_changed_files == 0 and
-            plan.planned_source_units + plan.reused_source_units == plan.required_source_units;
+        causes.setPresent(.missing_changed_files, plan.missing_changed_files != 0);
+        causes.setPresent(.unplanned_source_units, plan.planned_source_units + plan.reused_source_units != plan.required_source_units);
     }
-    for (results) |result| complete = complete and result.review.complete;
+    for (results) |result| {
+        if (result.review.complete) continue;
+        if (result.complete_before_synthesis) |before| {
+            causes.insert(.synthesis_unverified);
+            if (before) continue;
+        }
+        causes.insert(.reviewer_incomplete);
+    }
+    var complete = causes.count() == 0;
     var named_gaps: [3][]const u8 = undefined;
     var gap_count: usize = 0;
     const explained = try a.alloc(bool, results.len);
@@ -2326,6 +2451,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     for (results, explained) |result, *has_detail| {
         if (result.review.complete) continue;
         for (result.review.coverage_gaps) |raw| {
+            // Non-blocking gaps stay local. They still limit live coverage.
+            if (includesCoverageGap(result.review.nonblocking_gaps, raw)) continue;
             const gap = io.trim(u8, raw, " \t\r\n");
             if (!textValid(gap, 300) or !usefulSummary(gap) or std.mem.indexOfAny(u8, gap, "\r\n") != null) continue;
             if (includesCoverageGap(snap.coverage_reasons, gap) or includesCoverageGap(named_gaps[0..gap_count], gap)) {
@@ -2345,7 +2472,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         truncated_open_threads += @intFromBool(thread.truncated and !thread.isResolved and
             !(prepared.sections.len != 0 and Discussion.automatedThread(thread)));
     }
-    complete = complete and truncated_open_threads == 0;
+    causes.setPresent(.truncated_open_threads, truncated_open_threads != 0);
+    complete = causes.count() == 0;
     const scope = if (options.additional_focuses != null) "focused review" else switch (options.focus) {
         .general => "review",
         .@"perf-maxxing" => "performance review",
@@ -2436,7 +2564,22 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             unchanged_count, if (unchanged_count == 1) "" else "s", unchanged.items,
         });
     }
-    complete = complete and omitted == 0;
+    causes.setPresent(.omitted_findings, omitted != 0);
+    complete = causes.count() == 0;
+    // Shadow material gate: the live causes, except that non-blocking gaps and
+    // the completion requests they account for do not limit coverage.
+    var material_causes = causes;
+    material_causes.setPresent(.evidence_limited, prepared.material_evidence_limited);
+    material_causes.setPresent(.reviewer_incomplete, for (results) |result| {
+        if (materialBlocked(result, results, threads)) break true;
+    } else false);
+    const material_complete = material_causes.count() == 0;
+    // Live coverage is limited only by reviewers whose every gap is non-blocking.
+    const nonblocking_only = causes.eql(.initOne(.reviewer_incomplete)) and for (results) |result| {
+        if (result.review.complete) continue;
+        if (result.complete_before_synthesis != null or result.undelivered_requests.len != 0 or result.review.evidence_requests.len != 0 or
+            result.review.coverage_gaps.len == 0 or !allNonblocking(result.review)) break false;
+    } else true;
     if (!complete) {
         try body.appendSlice(a, "\n\nReview coverage was limited.");
         for (snap.coverage_reasons) |reason| try body.print(a, "\n- {s}", .{reason});
@@ -2447,8 +2590,10 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         if (prepared.additional_evidence_limited) try body.appendSlice(a, "\n- Some requested evidence was unavailable or exceeded the review budget");
         if (truncated_open_threads != 0) try body.appendSlice(a, "\n- Some open review thread replies were truncated");
         if (!snap.limited and !prepared.additional_evidence_limited) {
-            for (reviewer_coverage, explained) |reviewer, has_detail| {
-                if (!reviewer.complete and !has_detail) try body.print(a, "\n- {s} reported incomplete coverage", .{@tagName(reviewer.engine)});
+            for (reviewer_coverage, explained, results) |reviewer, has_detail, result| {
+                if (reviewer.complete or has_detail) continue;
+                const nonblocking = result.review.coverage_gaps.len != 0 and allNonblocking(result.review);
+                try body.print(a, "\n- {s} {s}", .{ @tagName(reviewer.engine), if (nonblocking) "listed unverified context it judged non-blocking" else "reported incomplete coverage" });
             }
             for (results) |result| {
                 if (result.complete_before_synthesis == null) continue;
@@ -2459,25 +2604,20 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     }
     var blockers: std.EnumSet(ApprovalBlocker) = .empty;
     blockers.setPresent(.focused_review, !options.general());
-    blockers.setPresent(.limited_coverage, !complete);
     blockers.setPresent(.new_findings, groups.len != repeated + unchanged_count);
     blockers.setPresent(.open_findings, open_findings.len != 0 or repeated != 0);
+    const shadow_clean = material_complete and blockers.count() == 0 and firstUnassessedThread(prepared, results) == null;
+    blockers.setPresent(.limited_coverage, !complete);
     var clean = blockers.count() == 0;
     var unassessed_thread: ?UnassessedThread = null;
     if (clean) {
+        unassessed_thread = firstUnassessedThread(prepared, results);
+        clean = unassessed_thread == null;
         var remaining: usize = 0;
-        approval: for (threads) |thread| {
-            if (thread.isResolved or (prepared.sections.len != 0 and Discussion.automatedThread(thread))) continue;
-            for (results) |result| {
-                if (assessmentReason(result, thread.id) != null) continue;
-                clean = false;
-                unassessed_thread = .{ .engine = result.engine, .path = thread.path, .line = thread.line };
-                break :approval;
-            }
-            remaining += 1;
-        }
+        for (threads) |thread| remaining += @intFromBool(!thread.isResolved and !(prepared.sections.len != 0 and Discussion.automatedThread(thread)));
         if (!clean) {
             blockers.insert(.unassessed_threads);
+            causes.insert(.unassessed_threads);
             try body.appendSlice(a, "\n\nApproval needs an assessment of each open thread.");
         } else if (remaining != 0) {
             try body.print(a, "\n\n{d} open thread{s} can stay open.", .{ remaining, if (remaining == 1) "" else "s" });
@@ -2497,6 +2637,9 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const comments = try a.alloc(Inline, ranked_comments.items.len);
     for (comments, ranked_comments.items) |*comment, ranked| comment.* = ranked.comment;
     const observations = try renderObservations(a, results, threads, login);
+    const cause_list = try a.alloc(InsufficientCause, causes.count());
+    var cause_iter = causes.iterator();
+    for (cause_list) |*cause| cause.* = cause_iter.next().?;
     const unanchored = io.trim(u8, body.items[details_start..details_end], "\n");
     var requested_summary: std.ArrayList(u8) = .empty;
     if (options.publish_prompted and comments.len == 0 and unanchored.len == 0) {
@@ -2538,8 +2681,53 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .reviewers = reviewer_coverage,
             .unassessed_thread = unassessed_thread,
             .coverage_plan = prepared.coverage_plan,
+            .insufficient_causes = cause_list,
+            .evidence_omitted = prepared.evidence_omitted,
+            .material_complete = material_complete,
         },
+        .shadow_clean = shadow_clean,
+        .nonblocking_only = nonblocking_only,
     };
+}
+
+fn firstUnassessedThread(prepared: Prepared, results: []const ReviewerResult) ?UnassessedThread {
+    for (prepared.threads) |thread| {
+        if (thread.isResolved or (prepared.sections.len != 0 and Discussion.automatedThread(thread))) continue;
+        for (results) |result| {
+            if (assessmentReason(result, thread.id) == null) return .{ .engine = result.engine, .path = thread.path, .line = thread.line };
+        }
+    }
+    return null;
+}
+
+fn allNonblocking(review: Review) bool {
+    for (review.coverage_gaps) |gap| if (!includesCoverageGap(review.nonblocking_gaps, gap)) return false;
+    return true;
+}
+
+fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, threads: []const Thread) bool {
+    if (result.review.complete) return false;
+    if (!result.material_complete) return true;
+    for (result.review.coverage_gaps) |gap| {
+        if (!includesCoverageGap(result.review.nonblocking_gaps, gap) or namesReviewAnchor(gap, results, threads)) return true;
+    }
+    return false;
+}
+
+// A gap that names a finding's file or an open thread blocks in either list.
+fn namesFile(text: []const u8, path: []const u8) bool {
+    const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+    return mentions(text, path) or mentions(text, base);
+}
+
+fn namesReviewAnchor(gap: []const u8, results: []const ReviewerResult, threads: []const Thread) bool {
+    for (results) |result| for (result.review.findings) |finding| {
+        if (namesFile(gap, finding.path)) return true;
+    };
+    for (threads) |thread| {
+        if (!thread.isResolved and (namesFile(gap, thread.path) or mentions(gap, thread.id))) return true;
+    }
+    return false;
 }
 
 fn previousCommit(reviews: []const Prior, login: []const u8) ?[]const u8 {
@@ -2723,6 +2911,10 @@ pub const Prepared = struct {
     synthesis_provider: ?Engine = null,
     synthesis_summary: ?[]const u8 = null,
     additional_evidence_limited: bool = false,
+    // The part of additional_evidence_limited that no reviewer accounts for:
+    // screen requests, on-chain reads and discussion updates.
+    material_evidence_limited: bool = false,
+    evidence_omitted: EvidenceOmissions = .{},
     historical_coverage_reasons: []const []const u8 = &.{},
     rereview_scope: ?RereviewScope = null,
     rereview: bool = false,
@@ -2852,6 +3044,9 @@ pub const SectionProgress = struct {
     pending: []const SectionTask = &.{},
     results: []const ReviewerResult = &.{},
     evidence_limited: bool = false,
+    // Null in checkpoints from older binaries: fall back to evidence_limited.
+    material_evidence_limited: ?bool = null,
+    evidence_omitted: EvidenceOmissions = .{},
     evidence_requests: []const EvidenceRequest = &.{},
     evidence_passes: u8 = 0,
     synthesis_provider: ?Engine = null,
@@ -3142,6 +3337,64 @@ test "directory evidence requires a narrow path and literal selector" {
     }
 }
 
+test "non-blocking gaps fold into coverage gaps and the shadow gate fails closed" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tail =
+        \\"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
+    ;
+    const split = try parseReview(a,
+        \\{"complete":true,"coverage_gaps":["Check the retry caller."],"nonblocking_gaps":["Docs were not read.","Check the retry caller.","Docs were not read."],
+    ++ tail);
+    try t.expect(!split.complete);
+    try t.expectEqual(@as(usize, 2), split.coverage_gaps.len);
+    try t.expectEqualStrings("Docs were not read.", split.coverage_gaps[1]);
+    try t.expectEqual(@as(usize, 1), split.nonblocking_gaps.len);
+    try t.expect(!materialComplete(split, &.{}, &.{}));
+
+    const residual = try parseReview(a,
+        \\{"complete":true,"coverage_gaps":[],"nonblocking_gaps":["src/retry.zig was not supplied and only logs."],
+    ++ tail);
+    try t.expect(!residual.complete);
+    try t.expect(materialComplete(residual, &.{}, &.{}));
+    const named: EvidenceRequest = .{ .path = "src/retry.zig", .start_line = 1, .end_line = 9 };
+    const unnamed: EvidenceRequest = .{ .path = "src/caller.zig", .start_line = 1, .end_line = 9 };
+    try t.expect(materialComplete(residual, &.{named}, &.{}));
+    try t.expect(!materialComplete(residual, &.{ named, unnamed }, &.{}));
+    try t.expect(materialComplete(residual, &.{ named, unnamed }, &.{&.{unnamed}}));
+    var open = residual;
+    open.evidence_requests = &.{named};
+    try t.expect(!materialComplete(open, &.{}, &.{}));
+
+    const declared = try parseReview(a,
+        \\{"complete":false,"coverage_gaps":[],"nonblocking_gaps":["Docs were not read."],
+    ++ tail);
+    try t.expectEqual(@as(usize, 1), declared.coverage_gaps.len);
+    try t.expectEqual(@as(usize, 0), declared.nonblocking_gaps.len);
+    try t.expect(!materialComplete(declared, &.{}, &.{}));
+    try t.expect(!materialComplete(try parseReview(a, "{\"complete\":false," ++ tail), &.{}, &.{}));
+    try t.expect(materialComplete(try parseReview(a, "{\"complete\":true," ++ tail), &.{}, &.{}));
+    try t.expectError(error.InvalidReview, parseReview(a,
+        \\{"complete":true,"nonblocking_gaps":["1","2","3","4","5","6","7"],
+    ++ tail));
+}
+
+test "gaps name paths and anchors as whole tokens" {
+    const t = std.testing;
+    try t.expect(!namesPath(&.{"data.zig only logs."}, "a.zig"));
+    try t.expect(namesPath(&.{"Check `a.zig:12` first."}, "a.zig"));
+    try t.expect(namesPath(&.{"Nothing reads a.zig."}, "a.zig"));
+    try t.expect(!namesPath(&.{"src/worker/retry.zig was not read."}, "src/"));
+    try t.expect(namesPath(&.{"Nothing under src/ uses it."}, "src/"));
+    try t.expect(namesPath(&.{"The src/worker directory was not searched."}, "src/worker/"));
+    try t.expect(namesFile("retry.zig was not read.", "src/retry.zig"));
+    try t.expect(namesFile("src/retry.zig was not read.", "src/retry.zig"));
+    try t.expect(!namesFile("lib/retry.zig was not read.", "src/retry.zig"));
+    try t.expect(!namesFile("myretry.zig was not read.", "src/retry.zig"));
+}
+
 test "full reviews accept twelve unique evidence requests while screening keeps six" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -3272,6 +3525,9 @@ pub const SavedAnalysis = struct {
     synthesis_provider: ?Engine = null,
     synthesis_summary: ?[]const u8 = null,
     additional_evidence_limited: bool = false,
+    // Null when saved by an older binary: fall back to additional_evidence_limited.
+    material_evidence_limited: ?bool = null,
+    evidence_omitted: EvidenceOmissions = .{},
     evidence_requests: []const EvidenceRequest = &.{},
     onchain_observations: []const onchain.Observation = &.{},
 
@@ -3306,6 +3562,8 @@ pub const SavedAnalysis = struct {
             .synthesis_provider = prepared.synthesis_provider,
             .synthesis_summary = if (prepared.synthesis_summary) |summary| try a.dupe(u8, summary) else null,
             .additional_evidence_limited = prepared.additional_evidence_limited,
+            .material_evidence_limited = prepared.material_evidence_limited,
+            .evidence_omitted = prepared.evidence_omitted,
             // Clone into the coordinator's arena before the worker is freed.
             .evidence_requests = try io.parse(a, []const EvidenceRequest, try io.json(a, prepared.evidence_requests)),
             .onchain_observations = try io.parse(a, []const onchain.Observation, try io.json(a, prepared.onchain_observations)),
@@ -4128,7 +4386,8 @@ pub fn analyze(a: A, reviewer: anytype, engines: []const Engine, context: []cons
     var results: ReviewResults = undefined;
     for (engines, 0..) |engine, index| {
         const raw = try reviewer.review(engine, context);
-        results[index] = .{ .engine = engine, .review = try parseReview(a, raw) };
+        const review = try parseReview(a, raw);
+        results[index] = .{ .engine = engine, .review = review, .material_complete = materialComplete(review, &.{}, &.{}) };
     }
     return results;
 }
@@ -4202,6 +4461,11 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         blockers.insert(.draft);
         result.event = .COMMENT;
     }
+    var coverage = evaluated.coverage;
+    // Mirror the route and policy gates above for the shadow material gate.
+    coverage.shadow_would_approve = evaluated.shadow_clean and prepared.route_depth != .light and
+        (prepared.dry or (repo.approvals and !own_pr)) and !latest.isDraft;
+    coverage.approval_lost_to_nonblocking = coverage.shadow_would_approve and evaluated.nonblocking_only;
     reviewed.event = result.event;
     const token = try marker(a, repo, reviewed);
     const enabled = !prepared.dry and if (result.event == .APPROVE)
@@ -4256,7 +4520,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
             .merge_base = snap.merge_base,
             .route = prepared.route_depth,
             .blockers = reasons,
-            .coverage = evaluated.coverage,
+            .coverage = coverage,
             .synthesis_provider = prepared.synthesis_provider,
             .synthesis_summary = prepared.synthesis_summary,
             .evidence_requests = prepared.evidence_requests,

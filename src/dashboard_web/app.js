@@ -1101,7 +1101,8 @@ function renderCoverage(coverage, blockers) {
     gaps.push(phrase([humanize(thread.engine), "Unassessed thread", thread.path && `${thread.path}${thread.line ? `:${thread.line}` : ""}`]));
   }
   for (const provider of list(coverage.reviewers)) {
-    for (const gap of list(provider.gaps)) gaps.push(phrase([humanize(provider.engine), gap]));
+    const nonblocking = new Set(list(provider.nonblocking_gaps));
+    for (const gap of list(provider.gaps)) gaps.push(phrase([humanize(provider.engine), nonblocking.has(gap) && "Non-blocking", gap]));
   }
   if (gaps.length) {
     const entries = element("ul", "coverage-list");
@@ -1112,6 +1113,7 @@ function renderCoverage(coverage, blockers) {
     section.append(element("p", "detail-meta", `Earlier comparison · ${reason}`));
   }
   if (blockers.length) section.append(element("p", "chart-guide", `Approval blockers · ${blockers.map(humanize).join(", ")}`));
+  if (!coverage.complete && coverage.shadow_would_approve) section.append(element("p", "chart-guide", "Shadow material gate · would approve"));
   return section;
 }
 

@@ -352,6 +352,7 @@ test "a multi-review result shows named coverage gaps once and saves reviewer de
     try t.expectEqual(.COMMENT, preview.event);
     try t.expect(!detail.coverage.complete);
     try t.expectEqualSlices(std.meta.Child(@FieldType(core.Explanation, "blockers")), &.{.limited_coverage}, detail.blockers);
+    try t.expectEqualSlices(core.InsufficientCause, &.{.reviewer_incomplete}, detail.coverage.insufficient_causes);
     try t.expect(!detail.coverage.reviewers[0].complete);
     try t.expectEqual(core.Engine.claude, detail.coverage.reviewers[1].engine);
     try t.expectEqualStrings("The pinned RPC read does not include the ProxyAdmin owner.", detail.coverage.reviewers[1].gaps[0]);
@@ -365,8 +366,145 @@ test "a multi-review result shows named coverage gaps once and saves reviewer de
     })).?;
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, with_budget_limit.body, "The pinned RPC read does not include the ProxyAdmin owner."));
     try t.expect(std.mem.indexOf(u8, with_budget_limit.body, "Some requested evidence was unavailable or exceeded the review budget") != null);
+    try t.expectEqualSlices(core.InsufficientCause, &.{ .evidence_limited, .reviewer_incomplete }, with_budget_limit.explanation.?.coverage.insufficient_causes);
     try t.expect(fake.saved_result == null);
     try t.expectEqual(@as(usize, 0), fake.posts);
+}
+
+test "moving gaps between lists leaves the live verdict unchanged and keeps non-blocking gaps local" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configured = repo;
+    configured.approvals = true;
+    var fake: Fake = .{ .a = a, .result = clean };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const prepared = (try core.prepare(a, &fake, configured, &job, .scheduled)).?;
+    const tail =
+        \\"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[]}
+    ;
+    const both = "\"The ProxyAdmin owner on chain was not read.\",\"The README example was not checked.\"";
+    const cases = [_]struct { output: []const u8, shadow: bool, public: bool }{
+        .{ .output = "{\"complete\":false,\"coverage_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false, .public = true },
+        .{ .output = "{\"complete\":true,\"coverage_gaps\":[\"The ProxyAdmin owner on chain was not read.\"],\"nonblocking_gaps\":[\"The README example was not checked.\"]," ++ tail, .shadow = false, .public = false },
+        .{ .output = "{\"complete\":true,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = true, .public = false },
+        .{ .output = "{\"complete\":false,\"nonblocking_gaps\":[" ++ both ++ "]," ++ tail, .shadow = false, .public = true },
+    };
+    var live: ?core.Result = null;
+    for (cases) |case| {
+        const review = try core.parseReview(a, case.output);
+        job = .{ .number = fixture_pull.number, .head = head };
+        const result = (try core.finish(a, &fake, configured, &job, prepared, &.{
+            .{ .engine = .codex, .review = review, .material_complete = core.materialComplete(review, &.{}, &.{}) },
+        })).?;
+        const detail = result.explanation.?;
+        try t.expectEqual(case.shadow, detail.coverage.material_complete);
+        try t.expectEqual(case.shadow, detail.coverage.shadow_would_approve);
+        try t.expectEqual(@as(usize, 2), detail.coverage.reviewers[0].gaps.len);
+        try t.expectEqual(case.public, std.mem.indexOf(u8, result.body, "README example") != null);
+        try t.expectEqual(case.shadow, detail.coverage.approval_lost_to_nonblocking);
+        try t.expectEqual(case.shadow, std.mem.indexOf(u8, result.body, "codex listed unverified context it judged non-blocking") != null);
+        const first = live orelse {
+            live = result;
+            continue;
+        };
+        try t.expectEqual(first.event, result.event);
+        try t.expectEqualSlices(std.meta.Child(@FieldType(core.Explanation, "blockers")), first.explanation.?.blockers, detail.blockers);
+        try t.expectEqualSlices(core.InsufficientCause, first.explanation.?.coverage.insufficient_causes, detail.coverage.insufficient_causes);
+        for (first.explanation.?.coverage.reviewers[0].gaps, detail.coverage.reviewers[0].gaps) |expected, gap| try t.expectEqualStrings(expected, gap);
+    }
+    try t.expectEqual(.COMMENT, live.?.event);
+
+    // A complete review is always material-complete, flag or not.
+    job = .{ .number = fixture_pull.number, .head = head };
+    const approved = (try core.finish(a, &fake, configured, &job, prepared, &.{
+        .{ .engine = .codex, .review = try core.parseReview(a, clean) },
+    })).?;
+    try t.expectEqual(.APPROVE, approved.event);
+    try t.expect(approved.explanation.?.coverage.material_complete and approved.explanation.?.coverage.shadow_would_approve);
+    try t.expect(!approved.explanation.?.coverage.approval_lost_to_nonblocking);
+}
+
+test "a non-blocking gap on a finding file or open thread still blocks the shadow gate" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configured = repo;
+    configured.approvals = true;
+    const reviewed_thread = try core.parseReview(a, assessed);
+    const flagged = try core.parseReview(a, finding);
+    const cases = [_]struct { gap: []const u8, thread: bool, material: bool }{
+        .{ .gap = "The README example was not checked.", .thread = false, .material = true },
+        .{ .gap = "Callers of src/watch.rs were not read.", .thread = false, .material = false },
+        .{ .gap = "Callers of watch.rs were not read.", .thread = false, .material = false },
+        .{ .gap = "The stopwatch.rs helper was not read.", .thread = false, .material = true },
+        .{ .gap = "The README example was not checked.", .thread = true, .material = true },
+        .{ .gap = "The reply on thread-1 was not verified.", .thread = true, .material = false },
+    };
+    for (cases) |case| {
+        var review = if (case.thread) reviewed_thread else flagged;
+        review.complete = false;
+        review.coverage_gaps = &.{case.gap};
+        review.nonblocking_gaps = &.{case.gap};
+        var fake: Fake = .{ .a = a, .result = clean, .discussion = if (case.thread) &.{open_nit} else &.{} };
+        var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+        const prepared = (try core.prepare(a, &fake, configured, &job, .{ .preview = .{} })).?;
+        const detail = (try core.finish(a, &fake, configured, &job, prepared, &.{
+            .{ .engine = .codex, .review = review, .material_complete = true },
+        })).?.explanation.?;
+        try t.expect(!detail.coverage.complete);
+        try t.expectEqual(case.material, detail.coverage.material_complete);
+        try t.expectEqual(case.material and case.thread, detail.coverage.shadow_would_approve);
+    }
+}
+
+test "insufficient evidence records each cause" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configured = repo;
+    configured.approvals = true;
+    const reviewed: core.ReviewerResult = .{ .engine = .codex, .review = try core.parseReview(a, clean) };
+    var incomplete = reviewed;
+    incomplete.review.complete = false;
+    var unverified = incomplete;
+    unverified.complete_before_synthesis = true;
+    var oversized = reviewed;
+    oversized.review.findings = &.{.{ .severity = .P2, .path = "src/other.rs", .line = 3, .body = io.repeat("x", 61 * 1024) }};
+    var truncated = open_nit;
+    truncated.truncated = true;
+    for (std.enums.values(core.InsufficientCause)) |cause| {
+        var fake: Fake = .{ .a = a, .result = clean, .discussion = switch (cause) {
+            .truncated_open_threads => &.{truncated},
+            .unassessed_threads => &.{open_nit},
+            else => &.{},
+        } };
+        var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+        var prepared = (try core.prepare(a, &fake, configured, &job, .{ .preview = .{} })).?;
+        var results: []const core.ReviewerResult = &.{reviewed};
+        switch (cause) {
+            .no_reviewers => results = &.{},
+            .snapshot_limited => prepared.snap.limited = true,
+            .missing_changed_files, .unplanned_source_units => prepared.coverage_plan = .{
+                .required_source_units = 2,
+                .planned_source_units = if (cause == .unplanned_source_units) 1 else 2,
+                .planned_sections = 1,
+                .open_human_threads = 0,
+                .missing_changed_files = @intFromBool(cause == .missing_changed_files),
+            },
+            .evidence_limited => prepared.additional_evidence_limited = true,
+            .reviewer_incomplete => results = &.{incomplete},
+            .synthesis_unverified => results = &.{unverified},
+            .omitted_findings => results = &.{oversized},
+            .truncated_open_threads, .unassessed_threads => {},
+        }
+        const detail = (try core.finish(a, &fake, configured, &job, prepared, results)).?.explanation.?;
+        try t.expectEqualSlices(core.InsufficientCause, &.{cause}, detail.coverage.insufficient_causes);
+        try t.expectEqual(cause == .unassessed_threads, detail.coverage.complete);
+        // Only request delivery limits are left to the reviewers' accounting.
+        try t.expectEqual(cause == .evidence_limited or cause == .unassessed_threads, detail.coverage.material_complete);
+        try t.expectEqual(cause == .evidence_limited, detail.coverage.shadow_would_approve);
+    }
 }
 
 test "persisted findings and pending receipt anchors outlive a review worker" {
@@ -511,7 +649,7 @@ test "nearby test source is dropped before the previous review delta" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const required = "Required diff.\n" ++ io.repeat("x", 82 * 1024);
+    const required = "Required diff.\n" ++ io.repeat("x", 81 * 1024);
     const optional = "\nNearby test excerpt.\n" ++ io.repeat("y", 7 * 1024);
     const prior: core.Prior = .{ .id = 10, .state = "COMMENTED", .commit_id = changed, .user = .{ .login = repo.login }, .body = null };
     var fake: Fake = .{
@@ -1289,7 +1427,7 @@ test "resumed source sections keep the open thread scope of the reviewer respons
     const a = arena.allocator();
     const header = "diff --git a/watch.rs b/watch.rs\n--- a/watch.rs\n+++ b/watch.rs\n";
     const first = "@@ -1 +1 @@\n+" ++ io.repeat("a", 22_000) ++ "\n";
-    const last = "@@ -20 +20 @@\n+" ++ io.repeat("b", 76_000) ++ "\n";
+    const last = "@@ -20 +20 @@\n+" ++ io.repeat("b", 75_592) ++ "\n";
     const prefix = "Merge-base diff:\n";
     const initial = prefix ++ header ++ first;
     var transcript: [15]core.Reply = @splat(.{ .author = .{ .login = "other" }, .body = io.repeat("p", 2300), .url = "r" });

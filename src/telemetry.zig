@@ -72,7 +72,17 @@ pub const Verdict = struct {
     disposition: ?core.PublicationDisposition = null,
     github_review_id: ?u64 = null,
     complete: bool,
+    insufficient_causes: []const core.InsufficientCause = &.{},
+    evidence_omitted: core.EvidenceOmissions = .{},
+    // Shadow material gate. The gap texts stay on the saved explanation.
+    shadow_material_complete: bool = false,
+    shadow_would_approve: bool = false,
+    approval_lost_to_nonblocking: bool = false,
+    reviewer_gaps: []const ReviewerGaps = &.{},
 };
+
+/// All gaps a reviewer listed, blocking or not, and how many were non-blocking.
+pub const ReviewerGaps = struct { engine: core.Engine, gaps: usize, nonblocking: usize = 0 };
 
 pub const Recorder = struct {
     dir: std.Io.Dir,
@@ -339,4 +349,55 @@ test "verdicts are durable separately from provider starts" {
     const verdicts = try readVerdicts(a, scratch.dir, .{ .since = sample.at, .now = sample.at, .pull = .{ .repo = sample.scope.repo, .number = sample.scope.pr } });
     try t.expectEqual(@as(usize, 1), verdicts.len);
     try t.expectEqual(@as(?u64, 81), verdicts[0].github_review_id);
+}
+
+test "verdicts with shadow gate fields parse across a rollback in both directions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before =
+        \\{"at":1,"repo":"example/repo","pr":7,"head":"aaaa","route":"regular","event":"COMMENT","publication":"local","disposition":"insufficient_evidence","complete":false}
+    ;
+    const upgraded = try io.parse(a, Verdict, before);
+    try t.expectEqual(@as(usize, 0), upgraded.insufficient_causes.len);
+    try t.expectEqual(core.EvidenceOmissions{}, upgraded.evidence_omitted);
+    try t.expect(!upgraded.shadow_material_complete and !upgraded.shadow_would_approve);
+    try t.expectEqual(@as(usize, 0), upgraded.reviewer_gaps.len);
+
+    // The Verdict shape before this change.
+    const Previous = struct {
+        at: i64,
+        repo: []const u8,
+        pr: u32,
+        head: []const u8,
+        title: []const u8 = "",
+        review_id: ?[]const u8 = null,
+        route: routing.Depth,
+        event: core.Event,
+        publication: enum { local, verified },
+        disposition: ?core.PublicationDisposition = null,
+        github_review_id: ?u64 = null,
+        complete: bool,
+    };
+    var current = upgraded;
+    current.insufficient_causes = &.{ .evidence_limited, .reviewer_incomplete };
+    current.evidence_omitted = .{ .budget = 2 };
+    current.shadow_material_complete = true;
+    current.shadow_would_approve = true;
+    current.approval_lost_to_nonblocking = true;
+    current.reviewer_gaps = &.{.{ .engine = .codex, .gaps = 2, .nonblocking = 1 }};
+    const written = try std.json.Stringify.valueAlloc(a, current, .{ .emit_null_optional_fields = false });
+    const rolled_back = try io.parse(a, Previous, written);
+    try t.expectEqual(core.PublicationDisposition.insufficient_evidence, rolled_back.disposition.?);
+    try t.expect(!rolled_back.complete);
+    try t.expectEqualDeep(current, try io.parse(a, Verdict, written));
+
+    // Checkpoints from an older binary carry no shadow state and fail closed.
+    const result = try io.parse(a, core.ReviewerResult,
+        \\{"engine":"codex","review":{"complete":false,"coverage_gaps":["Need the caller."],"summary":"","findings":[],"existing_open_findings":[]}}
+    );
+    try t.expect(!result.material_complete);
+    try t.expectEqual(@as(usize, 0), result.review.nonblocking_gaps.len);
+    try t.expectEqual(@as(?bool, null), (try io.parse(a, core.SectionProgress, "{\"evidence_limited\":true}")).material_evidence_limited);
 }

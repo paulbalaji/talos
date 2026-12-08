@@ -73,6 +73,7 @@ pub const Supplement = struct {
     coverage_reasons: []const []const u8 = &.{},
     excerpts: []const EvidenceExcerpt = &.{},
     omissions: []const u8 = "",
+    omitted: core.EvidenceOmissions = .{},
 };
 
 const diff_flags = [_][]const u8{
@@ -1275,6 +1276,7 @@ pub const Git = struct {
         var requests_incomplete = requests.len > max_requests;
         var excerpts: std.ArrayList(EvidenceExcerpt) = .empty;
         var omissions: std.ArrayList(u8) = .empty;
+        var omitted: core.EvidenceOmissions = .{};
         const bounded = requests[0..@min(requests.len, max_requests)];
         var order: [max_requests]usize = undefined;
         var exact: usize = 0;
@@ -1412,11 +1414,13 @@ pub const Git = struct {
                     continue;
                 };
                 try omissions.print(a, "Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(reason) });
+                countOmission(&omitted, reason);
                 requests_incomplete = true;
             }
         }
         if (requests.len > max_requests) {
             try omissions.appendSlice(a, "Remaining evidence requests omitted (request budget).\n");
+            omitted.budget +|= std.math.lossyCast(u16, requests.len - max_requests);
         }
         try evidence.appendSlice(a, omissions.items);
         if (requests_incomplete) try coverage.append(a, "Some requested pinned source excerpts were omitted or clipped.");
@@ -1426,6 +1430,7 @@ pub const Git = struct {
             .coverage_reasons = coverage.items,
             .excerpts = excerpts.items,
             .omissions = omissions.items,
+            .omitted = omitted,
         };
     }
 
@@ -2191,6 +2196,18 @@ fn excerptOmission(err: anyerror) []const u8 {
     };
 }
 
+fn countOmission(omitted: *core.EvidenceOmissions, err: anyerror) void {
+    const bucket = switch (err) {
+        error.DisallowedExcerptPath, error.InvalidExcerptRange, error.InvalidDirectoryLiteral => &omitted.invalid_request,
+        error.ExcerptBudget, error.DirectorySourceBudget => &omitted.budget,
+        error.ExactSourceTimeout, error.SubprocessOutputLimit, error.SubprocessTimeout => &omitted.time_limit,
+        error.ExcerptMissing, error.ExcerptPastEnd, error.ExcerptAnchorMissing, error.ExcerptLiteralAbsent, error.DirectoryAnchorMissing => &omitted.absent,
+        error.DirectoryAbsenceUnproven, error.DirectorySearchIncomplete => &omitted.directory_unproven,
+        else => &omitted.unreadable,
+    };
+    bucket.* +|= 1;
+}
+
 const BlobHeader = struct { oid: []const u8, size: usize, is_blob: bool };
 
 fn missingObject(line: []const u8, oid: []const u8) bool {
@@ -2844,6 +2861,7 @@ test "supplement selectors share bounded pinned blob reads" {
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, empty.omissions, "range starts after the end of the file"));
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty.omissions, "file exceeds the size limit"));
     try t.expect(std.mem.indexOf(u8, empty.omissions, "path absent at the pinned head") == null);
+    try t.expectEqual(core.EvidenceOmissions{ .absent = 2, .unreadable = 2 }, empty.omitted);
     const empty_trace = try io.readFile(tmp.dir, a, "lockfile-trace", 64 * 1024);
     try t.expectEqual(@as(usize, 3), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git ls-tree"));
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, empty_trace[exact_trace.len..], "built-in: git cat-file -s"));
