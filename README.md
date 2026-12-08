@@ -317,7 +317,7 @@ The state directory is `~/.local/state/talos`. The private `talos.sqlite3` datab
 
 One coordinator collects pinned source, updates state, and handles GitHub publication. It can refill idle review slots during a running batch, with up to three concurrent PRs per repo across five repos and three concurrent calls per provider. Independently pinned native stack members can collect source evidence in parallel. Publication waits for required ancestor review decisions and reassesses changed ancestor evidence. Valid review and screening responses are recoverable for seven days when the review generation and model input match exactly. Temporary reviewer directories are cleaned on completion and recovered on startup under the provider batch lock.
 
-Ordinary reviewer calls have a 15-minute timeout. Full calls in all-model reviews can run for up to 30 minutes per provider call.
+Ordinary reviewer calls have a 15-minute timeout. Full calls in all-model reviews can run for up to 30 minutes per provider call. On macOS, these limits count only time the Mac is awake.
 
 Talos rotates `launchd.log` on the next tick after a UTC day boundary or when it reaches 1 MiB. It keeps up to 30 days and 10 MiB across the active log and its archives, with newer diagnostics taking priority. The scheduler also reports the last 12 errors per repo through `talos status`. Log retention only applies to scheduler diagnostics.
 
