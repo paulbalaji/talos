@@ -2723,10 +2723,10 @@ test "evidence tools off leaves repository payloads and review fingerprints as t
     try t.expectEqualStrings(section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, repo, prepared)).source, .lower));
 
     var enabled = repo;
-    enabled.evidence_tools = .claude;
+    enabled.evidence_tools = .on;
     try t.expect(!std.mem.eql(u8, analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, enabled, prepared), .lower)));
     try t.expect(!std.mem.eql(u8, section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, enabled, prepared)).source, .lower)));
     const stored = try io.parse(a, core.Repo, try io.json(a, enabled));
-    try t.expectEqual(core.EvidenceTools.claude, stored.evidence_tools);
+    try t.expectEqual(core.EvidenceTools.on, stored.evidence_tools);
     try t.expectEqual(core.EvidenceTools.off, (try io.parse(a, core.Repo, try io.json(a, repo))).evidence_tools);
 }

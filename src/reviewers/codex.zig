@@ -1,4 +1,5 @@
 const std = @import("std");
+const evidence = @import("../evidence_mcp.zig");
 const io = @import("../io.zig");
 const shared = @import("shared.zig");
 const telemetry = @import("../telemetry.zig");
@@ -6,15 +7,23 @@ const telemetry = @import("../telemetry.zig");
 pub const auth_env = [_][]const u8{ "CODEX_HOME", "OPENAI_API_KEY" };
 pub const failure = error.CodexFailed;
 pub const default_model = "gpt-6.2-sol";
+pub const tool_env = [_][2][]const u8{};
+const server = "mcp_servers." ++ evidence.server_name ++ ".";
 
 pub fn configureEnv(_: *std.process.Environ.Map, _: shared.Profile) !void {}
 
 pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8) !shared.Invocation {
+    return prepareWith(cmd, bin, profile, prompt, schema, null);
+}
+
+/// Full review passes can add the Talos source tools. The shell stays disabled.
+pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8, tools: ?*const evidence.Session) !shared.Invocation {
+    const session = evidence.active(tools, schema);
     cmd.dir.deleteFile(io.system(), "result.json") catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
-    try io.write(cmd.dir, "schema.json", schema);
+    try io.write(cmd.dir, "schema.json", if (session != null) try evidence.toolSchema(cmd.a, schema) else schema);
     var args: std.ArrayList([]const u8) = .empty;
     try args.appendSlice(cmd.a, &.{
         bin,                                "exec",                  "--ignore-user-config",     "--ignore-rules",
@@ -34,8 +43,59 @@ pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt
         const setting = try io.fmt(cmd.a, "model_reasoning_effort=\"{s}\"", .{@tagName(profile.effort)});
         try args.appendSlice(cmd.a, &.{ "-c", setting });
     }
+    if (session) |active| {
+        var enabled: std.ArrayList([]const u8) = .empty;
+        try enabled.appendSlice(cmd.a, &evidence.tool_names);
+        try args.appendSlice(cmd.a, &.{
+            "-c", try io.fmt(cmd.a, server ++ "command={s}", .{try io.json(cmd.a, evidence.server_command)}),
+            "-c", try io.fmt(cmd.a, server ++ "args={s}", .{try io.json(cmd.a, try active.serverArgs(cmd.a))}),
+            "-c", try io.fmt(cmd.a, server ++ "enabled_tools={s}", .{try io.json(cmd.a, enabled.items)}),
+            "-c", server ++ "default_tools_approval_mode=\"approve\"",
+        });
+    }
     try args.append(cmd.a, "-");
-    return .{ .args = args.items, .stdin = prompt };
+    if (session == null) return .{ .args = args.items, .stdin = prompt };
+    return .{ .args = args.items, .stdin = try evidence.toolPrompt(cmd.a, prompt) };
+}
+
+const Event = struct {
+    type: []const u8,
+    item: ?struct { type: []const u8, server: ?[]const u8 = null, tool: ?[]const u8 = null } = null,
+};
+
+/// With tools on, every event must be a message, reasoning, or a call to a Talos tool.
+pub fn toolResult(cmd: io.Command, output: []const u8) ![]const u8 {
+    var lines = std.mem.tokenizeScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        const event = io.parse(cmd.a, Event, line) catch return error.UnexpectedReviewerEvent;
+        if (event.item) |item| {
+            if (io.eq(u8, item.type, "agent_message") or io.eq(u8, item.type, "reasoning") or
+                io.eq(u8, item.type, "todo_list") or io.eq(u8, item.type, "error")) continue;
+            if (io.eq(u8, item.type, "mcp_tool_call") and io.eq(u8, item.server orelse "", evidence.server_name) and
+                talosTool(item.tool orelse "")) continue;
+            return error.UnexpectedReviewerTool;
+        }
+        for ([_][]const u8{ "thread.started", "turn.started", "turn.completed", "turn.failed", "error" }) |known| {
+            if (io.eq(u8, event.type, known)) break;
+        } else return error.UnexpectedReviewerEvent;
+    }
+    return result(cmd, output);
+}
+
+fn talosTool(name: []const u8) bool {
+    for (evidence.tool_names) |tool| if (io.eq(u8, name, tool)) return true;
+    return false;
+}
+
+pub fn endedNormally(a: io.A, output: []const u8) bool {
+    var completed = false;
+    var lines = std.mem.tokenizeScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        const event = io.parse(a, Event, line) catch return false;
+        if (io.eq(u8, event.type, "turn.failed")) return false;
+        if (io.eq(u8, event.type, "turn.completed")) completed = true;
+    }
+    return completed;
 }
 
 pub fn result(cmd: io.Command, _: []const u8) ![]const u8 {

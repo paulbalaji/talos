@@ -227,11 +227,11 @@ test "evidence tools stay off unless a repository opts in" {
     const a = arena.allocator();
     const plain = try parse(a, "example/repo", null, &.{.codex}, &.{});
     try std.testing.expectEqual(core.EvidenceTools.off, plain.repo.evidence_tools);
-    const enabled = try parse(a, "example/repo", null, &.{.codex}, &.{ "--evidence-tools", "claude" });
-    try std.testing.expectEqual(core.EvidenceTools.claude, enabled.repo.evidence_tools);
+    const enabled = try parse(a, "example/repo", null, &.{.codex}, &.{ "--evidence-tools", "on" });
+    try std.testing.expectEqual(core.EvidenceTools.on, enabled.repo.evidence_tools);
     const retained = try parse(a, "example/repo", enabled.repo, &.{.codex}, &.{"--comments"});
-    try std.testing.expectEqual(core.EvidenceTools.claude, retained.repo.evidence_tools);
+    try std.testing.expectEqual(core.EvidenceTools.on, retained.repo.evidence_tools);
     const disabled = try parse(a, "example/repo", enabled.repo, &.{.codex}, &.{ "--evidence-tools", "off" });
     try std.testing.expectEqual(core.EvidenceTools.off, disabled.repo.evidence_tools);
-    try std.testing.expectError(error.InvalidEvidenceTools, parse(a, "example/repo", null, &.{.codex}, &.{ "--evidence-tools", "codex" }));
+    try std.testing.expectError(error.InvalidEvidenceTools, parse(a, "example/repo", null, &.{.codex}, &.{ "--evidence-tools", "claude" }));
 }

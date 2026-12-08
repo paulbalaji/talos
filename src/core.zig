@@ -22,7 +22,7 @@ pub const ReviewerModel = struct { engine: Engine, model: []const u8 };
 pub const ReviewEffort = enum { default, low, medium, high, xhigh, max };
 pub const ClaudeAdvisor = enum { fable, off };
 // Reviewers that read pinned source through Talos tools. Off by default.
-pub const EvidenceTools = enum { off, claude };
+pub const EvidenceTools = enum { off, on };
 
 pub const ReviewerEfforts = struct {
     codex: ReviewEffort = .high,

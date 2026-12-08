@@ -67,7 +67,7 @@ const usage =
     \\  --reviewer-model ENGINE=MODEL        Override a specific reviewer's model, repeatable
     \\  --reviewer-effort ENGINE=LEVEL       Override high effort, or use default for CLI settings
     \\  --claude-advisor fable|off           Default fable
-    \\  --evidence-tools claude|off          Let Claude read pinned source over MCP. Default off
+    \\  --evidence-tools on|off              Let reviewers read pinned source over MCP. Default off
     \\  --routing fixed|shadow|adaptive     Default fixed
     \\  --fallback ENGINE[,ENGINE...]|off   Ordered, authorized replacement providers
     \\  --light-model ENGINE=MODEL|off      Lightweight screening model, repeatable
@@ -432,10 +432,11 @@ fn runReviewer(tools: Local, repo: core.Repo, engine: core.Engine, prompt: []con
 
 fn invokeReviewer(tools: Local, engine: core.Engine, profile: runner.Profile, schema: []const u8, prompt: []const u8) ![]const u8 {
     const bin = try tools.bin(reviewerTool(engine));
-    const env = try tools.reviewerEnv(engine, bin, profile);
+    var env = try tools.reviewerEnv(engine, bin, profile);
     var session: evidence_mcp.Session = undefined;
-    const evidence: ?*const evidence_mcp.Session = if (engine == .claude and eq(u8, schema, core.schema)) if (tools.evidence) |target| active: {
+    const evidence: ?*const evidence_mcp.Session = if (eq(u8, schema, core.schema)) if (tools.evidence) |target| active: {
         session = try evidence_mcp.Session.begin(tools.a, target, profile.timeout_seconds);
+        try runner.addToolEnvironment(engine, &env);
         break :active &session;
     } else null else null;
     defer if (evidence) |active| active.release();
@@ -1757,7 +1758,7 @@ const Main = struct {
             try self.db.save(state);
         }
         work.policy = state.queue_budget;
-        if (repo.evidence_tools == .claude and std.mem.indexOfScalar(core.Engine, try repo.providers(self.a), .claude) != null) {
+        if (repo.evidence_tools == .on) {
             work.evidence_target = self.evidenceTarget(&work.adapter, job.number, work.prepared.pr.headRefOid) catch |err| unavailable: {
                 std.log.warn("Evidence tools unavailable for {s}#{d} ({s})", .{ repo.name, job.number, @errorName(err) });
                 break :unavailable null;
