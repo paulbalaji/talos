@@ -1338,6 +1338,7 @@ pub const Git = struct {
                     continue;
                 }
                 // A complete search that finds nothing answers the request.
+                var reason = err;
                 const absence: ?[]const u8 = switch (err) {
                     error.ExcerptMissing => try io.fmt(a, "\n{s}{s} does not exist at {s}.\n", .{ core.pinned_absence_prefix, request.path, head }),
                     error.ExcerptLiteralAbsent => try io.fmt(a, "\n{s}{s} at {s} has no line containing the exact, case-sensitive text {s} (whole file searched).\n", .{
@@ -1345,13 +1346,16 @@ pub const Git = struct {
                     }),
                     error.DirectoryAnchorMissing => absent: {
                         // Only a nonempty tree whose every entry was searched proves absence.
+                        reason = error.DirectoryAbsenceUnproven;
                         const dir = for (directory_search.directories.items) |dir| {
                             if (eq(u8, dir.path, directory.?)) break dir;
                         } else break :absent null;
                         if (dir.skipped or dir.files.len == 0) break :absent null;
                         for (dir.files) |file| if (file.text == null) break :absent null;
-                        break :absent try io.fmt(a, "\n{s}no text file under {s} at {s} contains the exact, case-sensitive text {s} (text files searched: {d}).\n", .{
-                            core.pinned_absence_prefix, request.path, head, try io.json(a, request.line_contains.?), dir.files.len,
+                        reason = err;
+                        const unread = if (dir.binary_named == 0) "" else try io.fmt(a, "; binary-extension files not read: {d}", .{dir.binary_named});
+                        break :absent try io.fmt(a, "\n{s}no text file under {s} at {s} contains the exact, case-sensitive text {s} (text files searched: {d}{s}).\n", .{
+                            core.pinned_absence_prefix, request.path, head, try io.json(a, request.line_contains.?), dir.files.len, unread,
                         });
                     },
                     else => null,
@@ -1367,7 +1371,7 @@ pub const Git = struct {
                     served.setUnion(answered);
                     continue;
                 };
-                try omissions.print(a, "Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(err) });
+                try omissions.print(a, "Evidence request {d} for {s} omitted ({s}).\n", .{ index + 1, request.path, excerptOmission(reason) });
                 requests_incomplete = true;
             }
         }
@@ -1794,6 +1798,8 @@ const DirectoryContents = struct {
     failure: ?anyerror = null,
     // A listed entry that is not searchable text: a link, a sensitive path, or the scope itself.
     skipped: bool = false,
+    // Regular files dropped by binary extension alone. The absence line reports them.
+    binary_named: usize = 0,
 };
 
 const DirectorySearch = struct {
@@ -1832,7 +1838,10 @@ fn directoryFiles(a: A, tree: []const u8, scope: []const u8) !DirectoryContents 
             continue;
         }
         // Known binary formats cannot hold a text literal, so dropping them keeps the search complete.
-        if (binaryName(name)) continue;
+        if (binaryName(name)) {
+            result.binary_named += 1;
+            continue;
+        }
         const oid = header[prefix.len..];
         if (!core.validOid(oid)) return error.InvalidTreeEntry;
         if (files.items.len == directory_file_limit) {
@@ -2134,6 +2143,7 @@ fn excerptOmission(err: anyerror) []const u8 {
         error.ExcerptAnchorMissing, error.ExcerptLiteralAbsent => "anchor missing at the pinned head",
         error.InvalidDirectoryLiteral => "directory requires a literal with no line range",
         error.DirectoryAnchorMissing => "literal absent from eligible files at the pinned head",
+        error.DirectoryAbsenceUnproven => "directory search could not rule out the literal (skipped, non-text or missing entries)",
         error.DirectorySearchIncomplete => "directory search coverage limited by local objects or search budget",
         error.DirectorySourceBudget => "directory source byte budget",
         error.SubprocessOutputLimit, error.SubprocessTimeout => "source lookup exceeded the output or time limit",
@@ -2535,7 +2545,7 @@ test "scoped search fetches cold blobs once and preserves warm matches when the 
         .line_contains = "NEVER PRESENT",
     }});
     try t.expect(skipped.limited and skipped.excerpts.len == 0);
-    try t.expect(std.mem.indexOf(u8, skipped.omissions, "Evidence request 1 for src[1]/ omitted (literal absent") != null);
+    try t.expect(std.mem.indexOf(u8, skipped.omissions, "Evidence request 1 for src[1]/ omitted (directory search could not rule out the literal") != null);
     {
         const binary = io.trim(u8, try git.git(cache_path, &.{ "hash-object", "-w", "--stdin" }, "ONLY_HERE\x00\n"), "\n");
         const bin_input = try io.fmt(a, "100644 blob {s}\tdata.bin\n100644 blob {s}\tnear.zig\n", .{ binary, near });
@@ -2581,13 +2591,14 @@ test "scoped search fetches cold blobs once and preserves warm matches when the 
         try t.expectEqualStrings(try io.fmt(a, "\nPinned head absence: bin/missing.zig does not exist at {s}.\n", .{probe}), probed.evidence[probed.excerpts[0].start_offset..probed.excerpts[0].end_offset]);
         try t.expectEqual(@as(usize, 2), std.mem.count(u8, probed.omissions, "not a regular tracked file"));
         // Binary text, a submodule, a missing directory, and a file scope are not complete directory searches.
-        try t.expectEqual(@as(usize, 4), std.mem.count(u8, probed.omissions, "literal absent from eligible files"));
+        try t.expectEqual(@as(usize, 4), std.mem.count(u8, probed.omissions, "directory search could not rule out the literal"));
+        try t.expect(std.mem.indexOf(u8, probed.omissions, "literal absent") == null);
         try t.expectEqual(@as(usize, 1), std.mem.count(u8, probed.omissions, "directory search coverage limited"));
 
         // Known binary formats are not text, so excluding them leaves the search complete.
         const image = try git.readSupplement(cache_path, probe, null, exact_source_seconds, &.{.{ .path = "image/", .start_line = null, .end_line = null, .line_contains = "ONLY_HERE" }});
         try t.expect(!image.limited and image.excerpts.len == 1 and image.excerpts[0].complete);
-        try t.expectEqualStrings(try io.fmt(a, "\nPinned head absence: no text file under image/ at {s} contains the exact, case-sensitive text \"ONLY_HERE\" (text files searched: 1).\n", .{probe}), image.evidence);
+        try t.expectEqualStrings(try io.fmt(a, "\nPinned head absence: no text file under image/ at {s} contains the exact, case-sensitive text \"ONLY_HERE\" (text files searched: 1; binary-extension files not read: 1).\n", .{probe}), image.evidence);
 
         const big_request: core.EvidenceRequest = .{ .path = "big.txt", .start_line = null, .end_line = null, .line_contains = needle };
         const fits = try git.readSupplement(cache_path, probe, null, exact_source_seconds, &.{big_request});
