@@ -584,6 +584,89 @@ fn rpcError(a: A, id: std.json.Value, code: i32, message: []const u8) ![]const u
 const tool_list = "{\"tools\":[" ++ "{\"name\":\"read_file\",\"description\":\"Read numbered lines of a tracked text file at the pinned PR head. At most 400 lines and 16 KiB per call.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path relative to the repository root\"},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"end_line\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}," ++ "{\"name\":\"grep\",\"description\":\"Search tracked text files at the pinned PR head. Literal by default. Set regex for a POSIX extended regular expression. Returns up to 100 path:line matches.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"Directory or file to search. Defaults to the whole tree.\"},\"regex\":{\"type\":\"boolean\"},\"ignore_case\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}," ++ "{\"name\":\"list_dir\",\"description\":\"List files and subdirectories directly under a directory at the pinned PR head.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory. Defaults to the repository root.\"}},\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}" ++ "]}";
 
 /// `talos evidence-mcp`. The engine launches it with an empty environment.
+/// Codex, Claude and Kimi all stop MCP servers with SIGTERM rather than by
+/// closing stdin, and Codex kills them soon after. An idle server records its end on SIGTERM as on
+/// EOF. A server stopped during a call records nothing, so the gate fails
+/// closed. The handler only formats into fixed buffers and makes plain
+/// system calls.
+const Shutdown = struct {
+    const idle: u8 = 0;
+    const busy: u8 = 1;
+    const ending: u8 = 2;
+    const stopped_busy: u8 = 3;
+
+    var state: std.atomic.Value(u8) = .init(idle);
+    var path: [std.fs.max_path_bytes + 1]u8 = undefined;
+    var head: [192]u8 = undefined;
+    var head_len: usize = 0;
+    var tail: [192]u8 = undefined;
+    var tail_len: usize = 0;
+
+    /// Captures the ledger path and the end record around its timestamp.
+    fn prepare(a: A, ledger: []const u8, session: []const u8) !void {
+        if (ledger.len >= path.len) return error.Usage;
+        @memcpy(path[0..ledger.len], ledger);
+        path[ledger.len] = 0;
+        const record = try io.json(a, Record{ .session = session, .at = 0, .event = "end", .reason = "terminated" });
+        const at = std.mem.indexOf(u8, record, ",\"at\":0,") orelse return error.Usage;
+        const before = record[0 .. at + ",\"at\":".len];
+        const after = record[at + ",\"at\":0".len ..];
+        if (before.len > head.len or after.len + 1 > tail.len) return error.Usage;
+        @memcpy(head[0..before.len], before);
+        head_len = before.len;
+        @memcpy(tail[0..after.len], after);
+        tail[after.len] = '\n';
+        tail_len = after.len + 1;
+    }
+
+    fn install() void {
+        const action: std.posix.Sigaction = .{ .handler = .{ .handler = terminate }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        for ([_]std.posix.SIG{ .TERM, .INT, .HUP }) |signal| std.posix.sigaction(signal, &action, null);
+    }
+
+    fn terminate(_: std.posix.SIG) callconv(.c) void {
+        while (true) {
+            if (state.cmpxchgStrong(idle, ending, .acq_rel, .acquire) == null) {
+                writeEnd();
+                std.c._exit(0);
+            }
+            if (state.cmpxchgStrong(busy, stopped_busy, .acq_rel, .acquire) == null) return;
+            const now = state.load(.acquire);
+            if (now == ending or now == stopped_busy) return;
+        }
+    }
+
+    fn writeEnd() void {
+        var line: [head.len + 24 + tail.len]u8 = undefined;
+        var now: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.REALTIME, &now) != 0) return;
+        const stamp = std.fmt.bufPrint(line[head_len..][0..24], "{d}", .{now.sec}) catch return;
+        @memcpy(line[0..head_len], head[0..head_len]);
+        @memcpy(line[head_len + stamp.len ..][0..tail_len], tail[0..tail_len]);
+        const size = head_len + stamp.len + tail_len;
+        const fd = std.c.open(@ptrCast(&path), .{ .ACCMODE = .WRONLY, .APPEND = true, .CLOEXEC = true });
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        // appendLocked holds the same lock, and no call is in flight here.
+        if (std.c.flock(fd, std.c.LOCK.EX) != 0) return;
+        _ = std.c.write(fd, &line, size);
+    }
+
+    /// Marks a call in flight. False once a signal is ending the process.
+    fn enter() bool {
+        return state.cmpxchgStrong(idle, busy, .acq_rel, .acquire) == null;
+    }
+
+    /// Ends the call. A signal that arrived during it ends the process now.
+    fn leave() void {
+        if (state.cmpxchgStrong(busy, idle, .acq_rel, .acquire) != null) std.process.exit(0);
+    }
+
+    fn wait() noreturn {
+        while (true) io.sleep(std.time.ns_per_s);
+    }
+};
+
 pub fn serve(a: A, args: []const []const u8) !void {
     var options: Options = .{ .git = "", .git_dir = "", .head = "", .ledger = "", .session = "", .deadline_seconds = 0 };
     var rest = args;
@@ -608,11 +691,17 @@ pub fn serve(a: A, args: []const []const u8) !void {
         if (!std.fs.path.isAbsolute(path)) return error.Usage;
     }
     var env = try offlineEnv(a);
+    try Shutdown.prepare(a, options.ledger, options.session);
+    Shutdown.install();
+    if (!Shutdown.enter()) Shutdown.wait();
     var server = try Server.init(a, &env, ".", std.Io.Dir.cwd(), options);
     try server.start();
+    Shutdown.leave();
     const buffer = try a.alloc(u8, message_limit);
     var reader = std.Io.File.stdin().reader(io.system(), buffer);
     while (try reader.interface.takeDelimiter('\n')) |line| {
+        if (!Shutdown.enter()) Shutdown.wait();
+        defer Shutdown.leave();
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         const response = server.handle(scratch.allocator(), line) catch |err| {
@@ -623,6 +712,7 @@ pub fn serve(a: A, args: []const []const u8) !void {
         try std.Io.File.stdout().writeStreamingAll(io.system(), try std.mem.concat(scratch.allocator(), u8, &.{ response, "\n" }));
     }
     // A ledger write failure anywhere returns an error, so the process exits 1.
+    if (!Shutdown.enter()) Shutdown.wait();
     try server.stop();
 }
 
@@ -1526,4 +1616,28 @@ test "head prefetch fetches missing text blobs once and leaves sensitive and bin
     // A warm tree needs no fetch, so a broken remote no longer matters.
     _ = try fixture.git(fixture.git_dir, &.{ "config", "remote.origin.url", try io.fmt(a, "file://{s}/missing.git", .{fixture.cwd}) }, "");
     try t.expect(try git.prefetchHead(fixture.git_dir, fixture.head));
+}
+
+test "a server stopped by signal records its end only when idle" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const ledger = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io.system(), ".", a), "ledger.jsonl" });
+    try appendLocked(ledger, "{\"session\":\"s1\",\"at\":1,\"event\":\"start\"}\n");
+    try Shutdown.prepare(a, ledger, "s1");
+    Shutdown.writeEnd();
+    const history = try readLedger(a, ledger, "s1");
+    try t.expect(history.started and history.ended and history.failure == null);
+    const text = try io.readFile(std.Io.Dir.cwd(), a, ledger, 64 * 1024);
+    try t.expect(std.mem.indexOf(u8, text, "\"event\":\"end\"") != null and std.mem.indexOf(u8, text, "\"reason\":\"terminated\"}\n") != null);
+
+    // A signal during a call only marks it; the process then exits without an end record.
+    defer Shutdown.state.store(Shutdown.idle, .release);
+    try t.expect(Shutdown.enter());
+    Shutdown.terminate(.TERM);
+    try t.expectEqual(Shutdown.stopped_busy, Shutdown.state.load(.acquire));
+    try t.expect(!Shutdown.enter());
 }
