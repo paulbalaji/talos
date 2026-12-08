@@ -220,6 +220,26 @@ pub const Store = struct {
         return .{ .db = db, .rows = rows };
     }
 
+    pub const PullTitle = struct { repo: []const u8, number: u32, title: []const u8 };
+
+    pub fn seenPullTitles(self: Store) ![]const PullTitle {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare(
+            \\SELECT repository.name, seen.value ->> '$.number', seen.value ->> '$.title'
+            \\FROM repository, json_each(repository.payload, '$.seen') AS seen
+            \\WHERE length(seen.value ->> '$.title') > 0
+        );
+        defer rows.close();
+        var titles: std.ArrayList(PullTitle) = .empty;
+        while (try rows.step()) try titles.append(self.a, .{
+            .repo = try self.a.dupe(u8, rows.bytes(0)),
+            .number = std.math.cast(u32, rows.int(1)) orelse return error.InvalidDatabase,
+            .title = try self.a.dupe(u8, rows.bytes(2)),
+        });
+        return titles.items;
+    }
+
     pub fn loadResult(self: Store, repo: []const u8, number: u32) !?core.Result {
         const db = try self.connect();
         defer db.close();
@@ -598,6 +618,7 @@ fn recordVerdict(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []con
         .repo = repo,
         .pr = number,
         .head = head,
+        .title = detail.title,
         .event = event,
         .at = detail.at,
         .review_id = detail.followup_id,
@@ -746,6 +767,7 @@ test "publication intent verdict and job update commit together and surviving in
         .comments = &.{},
         .explanation = .{
             .at = 1,
+            .title = "Title at original review",
             .followup_id = "original",
             .base = .{ .oid = base, .ref = "main" },
             .merge_base = base,
@@ -779,6 +801,7 @@ test "publication intent verdict and job update commit together and surviving in
 
     for (2..11) |index| {
         candidate.explanation.?.at = @intCast(index);
+        candidate.explanation.?.title = "Updated title";
         candidate.explanation.?.followup_id = try io.fmt(a, "followup-{d}", .{index});
         try db.result(repo, 42, candidate);
     }
@@ -803,6 +826,7 @@ test "publication intent verdict and job update commit together and surviving in
     const verdicts = try telemetry.readVerdicts(a, db.dir, .{ .since = 0 });
     try t.expectEqual(@as(usize, 1), verdicts.len);
     try t.expectEqual(.verified, verdicts[0].publication);
+    try t.expectEqualStrings("Title at original review", verdicts[0].title);
     try t.expectEqual(@as(?u64, 123), verdicts[0].github_review_id);
     try t.expectEqual(.posted, verdicts[0].disposition);
 }

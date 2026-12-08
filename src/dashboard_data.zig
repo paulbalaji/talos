@@ -457,6 +457,7 @@ const HistoryRow = struct {
     repo: []const u8,
     number: u32,
     head: []const u8,
+    title: []const u8 = "",
     at: i64,
     event: core.Event,
     publication: []const u8,
@@ -519,6 +520,7 @@ fn addLegacy(a: A, rows: *std.ArrayList(HistoryRow), index: *HistoryIndex, repo:
         .repo = repo,
         .number = number,
         .head = try a.dupe(u8, head),
+        .title = if (detail) |explanation| try a.dupe(u8, explanation.title) else "",
         .at = at,
         .event = event,
         .publication = if (detail) |explanation| @tagName(explanation.publication) else "local",
@@ -532,7 +534,7 @@ fn addLegacy(a: A, rows: *std.ArrayList(HistoryRow), index: *HistoryIndex, repo:
     try rows.append(a, row);
 }
 
-const History = struct { rows: []const HistoryRow = &.{}, truncated: bool = false };
+const History = struct { rows: []HistoryRow = &.{}, truncated: bool = false };
 
 fn getHistory(a: A, db: store.Store, since: i64, now: i64) !History {
     var rows: std.ArrayList(HistoryRow) = .empty;
@@ -544,6 +546,7 @@ fn getHistory(a: A, db: store.Store, since: i64, now: i64) !History {
             .repo = verdict.repo,
             .number = verdict.pr,
             .head = verdict.head,
+            .title = verdict.title,
             .at = verdict.at,
             .event = verdict.event,
             .publication = @tagName(verdict.publication),
@@ -590,8 +593,23 @@ const FollowupRow = struct {
 
 fn historyPage(a: A, db: store.Store, now: i64) !History {
     const history = try getHistory(a, db, now - detail_days * day_seconds, now);
+    const rows = history.rows[0..@min(history.rows.len, history_limit)];
+    const needs_titles = for (rows) |row| {
+        if (row.title.len == 0) break true;
+    } else false;
+    if (needs_titles) {
+        const titles = try db.seenPullTitles();
+        for (rows) |*row| {
+            if (row.title.len != 0) continue;
+            for (titles) |pull| {
+                if (pull.number != row.number or !std.ascii.eqlIgnoreCase(pull.repo, row.repo)) continue;
+                row.title = pull.title;
+                break;
+            }
+        }
+    }
     return .{
-        .rows = history.rows[0..@min(history.rows.len, history_limit)],
+        .rows = rows,
         .truncated = history.truncated or history.rows.len > history_limit,
     };
 }
@@ -1240,7 +1258,7 @@ test "review detail limits groups and counts older attempts for a visible group"
     try t.expect(detail.activity_truncated);
 }
 
-test "history retains imported verdicts without telemetry records" {
+test "history shows saved verdict titles and falls back to seen PR titles" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1262,18 +1280,46 @@ test "history retains imported verdicts without telemetry records" {
     var db = try store.Store.open(a, root);
     defer db.dir.close(io.system());
     const now = io.timestamp();
-    const history = try getHistory(a, db, now - 60, now);
-    try t.expectEqual(@as(usize, 2), history.rows.len);
+    var seen = [_]core.Seen{
+        .{ .number = 42, .head = "current-head", .title = "Open PR title" },
+        .{ .number = 43, .head = "unrelated-head", .title = "Different repository" },
+        .{ .number = 44, .head = "new-head", .title = "Renamed PR" },
+    };
+    var entries = [_]core.Entry{.{
+        .repo = .{ .name = "Example/First", .login = "tester" },
+        .seen = &seen,
+    }};
+    try db.save(&.{ .entries = &entries });
+    try telemetry.recordVerdict(db.dir, .{
+        .at = now,
+        .repo = "example/first",
+        .pr = 44,
+        .head = "reviewed-head",
+        .title = "Title when reviewed",
+        .route = .regular,
+        .event = .APPROVE,
+        .publication = .verified,
+        .complete = true,
+    });
+    const history = try io.parse(a, History, try historyJson(a, db, now));
+    try t.expectEqual(@as(usize, 3), history.rows.len);
     for (history.rows) |row| {
-        const first = row.number == 42;
-        try t.expect(first or row.number == 43);
-        try t.expectEqualStrings(if (first) "example/first" else "example/second", row.repo);
-        try t.expectEqualStrings(if (first) "first-head" else "second-head", row.head);
-        try t.expectEqual(if (first) core.Event.COMMENT else .APPROVE, row.event);
+        switch (row.number) {
+            42 => {
+                try t.expectEqualStrings("example/first", row.repo);
+                try t.expectEqualStrings("first-head", row.head);
+                try t.expectEqual(core.Event.COMMENT, row.event);
+                try t.expectEqualStrings("Open PR title", row.title);
+            },
+            43 => {
+                try t.expectEqualStrings("example/second", row.repo);
+                try t.expectEqualStrings("second-head", row.head);
+                try t.expectEqualStrings("", row.title);
+            },
+            44 => try t.expectEqualStrings("Title when reviewed", row.title),
+            else => return error.TestUnexpectedResult,
+        }
     }
-    try t.expect(history.rows[0].number != history.rows[1].number);
-    const page = try io.parse(a, History, try historyJson(a, db, now));
-    try t.expectEqualDeep(history, page);
 }
 
 test "queue reflects case-insensitive repository pauses and resumes" {
