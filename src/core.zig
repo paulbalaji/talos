@@ -2149,10 +2149,10 @@ fn needsAnswerEvidence(a: A, threads: []const Thread, login: []const u8, author:
     return if (cited) null else answered;
 }
 
-// Whether the author declined the thread and every reviewer accepted it, in this
+// Whether the author declined the thread and the reviewers accepted it, in this
 // round or the last recorded one. Unknown counts as not declined.
 fn declinedThread(results: []const ReviewerResult, previous: ?ReviewRecord, id: []const u8) bool {
-    const assessed = agreedAssessment(results, id) orelse priorAssessment(previous, id) orelse return false;
+    const assessed = currentAssessment(results, previous, id) orelse return false;
     return assessed != .fixed;
 }
 
@@ -2276,7 +2276,7 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
                 .thread = thread.id,
                 .disposition = if (resolved) .resolved_on_github else .unverified,
             };
-            note.assessed = agreedAssessment(results, thread.id) orelse priorAssessment(previous, thread.id);
+            note.assessed = currentAssessment(results, previous, thread.id);
             if (resolved) {
                 if (previous) |record| for (record.notes) |prior| {
                     if (prior.thread != null and eq(u8, prior.thread.?, thread.id)) {
@@ -2377,21 +2377,77 @@ fn agreedDisposition(results: []const ReviewerResult, id: []const u8) ?[]const u
     return if (agreedAssessment(results, id)) |assessed| @tagName(assessed) else null;
 }
 
+// A reviewer that leaves a thread out abstains: the prompt asks it to omit
+// threads it is unsure of. Agreement needs the same disposition from two
+// reviewers, or from the only one, and no reviewer giving another disposition
+// or listing the thread only as still open.
 fn agreedAssessment(results: []const ReviewerResult, id: []const u8) ?Assessed {
-    if (results.len == 0) return null;
-    const first = (threadAssessment(results[0], id) orelse return null).disposition orelse return null;
-    for (results[1..]) |result| {
-        const other = (threadAssessment(result, id) orelse return null).disposition orelse return null;
-        if (other != first) return null;
+    var agreed: ?Assessed = null;
+    var count: usize = 0;
+    for (results) |result| {
+        const disposition = if (threadAssessment(result, id)) |assessment|
+            assessment.disposition orelse return null
+        else if (listsOpen(result, id)) return null else continue;
+        if (agreed) |known| if (known != disposition) return null;
+        agreed = disposition;
+        count += 1;
     }
-    return first;
+    return if (count >= @min(2, results.len)) agreed else null;
 }
 
-fn priorAssessment(previous: ?ReviewRecord, id: []const u8) ?Assessed {
+fn listsOpen(result: ReviewerResult, id: []const u8) bool {
+    for (result.review.existing_open_findings) |open| {
+        if (eq(u8, open, id)) return true;
+    }
+    return false;
+}
+
+// This round's agreed outcome. The last recorded one applies only when no
+// reviewer assessed the thread or listed it as open this round.
+fn currentAssessment(results: []const ReviewerResult, previous: ?ReviewRecord, id: []const u8) ?Assessed {
+    if (agreedAssessment(results, id)) |assessed| return assessed;
+    for (results) |result| {
+        if (threadAssessment(result, id) != null or listsOpen(result, id)) return null;
+    }
     for ((previous orelse return null).notes) |note| {
         if (note.thread != null and eq(u8, note.thread.?, id)) return note.assessed;
     }
     return null;
+}
+
+test "thread agreement lets silent reviewers abstain and any other view block" {
+    const t = std.testing;
+    const view = struct {
+        fn of(comptime disposition: ?Assessed, comptime open: bool) ReviewerResult {
+            const assessed: []const ThreadAssessment = if (disposition) |value| &.{.{ .id = "T", .reason = "Checked.", .disposition = value }} else &.{};
+            const listed: []const []const u8 = if (open) &.{"T"} else &.{};
+            return .{ .engine = .codex, .review = .{ .complete = true, .summary = "", .findings = &.{}, .existing_open_findings = listed, .non_blocking_threads = assessed } };
+        }
+    }.of;
+    const rebutted = view(.rebutted, false);
+    const silent = view(null, false);
+    try t.expectEqual(@as(?Assessed, .rebutted), agreedAssessment(&.{ rebutted, silent, rebutted }, "T"));
+    try t.expectEqual(@as(?Assessed, .rebutted), agreedAssessment(&.{rebutted}, "T"));
+    try t.expectEqual(@as(?Assessed, null), agreedAssessment(&.{ rebutted, silent }, "T"));
+    try t.expectEqual(@as(?Assessed, null), agreedAssessment(&.{ rebutted, silent, silent }, "T"));
+    try t.expectEqual(@as(?Assessed, null), agreedAssessment(&.{ rebutted, rebutted, view(.fixed, false) }, "T"));
+    try t.expectEqual(@as(?Assessed, null), agreedAssessment(&.{ rebutted, rebutted, view(.deferred, false) }, "T"));
+    try t.expectEqual(@as(?Assessed, null), agreedAssessment(&.{ rebutted, rebutted, view(null, true) }, "T"));
+    // A reviewer that assessed the thread and also listed it keeps its assessment.
+    try t.expectEqual(@as(?Assessed, .rebutted), agreedAssessment(&.{ rebutted, view(.rebutted, true) }, "T"));
+    try t.expectEqual(@as(?Assessed, null), agreedAssessment(&.{ .{ .engine = .codex, .review = .{
+        .complete = true,
+        .summary = "",
+        .findings = &.{},
+        .existing_open_findings = &.{},
+        .non_blocking_threads = &.{.{ .id = "T", .reason = "Checked." }},
+    } }, rebutted }, "T"));
+
+    const previous: ReviewRecord = .{ .head = "earlier", .base = .{ .oid = "", .ref = "" }, .merge_base = "", .notes = &.{.{ .thread = "T", .disposition = .non_blocking, .assessed = .deferred }} };
+    try t.expectEqual(@as(?Assessed, .deferred), currentAssessment(&.{ silent, silent }, previous, "T"));
+    try t.expectEqual(@as(?Assessed, .rebutted), currentAssessment(&.{ rebutted, rebutted }, previous, "T"));
+    try t.expectEqual(@as(?Assessed, null), currentAssessment(&.{ rebutted, silent }, previous, "T"));
+    try t.expectEqual(@as(?Assessed, null), currentAssessment(&.{ silent, view(null, true) }, previous, "T"));
 }
 
 fn threadUrl(url: []const u8) bool {
@@ -5094,11 +5150,42 @@ const FoldReplayCase = struct {
 
 const FoldOutcome = enum { post, fold, hold };
 
-fn replayFold(a: A, case: FoldReplayCase, resolved: bool, assessed: bool) !FoldOutcome {
+// How the round sees the labelled outcome. The reviewer that raised the
+// finding never assesses the thread.
+const FoldArm = enum {
+    // Only the last recorded round carries it.
+    prior,
+    // Nobody has assessed the thread.
+    none,
+    // Two peers give it this round.
+    quorum,
+    // One peer gives it and the other leaves the thread out.
+    lone,
+    // Two peers give it, a third lists the thread as still open, and the last
+    // recorded round carries it.
+    contested,
+};
+
+fn replayFold(a: A, case: FoldReplayCase, resolved: bool, arm: FoldArm) !FoldOutcome {
     const threads = try a.alloc(Thread, case.priors.len);
     const notes = try a.alloc(ReviewNote, case.priors.len);
-    for (notes, case.priors) |*note, prior| note.* = .{ .thread = prior.id, .disposition = .non_blocking, .assessed = prior.outcome };
-    const previous: ?ReviewRecord = if (assessed) .{ .head = "earlier", .base = .{ .oid = "", .ref = "" }, .merge_base = "", .notes = notes } else null;
+    const assessments = try a.alloc(ThreadAssessment, case.priors.len);
+    const ids = try a.alloc([]const u8, case.priors.len);
+    for (notes, assessments, ids, case.priors) |*note, *assessment, *id, prior| {
+        note.* = .{ .thread = prior.id, .disposition = .non_blocking, .assessed = prior.outcome };
+        assessment.* = .{ .id = prior.id, .reason = "Reply holds.", .disposition = prior.outcome };
+        id.* = prior.id;
+    }
+    const previous: ?ReviewRecord = if (arm == .prior or arm == .contested) .{ .head = "earlier", .base = .{ .oid = "", .ref = "" }, .merge_base = "", .notes = notes } else null;
+    const assessing: Review = .{ .complete = true, .summary = "", .findings = &.{}, .existing_open_findings = &.{}, .non_blocking_threads = assessments };
+    const silent: Review = .{ .complete = true, .summary = "", .findings = &.{}, .existing_open_findings = &.{}, .non_blocking_threads = &.{} };
+    const still_open: Review = .{ .complete = true, .summary = "", .findings = &.{}, .existing_open_findings = ids, .non_blocking_threads = &.{} };
+    const peers: []const ReviewerResult = switch (arm) {
+        .prior, .none => &.{},
+        .quorum => &.{ .{ .engine = .claude, .review = assessing }, .{ .engine = .kimi, .review = assessing } },
+        .lone => &.{ .{ .engine = .claude, .review = assessing }, .{ .engine = .kimi, .review = silent } },
+        .contested => &.{ .{ .engine = .claude, .review = assessing }, .{ .engine = .kimi, .review = assessing }, .{ .engine = .codex, .review = still_open } },
+    };
     for (threads, case.priors) |*thread, prior| thread.* = .{
         .id = prior.id,
         .isResolved = resolved,
@@ -5112,10 +5199,11 @@ fn replayFold(a: A, case: FoldReplayCase, resolved: bool, assessed: bool) !FoldO
         }),
     };
     const pr: Pull = .{ .number = 1, .headRefOid = "head", .isDraft = false, .author = .{ .login = "author" } };
-    const reconciled = try reconcileRepliedFindings(a, "talos", pr, threads, &.{.{
+    const raiser: ReviewerResult = .{
         .engine = .codex,
         .review = .{ .complete = true, .summary = "", .findings = &.{case.finding}, .existing_open_findings = &.{} },
-    }}, previous);
+    };
+    const reconciled = try reconcileRepliedFindings(a, "talos", pr, threads, try std.mem.concat(a, ReviewerResult, &.{ &.{raiser}, peers }), previous);
     if (reconciled.results[0].review.findings.len != 0) return .post;
     try std.testing.expectEqual(@as(usize, 1), reconciled.folded.len);
     try std.testing.expect(reconciled.folded[0].published == .local);
@@ -5139,11 +5227,17 @@ test "answered fold replay folds labelled repeats into declined threads and post
     var distinct: usize = 0;
     var unassessed_folds: usize = 0;
     for (cases) |case| {
-        const open = try replayFold(a, case, false, true);
-        const resolved = try replayFold(a, case, true, true);
+        const open = try replayFold(a, case, false, .prior);
+        const resolved = try replayFold(a, case, true, .prior);
         // Without an agreed decline only the strict paraphrase test can fold.
-        const unassessed = try replayFold(a, case, false, false);
+        const unassessed = try replayFold(a, case, false, .none);
         errdefer std.debug.print("{s} ({s}): open {t}, resolved {t}, unassessed {t}\n", .{ case.name, case.label, open, resolved, unassessed });
+        // Two matching assessments agree while the raising reviewer abstains.
+        try std.testing.expectEqual(open, try replayFold(a, case, false, .quorum));
+        // One assessment is not agreement, and a reviewer holding the thread
+        // open blocks both this round and the recorded outcome.
+        try std.testing.expectEqual(unassessed, try replayFold(a, case, false, .lone));
+        try std.testing.expectEqual(unassessed, try replayFold(a, case, false, .contested));
         if (unassessed == .fold) {
             try std.testing.expectEqualStrings("repeat", case.label);
             unassessed_folds += 1;
