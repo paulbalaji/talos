@@ -4834,6 +4834,7 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
         if (snap.diff) |diff| {
             prepared.sections = try a.dupe(ReviewSection, &.{.{
                 .evidence = prepared.snap.evidence,
+                .delivered = prepared.snap.delivered,
                 .context = prepared.context,
                 .patch = diff.patch,
                 .units = prepared.coverage_plan.?.planned_source_units,
