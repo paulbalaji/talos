@@ -912,6 +912,12 @@ pub fn metricsJson(a: A, db: store.Store, days: u32, offset: u32, now: i64) ![]c
             routes.getPtr(route).* += 1;
         }
     }
+    // People decide these, so they stay out of Talos's verdict and publication counts.
+    var human: std.EnumArray(store.HumanDecision.Choice, usize) = .initFill(0);
+    for (try db.decisions(first)) |decision| {
+        if (decision.at > end or (decision.decision == .approve and decision.status != .verified)) continue;
+        human.getPtr(decision.decision).* += 1;
+    }
     const DepthCount = struct { route: Depth, count: usize };
     var route_rows: std.ArrayList(DepthCount) = .empty;
     for (std.meta.tags(Depth)) |route| {
@@ -940,6 +946,12 @@ pub fn metricsJson(a: A, db: store.Store, days: u32, offset: u32, now: i64) ![]c
         .stages = stage_rows.items,
         .modes = mode_rows.items,
         .routes = route_rows.items,
+        .human_decisions = .{
+            .approved = human.get(.approve),
+            .held = human.get(.hold),
+            .declines_accepted = human.get(.accept_decline),
+            .threads_kept_open = human.get(.keep_open),
+        },
         .truncated = events.len >= telemetry.max_query_events or history.truncated,
         .ledger = try usage.load(a, db.dir, now),
     });

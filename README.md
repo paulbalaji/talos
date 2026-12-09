@@ -69,6 +69,8 @@ The local dashboard shows tracked jobs, active reviewers, and completed source s
 
 History distinguishes published reviews, local results that need attention, decisions to stay quiet, and publication still awaiting a receipt. On desktop, the queue, history, repositories, and usage can scroll within the console. Queue a current head again to retry an evidence-blocked review. Completed decisions to stay quiet remain deduplicated.
 
+Human review lists open heads that someone else authored where Talos held only on limited coverage, or only on open review threads. Approve posts a GitHub approval as the configured account. The watcher posts it after it checks again that the head, checks, and discussion are unchanged, and the review says a person approved after a Talos hold. Hold and the thread choices stay local. Talos saves every decision with what the page showed. Accepting a decline also records the assessment for the next review of that thread. Queue approvals are not counted as Talos verdicts.
+
 Hover over a progress bar, a saved verdict, or a day on the usage chart for a breakdown. The same details are available with keyboard focus, and the arrow keys move between chart days.
 
 Paste a GitHub PR or stack link to queue it. If the PR belongs to a GitHub stack, Talos offers a separate action to queue all open members. Pick any combination of Performance, Reliability, Security, and Simplicity. Select General on its own for a broad review, or leave the focuses clear for automatic depth. All-model review can be enabled independently. The dashboard uses the same queue and publication policy as the CLI.

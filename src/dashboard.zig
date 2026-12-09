@@ -8,7 +8,7 @@ const eq = std.ascii.eqlIgnoreCase;
 pub const default_port: u16 = 8749;
 
 pub const Request = struct {
-    route: enum { state, history, followups, metrics, review, queue, queue_target },
+    route: enum { state, history, followups, metrics, review, queue, queue_target, human_queue, human_threads, human_decision },
     query: []const u8,
     body: []const u8,
 };
@@ -126,6 +126,9 @@ const destinations = std.StaticStringMap(Destination).initComptime(.{
     .{ "/api/review", Destination{ .api = .review } },
     .{ "/api/queue", Destination{ .api = .queue } },
     .{ "/api/queue-target", Destination{ .api = .queue_target } },
+    .{ "/api/human-queue", Destination{ .api = .human_queue } },
+    .{ "/api/human-threads", Destination{ .api = .human_threads } },
+    .{ "/api/human-decision", Destination{ .api = .human_decision } },
 });
 
 const Parsed = struct {
@@ -195,7 +198,9 @@ fn parseHead(raw: []const u8, hosts: Hosts) HeadError!Parsed {
     const length = head.content_length orelse 0;
     if (destination == .api) {
         if (fetch_site) |site| if (!eq(site, "same-origin") and !eq(site, "none")) return error.ForeignOrigin;
-        if (destination.api == .queue) {
+        // Writes need a same-origin browser request: a foreign page cannot set
+        // the custom header or JSON type without a preflight this server refuses.
+        if (destination.api == .queue or destination.api == .human_decision) {
             if (head.method != .POST) return error.MethodNotAllowed;
             if (origin == null or !eq(marker orelse "", "1")) return error.ForeignOrigin;
             if (query.len != 0 or length == 0) return error.InvalidRequest;
@@ -204,7 +209,7 @@ fn parseHead(raw: []const u8, hosts: Hosts) HeadError!Parsed {
             if (!eq(media_type, "application/json") and !eq(media_type, json_type)) return error.UnsupportedMediaType;
             return .{ .destination = destination, .method = .POST, .query = "", .body_len = @intCast(length) };
         }
-        if (destination.api == .queue_target) {
+        if (destination.api == .queue_target or destination.api == .human_threads) {
             if (head.method != .GET) return error.MethodNotAllowed;
             // A same-origin GET may omit Origin. The custom header keeps
             // passive browser requests from spending a GitHub call.
@@ -335,7 +340,7 @@ fn handle(fd: net.Socket.Handle, hosts: Hosts, stack_lookups: *LookupCount, cont
             @memcpy(body[0..received.len], received);
             var read: usize = received.len;
             while (read < request.body_len) read += try receive(fd, body[read..request.body_len], &timer);
-            const lookup = route == .queue_target;
+            const lookup = route == .queue_target or route == .human_threads;
             if (lookup and stack_lookups.fetchAdd(1, .monotonic) >= max_stack_lookups) {
                 _ = stack_lookups.fetchSub(1, .monotonic);
                 return reject(fd, .too_many_requests, "Stack lookups are busy. Try again in a moment.", head_only);
@@ -382,6 +387,31 @@ test "dashboard rejects external hosts and cross-origin queue writes" {
     try t.expectError(error.ForeignOrigin, parseHead("POST /api/queue HTTP/1.1\r\n" ++ headers ++ "Origin: http://127.0.0.1:8749\r\nContent-Length: 2\r\n\r\n", test_hosts));
     try t.expectError(error.ForeignOrigin, parseHead("GET /api/state HTTP/1.1\r\n" ++ headers ++ "Sec-Fetch-Site: cross-site\r\n\r\n", test_hosts));
     try t.expectError(error.MethodNotAllowed, parseHead("GET /api/queue HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts));
+}
+
+test "human decisions need the same guarded same-origin JSON POST as queue writes" {
+    const t = std.testing;
+    const request = "POST /api/human-decision HTTP/1.1\r\n";
+    const length = "Content-Length: 90\r\n";
+    const accepted = try parseHead(request ++ queue_headers ++ length ++ "\r\n", test_hosts);
+    try t.expectEqual(.human_decision, accepted.destination.api);
+    try t.expectEqual(@as(usize, 90), accepted.body_len);
+    const json = "Content-Type: application/json\r\n";
+    const marker = "X-Talos-Request: 1\r\n";
+    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://evil.test\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://localhost:8749\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://127.0.0.1:8749\r\n" ++ json ++ length ++ "\r\n", test_hosts));
+    try t.expectError(error.ForeignOrigin, parseHead(request ++ queue_headers ++ "Sec-Fetch-Site: cross-site\r\n" ++ length ++ "\r\n", test_hosts));
+    try t.expectError(error.InvalidHost, parseHead(request ++ "Host: evil.test:8749\r\nOrigin: http://evil.test:8749\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+    try t.expectError(error.UnsupportedMediaType, parseHead(request ++ headers ++ "Origin: http://127.0.0.1:8749\r\n" ++ marker ++ "Content-Type: text/plain\r\n" ++ length ++ "\r\n", test_hosts));
+    try t.expectError(error.BodyTooLarge, parseHead(request ++ queue_headers ++ "Content-Length: 4097\r\n\r\n", test_hosts));
+    try t.expectError(error.MethodNotAllowed, parseHead("GET /api/human-decision HTTP/1.1\r\n" ++ queue_headers ++ "\r\n", test_hosts));
+    try t.expectEqual(.human_queue, (try parseHead("GET /api/human-queue HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts)).destination.api);
+    // Reading threads spends a GitHub call, so it needs the dashboard's header.
+    const threads = "GET /api/human-threads?repo=owner%2Frepo&number=4 HTTP/1.1\r\n";
+    try t.expectEqual(.human_threads, (try parseHead(threads ++ headers ++ marker ++ "\r\n", test_hosts)).destination.api);
+    try t.expectError(error.ForeignOrigin, parseHead(threads ++ headers ++ "\r\n", test_hosts));
 }
 
 test "smart queue lookup needs an active same-origin GET" {

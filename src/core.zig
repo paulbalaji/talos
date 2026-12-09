@@ -996,7 +996,7 @@ pub const Job = struct {
         self.manual_rerun = false;
     }
 };
-pub const Seen = struct { number: u32, head: []const u8, is_draft: bool = false, title: []const u8 = "" };
+pub const Seen = struct { number: u32, head: []const u8, is_draft: bool = false, title: []const u8 = "", author: []const u8 = "" };
 pub const ReviewBase = struct {
     oid: []const u8,
     ref: []const u8,
@@ -1160,7 +1160,7 @@ pub const Entry = struct {
             if (!validOid(pr.headRefOid)) return error.InvalidCommit;
             const from_fork = pr.fromFork(self.repo.name);
             if (from_fork) try forks.append(a, pr.number);
-            const seen: Seen = .{ .number = pr.number, .head = pr.headRefOid, .is_draft = pr.isDraft, .title = pr.title[0..safePrefix(pr.title, 300)] };
+            const seen: Seen = .{ .number = pr.number, .head = pr.headRefOid, .is_draft = pr.isDraft, .title = pr.title[0..safePrefix(pr.title, 300)], .author = if (pr.author) |user| user.login else "" };
             try open.append(a, seen);
             const slot = try index.getOrPut(a, seen);
             if (!slot.found_existing) slot.value_ptr.* = .{};
@@ -2556,6 +2556,18 @@ fn checkPassed(check: Check) bool {
     return eq(u8, conclusion, "SUCCESS") or eq(u8, conclusion, "NEUTRAL") or eq(u8, conclusion, "SKIPPED");
 }
 
+/// Marks an approval a person posted from the human review queue.
+pub const human_approval_marker = "<!-- talos:human-approval:";
+
+/// Whether a review body ends with the human queue marker. Quoted text earlier
+/// in a body does not count.
+pub fn humanApproval(body: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, body, " \t\r\n");
+    const start = std.mem.lastIndexOf(u8, trimmed, human_approval_marker) orelse return false;
+    const tail = trimmed[start..];
+    return std.mem.endsWith(u8, tail, " -->") and std.mem.count(u8, tail, "-->") == 1 and std.mem.indexOfAny(u8, tail, "\r\n") == null;
+}
+
 fn marker(a: A, repo: Repo, job: Job) ![]const u8 {
     if (job.followup) {
         const key = job.review_input orelse return error.MissingReviewInput;
@@ -3156,6 +3168,8 @@ fn receipt(a: A, repo: Repo, job: Job, reviews: []const Prior) !?Prior {
     const token = try marker(a, repo, job);
     for (reviews) |review| {
         if (!review.matchesHead(job.head) or eq(u8, review.state, "PENDING")) continue;
+        // A queue approval is a person's review, never this job's receipt.
+        if (humanApproval(review.body orelse "")) continue;
         const own = if (review.user) |user| eq(u8, user.login, repo.login) else false;
         const marked = std.mem.indexOf(u8, review.body orelse "", token) != null;
         if (job.phase == .uncertain) {

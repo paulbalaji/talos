@@ -24,6 +24,7 @@ const max_metrics_days = 3650;
 const dashboard = @import("dashboard.zig");
 const dashboard_data = @import("dashboard_data.zig");
 const evidence_mcp = @import("evidence_mcp.zig");
+const review_queue = @import("review_queue.zig");
 
 const eq = io.eq;
 const A = io.A;
@@ -338,6 +339,8 @@ const Adapter = struct {
             const user = prior.user orelse continue;
             if (!std.ascii.eqlIgnoreCase(user.login, self.repo.login) or !prior.matchesHead(pin.headRefOid) or
                 eq(u8, prior.state, "PENDING") or (newest != null and newest.?.id >= prior.id)) continue;
+            // A person's queue approval is not Talos's review of the parent.
+            if (core.humanApproval(prior.body orelse "")) continue;
             newest = prior;
         }
         const prior = newest orelse return null;
@@ -437,7 +440,8 @@ const Adapter = struct {
     }
 
     pub fn saveResultAndState(self: *Adapter, number: u32, candidate: core.Result, findings: core.FindingLog) !void {
-        return self.db.saveResultAndState(self.repo.name, number, candidate, self.state, findings);
+        try self.db.saveResultAndState(self.repo.name, number, candidate, self.state, findings);
+        if (review_queue.entering(self.entry.*, number, candidate)) |class| review_queue.notifySlack(self.repo.name, number, candidate.commit_id, class);
     }
 
     pub fn confirmResultAndState(self: *Adapter, number: u32, head: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
@@ -1257,6 +1261,7 @@ const Main = struct {
         worker.counts = &counts;
         try worker.scanDue(state, &counts);
         if (state.entries.len == 0) return;
+        worker.publishHumanApprovals(state);
         if (worker.tick_executable) |executable| {
             if (executable.replaced()) return;
         }
@@ -1436,6 +1441,30 @@ const Main = struct {
         return self.out("Queued followup for {s}\n", .{try job.source.url(self.a)});
     }
 
+    /// Post approvals a person made in the dashboard. A failure stays on its
+    /// decision row and never fails the tick.
+    fn publishHumanApprovals(self: Main, state: *store.State) void {
+        const due = self.db.dueApprovals() catch |err| {
+            std.log.warn("human approvals unavailable ({s})", .{@errorName(err)});
+            return;
+        };
+        if (due.len == 0 or !state.queue_budget.canScan(io.timestamp())) return;
+        for (due) |row| {
+            const entry = state.find(row.repo) orelse {
+                _ = self.db.moveApproval(row.id, row.status, if (row.status == .pending) .unconfirmed else .refused, "Talos no longer tracks this repository.", null) catch {};
+                continue;
+            };
+            const published: anyerror!void = attempt: {
+                const paused = self.db.paused(entry.repo.name) catch |err| break :attempt err;
+                const tools = self.local(entry.repo);
+                const env = tools.githubEnv() catch |err| break :attempt err;
+                const client = tools.gh(&env, entry.repo.name) catch |err| break :attempt err;
+                break :attempt review_queue.publish(self.a, self.db, client, entry.*, paused, row, io.timestamp());
+            };
+            published catch |err| std.log.warn("human approval for {s}#{d} at {s} not posted yet ({s})", .{ row.repo, row.pr, row.head, @errorName(err) });
+        }
+    }
+
     fn tickFollowup(self: Main, state: *store.State, counts: *queue.TickCounts) !void {
         const now = io.timestamp();
         if (!state.queue_budget.canScan(now)) return;
@@ -1514,6 +1543,7 @@ const Main = struct {
             const pending = batch.pending;
             try fresh.finishReady(&current, counts, &batch);
             try fresh.scanDue(&current, counts);
+            fresh.publishHumanApprovals(&current);
             batch.slots.setLimit(current.queue_budget.limit);
             const replenish = window.read() >= interval;
             if (replenish) {
@@ -2574,6 +2604,16 @@ const Main = struct {
                 error.GitHubPullFailed, error.GitHubStackFailed, error.GitHubTargetMismatch => .{ .status = .bad_gateway, .message = "GitHub could not load that PR or stack." },
                 error.GitHubIdentityChanged => .{ .status = .conflict, .message = "The GitHub account differs from the one configured for this repository." },
                 error.GitHubRateLimited => .{ .status = .too_many_requests, .message = "GitHub is rate limiting requests. Try again later." },
+                error.BadDecisionRequest => .{ .status = .bad_request, .message = "Select a queued head and a decision." },
+                error.NotInHumanQueue => .{ .status = .conflict, .message = "This head is no longer waiting for a decision." },
+                error.DecisionRecorded => .{ .status = .conflict, .message = "A decision is already recorded here." },
+                error.ApprovalsDisabled => .{ .status = .conflict, .message = "Approvals are off for this repository." },
+                error.PullClosed => .{ .status = .conflict, .message = "The PR is closed." },
+                error.HeadChanged => .{ .status = .conflict, .message = "The PR has a new head. Talos reviews it first." },
+                error.OwnPull => .{ .status = .conflict, .message = "Talos cannot approve its own account's PR." },
+                error.ChecksNotPassing => .{ .status = .conflict, .message = "Checks have not all passed." },
+                error.NoChecks => .{ .status = .conflict, .message = "No checks reported yet." },
+                error.NoAuthorReply => .{ .status = .conflict, .message = "This thread has no open author reply to decide on." },
                 else => return err,
             };
             return .{ .status = failure.status, .body = try io.json(a, .{ .@"error" = failure.message }) };
@@ -2616,6 +2656,20 @@ const Main = struct {
             .queue => {
                 if (request.query.len != 0) return error.InvalidDashboardQuery;
                 return self.dashboardQueue(request.body);
+            },
+            .human_queue => {
+                if (request.query.len != 0) return error.InvalidDashboardQuery;
+                return io.json(self.a, try review_queue.snapshot(self.a, self.db, now));
+            },
+            .human_threads => {
+                if (query.days != null or query.history != null) return error.InvalidDashboardQuery;
+                const name = query.repo orelse return error.InvalidDashboardQuery;
+                if (!core.validRepoName(name)) return error.InvalidDashboardQuery;
+                return self.dashboardThreads(name, query.number orelse return error.InvalidDashboardQuery, query.head orelse return error.InvalidDashboardQuery, now);
+            },
+            .human_decision => {
+                if (request.query.len != 0) return error.InvalidDashboardQuery;
+                return self.dashboardDecision(request.body, now);
             },
         }
     }
@@ -2701,6 +2755,71 @@ const Main = struct {
                 });
             },
         }
+    }
+
+    /// A queued head's threads with the author's latest replies, read live.
+    fn dashboardThreads(self: Main, name: []const u8, number: u32, head: []const u8, now: i64) ![]const u8 {
+        var state = try self.db.load();
+        const entry = state.find(name) orelse return error.UnknownRepository;
+        const item = (try review_queue.find(self.a, self.db, entry.*, number, head, now)) orelse return error.NotInHumanQueue;
+        var request_app = try self.dashboardLookup();
+        defer std.Io.Dir.cwd().deleteTree(io.system(), request_app.scratch) catch {};
+        defer request_app.scratch_dir.close(io.system());
+        const tools = request_app.local(entry.repo);
+        const env = try tools.githubEnv();
+        const client = try tools.gh(&env, entry.repo.name);
+        return io.json(self.a, (try review_queue.withDiscussion(self.a, item, try client.discussion(number))).threads);
+    }
+
+    /// Record a decision on a queued head. An approval is only requested here:
+    /// the watcher re-checks it and posts it under its own lock.
+    fn dashboardDecision(self: Main, body: []const u8, now: i64) ![]const u8 {
+        const input = try DashboardDecisionRequest.parse(self.a, body);
+        var observed = try self.db.load();
+        const earlier = observed.find(input.repo) orelse return error.UnknownRepository;
+        if (try review_queue.find(self.a, self.db, earlier.*, input.number, input.head, now) == null) return error.NotInHumanQueue;
+        if (input.decision == .approve and !earlier.repo.approvals) return error.ApprovalsDisabled;
+        // Approvals and thread decisions answer what GitHub shows now.
+        var discussion: ?core.Discussion = null;
+        if (input.decision != .hold) {
+            var request_app = try self.dashboardLookup();
+            defer std.Io.Dir.cwd().deleteTree(io.system(), request_app.scratch) catch {};
+            defer request_app.scratch_dir.close(io.system());
+            const tools = request_app.local(earlier.repo);
+            const env = try tools.githubEnv();
+            const client = try tools.gh(&env, earlier.repo.name);
+            if (input.decision == .approve) {
+                try review_queue.checkApprovable(try client.pull(input.number), input.head, earlier.repo.login);
+            } else discussion = try client.discussion(input.number);
+        }
+        const lock = try self.db.lock();
+        defer lock.close(io.system());
+        var state = try self.db.load();
+        const entry = state.find(input.repo) orelse return error.UnknownRepository;
+        var item = (try review_queue.find(self.a, self.db, entry.*, input.number, input.head, now)) orelse return error.NotInHumanQueue;
+        if (discussion) |current| item = try review_queue.withDiscussion(self.a, item, current);
+        const assessed = if (input.thread) |thread| assessed: {
+            _ = review_queue.declinedThread(item, thread) orelse return error.NoAuthorReply;
+            break :assessed try review_queue.assessThread(self.a, entry, input.number, input.head, thread, input.decision);
+        } else false;
+        _ = try self.db.recordDecision(.{
+            .repo = entry.repo.name,
+            .pr = input.number,
+            .head = input.head,
+            .kind = item.class,
+            .decision = input.decision,
+            .thread_id = input.thread,
+            .status = if (input.decision == .approve) .requested else .recorded,
+            .build = review_queue.build,
+            .shown = try io.json(self.a, item),
+            .at = now,
+        }, if (assessed) &state else null);
+        return io.json(self.a, .{ .message = switch (input.decision) {
+            .approve => "Approval requested. Talos checks the head again and posts it.",
+            .hold => "Hold confirmed.",
+            .accept_decline => "Decline accepted.",
+            .keep_open => "Thread kept open.",
+        } });
     }
 
     fn dispatch(self: Main, args: []const []const u8) !void {
@@ -2837,7 +2956,7 @@ const Main = struct {
     }
 };
 
-const DashboardQuery = struct { repo: ?[]const u8 = null, number: ?u32 = null, days: ?u32 = null, history: ?bool = null };
+const DashboardQuery = struct { repo: ?[]const u8 = null, number: ?u32 = null, days: ?u32 = null, history: ?bool = null, head: ?[]const u8 = null };
 
 fn addReviewFocus(selected: *core.ReviewFocusSet, name: []const u8) !void {
     const focus = std.meta.stringToEnum(core.ReviewFocus, name) orelse return error.InvalidReviewMode;
@@ -2878,6 +2997,26 @@ const DashboardQueueRequest = struct {
     }
 };
 
+const DashboardDecisionRequest = struct {
+    repo: []const u8,
+    number: u32,
+    head: []const u8,
+    decision: store.HumanDecision.Choice,
+    thread: ?[]const u8 = null,
+
+    fn parse(a: A, body: []const u8) !DashboardDecisionRequest {
+        const input = std.json.parseFromSliceLeaky(DashboardDecisionRequest, a, body, .{ .allocate = .alloc_always }) catch return error.BadDecisionRequest;
+        if (!core.validRepoName(input.repo) or !validPrNumber(input.number) or !core.validOid(input.head)) return error.BadDecisionRequest;
+        const on_thread = input.decision == .accept_decline or input.decision == .keep_open;
+        if (on_thread != (input.thread != null)) return error.BadDecisionRequest;
+        if (input.thread) |thread| {
+            if (thread.len == 0 or thread.len > 200) return error.BadDecisionRequest;
+            for (thread) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return error.BadDecisionRequest;
+        }
+        return input;
+    }
+};
+
 fn dashboardHeadChanged(entry: core.Entry, number: u32, head: []const u8) bool {
     for (entry.seen) |pull| {
         if (pull.number == number) return !eq(u8, pull.head, head);
@@ -2905,6 +3044,9 @@ fn parseDashboardQuery(a: A, raw: []const u8) !DashboardQuery {
             query.number = prNumber(value) catch return error.InvalidDashboardQuery;
         } else if (eq(u8, key, "days") and query.days == null) {
             query.days = try metricsDays(value);
+        } else if (eq(u8, key, "head") and query.head == null) {
+            if (!core.validOid(value)) return error.InvalidDashboardQuery;
+            query.head = value;
         } else if (eq(u8, key, "history") and query.history == null) {
             query.history = if (eq(u8, value, "1")) true else if (eq(u8, value, "0")) false else return error.InvalidDashboardQuery;
         } else return error.InvalidDashboardQuery;
@@ -3039,6 +3181,7 @@ test {
     _ = @import("dashboard.zig");
     _ = @import("dashboard_data.zig");
     _ = @import("evidence_mcp.zig");
+    _ = @import("review_queue.zig");
     _ = @import("tests.zig");
 }
 

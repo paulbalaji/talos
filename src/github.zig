@@ -154,7 +154,7 @@ pub const Client = struct {
         \\  repository(owner: $owner, name: $name) {
         \\    pullRequests(first: 100, after: $endCursor, states: [OPEN]) {
         \\      pageInfo { hasNextPage endCursor }
-        \\      nodes { number title headRefOid baseRefOid headRefName baseRefName headRepository { nameWithOwner } isCrossRepository isDraft nativeStack:stack { id number } }
+        \\      nodes { number title author { login } headRefOid baseRefOid headRefName baseRefName headRepository { nameWithOwner } isCrossRepository isDraft nativeStack:stack { id number } }
         \\    }
         \\  }
         \\}
