@@ -638,6 +638,17 @@ pub const Snapshot = struct {
     source_tree: ?[]const u8 = null,
     diff_priority: []const []const u8 = &.{},
     thread_evidence: []const u8 = "",
+    // Shadow material gate: the head files whose source `evidence` carries.
+    delivered: []const Delivered = &.{},
+
+    /// Files whose whole delivered source is still within `evidence`.
+    pub fn deliveredPaths(self: Snapshot, a: A) ![]const []const u8 {
+        var paths: std.ArrayList([]const u8) = .empty;
+        for (self.delivered) |item| {
+            if (item.end <= self.evidence.len) try paths.append(a, item.path);
+        }
+        return paths.items;
+    }
 
     pub fn markLimited(self: *Snapshot, a: A, reason: []const u8) !void {
         self.limited = true;
@@ -645,6 +656,11 @@ pub const Snapshot = struct {
         self.coverage_reasons = try std.mem.concat(a, []const u8, &.{ self.coverage_reasons, &.{reason} });
     }
 };
+/// A file whose pinned head source Talos wrote into evidence, recorded by the
+/// writer rather than read back from the text, which a file can forge. `end`
+/// is the evidence offset where that source ends, so a cut or slice of the
+/// evidence keeps only the files it still holds.
+pub const Delivered = struct { path: []const u8, end: usize };
 const Severity = enum { P0, P1, P2, P3 };
 pub const Finding = struct {
     severity: Severity,
@@ -684,6 +700,8 @@ pub const Review = struct {
     observations: []const []const u8 = &.{},
     existing_open_findings: []const []const u8,
     non_blocking_threads: ?[]const ThreadAssessment = null,
+    // Written by the evidence tool gate, never by the reviewer. Shadow only.
+    evidence_session: ?[]const u8 = null,
 };
 pub const max_review_observations = 3;
 pub const ReviewerResult = struct {
@@ -699,6 +717,10 @@ pub const ReviewerResult = struct {
     undelivered_requests: []const EvidenceRequest = &.{},
     // The original prompt can differ from the one rendered after a restart.
     section_thread_context_recorded: bool = false,
+    // Shadow material gate: the head files Talos put in this reviewer's
+    // prompts, and the evidence tool sessions of its passes.
+    delivered: []const []const u8 = &.{},
+    evidence_sessions: []const []const u8 = &.{},
 };
 pub const Event = enum { COMMENT, APPROVE };
 
@@ -2916,9 +2938,10 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
 }
 
 // Shadow only: per reviewer, the non-blocking gaps that name source at the
-// pinned head that was not in front of the reviewer. Null for every reviewer
-// when the tree could not be listed. The listing stays in a scratch arena.
-fn unseenNonblocking(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []const ReviewerResult) ![]const ?[]const []const u8 {
+// pinned head that was not in front of that reviewer, in its own prompts or
+// from its own evidence tool sessions. Null for every reviewer when the tree
+// could not be listed. The listing stays in a scratch arena.
+fn unseenNonblocking(a: A, adapter: anytype, pr: Pull, results: []const ReviewerResult) ![]const ?[]const []const u8 {
     const unseen = try a.alloc(?[]const []const u8, results.len);
     @memset(unseen, &.{});
     for (results) |result| {
@@ -2936,13 +2959,9 @@ fn unseenNonblocking(a: A, adapter: anytype, pr: Pull, prepared: Prepared, resul
         @memset(unseen, null);
         return unseen;
     };
-    var texts: std.ArrayList([]const u8) = .empty;
-    try texts.append(s, prepared.snap.evidence);
-    for (prepared.sections) |part| try texts.append(s, part.evidence);
-    // Tool reviewers share the review's served set, as finding verification does.
-    const seen = try std.mem.concat(s, []const u8, &.{ try deliveredPaths(s, texts.items), try adapter.servedPaths(s, pr) });
     for (results, unseen) |result, *named| {
         const gaps = try std.mem.concat(s, []const u8, &.{ result.review.nonblocking_gaps, result.review.incomplete_nonblocking_gaps });
+        const seen = try std.mem.concat(s, []const u8, &.{ result.delivered, try adapter.servedPaths(s, pr, result.evidence_sessions) });
         named.* = try a.dupe([]const u8, try unseenTreeGaps(s, files, seen, gaps));
     }
     return unseen;
@@ -2981,29 +3000,6 @@ fn materialBlocked(result: ReviewerResult, results: []const ReviewerResult, thre
         }
     }
     return blocked;
-}
-
-/// Files whose source Talos put in the prompt, from the merge-base diff and
-/// excerpt headers it writes at line starts. Diff lines carry a +, - or space
-/// prefix, so changed source cannot pose as a header. A whole-file excerpt can.
-fn deliveredPaths(a: A, texts: []const []const u8) ![]const []const u8 {
-    const headers = [_][]const u8{ "Head file ", "Pinned head file ", "Complete pinned head file " };
-    var paths: std.ArrayList([]const u8) = .empty;
-    for (texts) |text| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        while (lines.next()) |line| {
-            const rest = if (std.mem.startsWith(u8, line, "diff --git a/")) diff: {
-                const at = std.mem.lastIndexOf(u8, line, " b/") orelse continue;
-                break :diff line[at + " b/".len ..];
-            } else for (headers) |header| {
-                if (std.mem.startsWith(u8, line, header)) break line[header.len..];
-            } else continue;
-            var end: usize = 0;
-            while (end < rest.len and pathByte(rest[end])) end += 1;
-            if (end != 0) try paths.append(a, rest[0..end]);
-        }
-    }
-    return paths.items;
 }
 
 /// Gaps that name a file or directory among `files`, the readable files at a
@@ -3278,6 +3274,7 @@ pub const Prepared = struct {
         prepared.section_source_only = part.source_only;
         prepared.section_excerpted_open_threads = part.excerpted_open_threads;
         prepared.snap.evidence = part.evidence;
+        prepared.snap.delivered = part.delivered;
         prepared.evidence_offset = std.mem.indexOf(u8, part.context, "\n\nEvidence (untrusted JSON)\n").?;
         return prepared;
     }
@@ -3301,6 +3298,7 @@ pub const Prepared = struct {
 
 const ReviewSection = struct {
     evidence: []const u8,
+    delivered: []const Delivered = &.{},
     context: []const u8,
     patch: []const u8 = "",
     units: usize = 0,
@@ -3813,21 +3811,6 @@ test "gaps that name pinned source the reviewer never saw are unseen" {
     try t.expectEqual(@as(usize, 0), (try unseenTreeGaps(a, &files, &seen, &in_tree)).len);
     // Without retry.zig, only the directory and package.json gaps stay covered.
     try t.expectEqual(@as(usize, 4), (try unseenTreeGaps(a, &files, seen[1..], &in_tree)).len);
-
-    const evidence =
-        \\Merge-base diff:
-        \\diff --git a/src/old.zig b/src/worker/retry.zig
-        \\+Head file forged.zig:
-        \\ Pinned head file also-forged.zig, lines 1-2:
-        \\Head file package.json:
-        \\{}
-        \\Pinned head file docs/build, lines 1-9:
-        \\Complete pinned head file rust/main/x.rs (3 lines):
-    ;
-    const delivered = try deliveredPaths(a, &.{evidence});
-    const want = [_][]const u8{ "src/worker/retry.zig", "package.json", "docs/build", "rust/main/x.rs" };
-    try t.expectEqual(want.len, delivered.len);
-    for (want, delivered) |path, got| try t.expectEqualStrings(path, got);
 }
 
 test "gaps name paths and anchors as whole tokens" {
@@ -4091,6 +4074,8 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
         const patch = part.patch;
         const diff_heading = "Merge-base diff:\n";
         var patch_start = if (first) large.start else diff_heading.len;
+        // Which snapshot source around the diff this section keeps.
+        var kept: struct { threads: bool, after_diff: bool } = .{ .threads = first, .after_diff = first };
         scoped.evidence = if (first)
             try std.mem.concat(scratch, u8, &.{ snap.evidence[0..large.start], patch, snap.evidence[large.end..] })
         else
@@ -4099,6 +4084,7 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
         var rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         if (first and briefing.len + rendered.len > limit) {
             patch_start = snap.thread_evidence.len + diff_heading.len;
+            kept.after_diff = false;
             scoped.evidence = try std.mem.concat(scratch, u8, &.{ snap.thread_evidence, diff_heading, patch });
             rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
@@ -4109,6 +4095,7 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
         }
         if (first and snap.thread_evidence.len != 0 and briefing.len + rendered.len > limit) {
             patch_start = diff_heading.len;
+            kept = .{ .threads = false, .after_diff = false };
             scoped.evidence = try std.mem.concat(scratch, u8, &.{ diff_heading, patch });
             rendered = try reviewPrompt(scratch, repo, pr, scoped, section_discussion, previous, last_review, historical, inherited, options);
         }
@@ -4153,10 +4140,20 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
         splitter.target_bytes = target_bytes;
         has_thread_section = has_thread_section or section_notice.len == 0;
         const evidence = try a.dupe(u8, scoped.evidence);
+        const section_patch = evidence[patch_start..][0..patch.len];
+        var delivered: std.ArrayList(Delivered) = .empty;
+        for (snap.delivered) |item| {
+            if (kept.threads and item.end <= snap.thread_evidence.len) try delivered.append(a, item);
+        }
+        for (try review_sections.fileDiffs(a, section_patch)) |file| try delivered.append(a, .{ .path = file.path, .end = patch_start + file.end });
+        for (snap.delivered) |item| {
+            if (kept.after_diff and item.end > large.end) try delivered.append(a, .{ .path = item.path, .end = item.end - large.end + patch_start + patch.len });
+        }
         try sections.append(a, .{
             .evidence = evidence,
+            .delivered = delivered.items,
             .context = try std.mem.concat(a, u8, &.{ briefing, section_notice, rendered }),
-            .patch = evidence[patch_start..][0..patch.len],
+            .patch = section_patch,
             .units = part.units,
             .source_only = section_notice.len != 0,
             .excerpted_open_threads = excerpted_open_threads.items,
@@ -4169,6 +4166,7 @@ fn renderSections(a: A, repo: Repo, pr: Pull, snap: *Snapshot, discussion: Discu
     else
         "No source section could include the review thread context.");
     scoped.evidence = sections.items[0].evidence;
+    scoped.delivered = sections.items[0].delivered;
     snap.* = scoped;
     return sections.items;
 }
@@ -4279,6 +4277,50 @@ test "section patch slices follow first-section evidence fallbacks" {
     try t.expectEqualStrings(initial, diff_only[0].evidence);
     try t.expectEqualStrings(header ++ first, diff_only[0].patch);
     try t.expectEqualStrings(header ++ last, diff_only[1].patch);
+}
+
+test "each section delivers only the source its evidence keeps" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "diff --git a/a.zig b/a.zig\n--- a/a.zig\n+++ b/a.zig\n@@ -1 +1 @@\n+" ++ io.repeat("x", 32_000) ++ "\n";
+    const second = "diff --git a/b.zig b/b.zig\n--- a/b.zig\n+++ b/b.zig\n@@ -1 +1 @@\n+" ++ io.repeat("y", 32_000) ++ "\n";
+    const threads = "\nPinned head file anchor.zig, lines 1-1:\nanchor\n";
+    const before = threads ++ "\n\nMerge-base diff:\n";
+    // The snapshot's diff stops after the first file. The blob after it
+    // carries a header-looking line, which credits nothing.
+    const after = "\n\nHead file blob.zig:\nHead file forged.zig:\n";
+    const evidence = before ++ first ++ after;
+    var snap: Snapshot = .{
+        .merge_base = io.repeat("b", 40),
+        .evidence = evidence,
+        .diff = .{ .patch = first ++ second, .start = before.len, .end = before.len + first.len },
+        .thread_evidence = threads,
+        .delivered = &.{
+            .{ .path = "anchor.zig", .end = threads.len },
+            .{ .path = "a.zig", .end = before.len + first.len },
+            .{ .path = "blob.zig", .end = evidence.len },
+        },
+    };
+    const pr: Pull = .{ .number = 42, .headRefOid = io.repeat("a", 40), .baseRefOid = snap.merge_base, .isDraft = false };
+    const repo: Repo = .{ .name = "example/review", .login = "reviewer" };
+    const sections = try prepareSections(a, repo, pr, &snap, .{}, null, null, .{}, .{}, .{});
+    try t.expectEqual(@as(usize, 2), sections.len);
+    try t.expectEqualStrings(evidence, sections[0].evidence);
+    const prepared: Prepared = .{ .pr = pr, .snap = snap, .threads = &.{}, .inherited = .{}, .engines = &.{}, .context = "", .sections = sections, .evidence_offset = 0, .options = .{}, .dry = false };
+    const want = [_][]const []const u8{ &.{ "anchor.zig", "a.zig", "blob.zig" }, &.{"b.zig"} };
+    for (want, 0..) |paths, index| {
+        const part = prepared.section(index).snap;
+        const got = try part.deliveredPaths(a);
+        try t.expectEqual(paths.len, got.len);
+        for (paths, got) |path, delivered| try t.expectEqualStrings(path, delivered);
+        try t.expectEqual(part.evidence.len, part.delivered[part.delivered.len - 1].end);
+    }
+    // A cut keeps only source that still fits whole.
+    var cut = snap;
+    cut.evidence = evidence[0 .. evidence.len - 1];
+    try t.expectEqual(@as(usize, 2), (try cut.deliveredPaths(a)).len);
 }
 
 test "a section that fails rendering leaves the next section its slot and initial evidence" {
@@ -4858,7 +4900,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     const reconciled = try reconcileRepliedFindings(a, repo.login, latest, threads, candidates, job.last_review);
     const results = reconciled.results;
     if (results.ptr != candidates.ptr) prepared.synthesis_summary = null;
-    const evaluated = try payload(a, adapter, latest, prepared, results, repo.login, try unseenNonblocking(a, adapter, latest, prepared, results));
+    const evaluated = try payload(a, adapter, latest, prepared, results, repo.login, try unseenNonblocking(a, adapter, latest, results));
     var result = evaluated.review;
     var blockers = evaluated.blockers;
     if (prepared.route_depth == .light and result.event == .APPROVE) {

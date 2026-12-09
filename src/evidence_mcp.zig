@@ -739,10 +739,26 @@ pub fn ledgerPath(a: A, state: []const u8, repo: []const u8, number: u32, head: 
     return io.fmt(a, "{s}/{d}-{s}.jsonl", .{ try std.fs.path.join(a, &.{ state, ledger_directory, repo }), number, head });
 }
 
-/// Paths served to any tool session in the ledger. None when it cannot be read.
-pub fn servedPaths(a: A, ledger: []const u8) ![]const []const u8 {
+/// Paths served to these tool sessions in the ledger. None without a session
+/// or when the ledger cannot be read.
+pub fn servedPaths(a: A, ledger: []const u8, sessions: []const []const u8) ![]const []const u8 {
+    if (sessions.len == 0) return &.{};
+    const text = io.readFile(std.Io.Dir.cwd(), a, ledger, ledger_read_limit) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+    const Line = struct { session: []const u8 = "", served: []const Range = &.{} };
     var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for ((try readLedger(a, ledger, "")).served) |range| try paths.put(a, range.path, {});
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const entry = io.parse(a, Line, line) catch continue;
+        for (sessions) |session| {
+            if (!eq(u8, entry.session, session)) continue;
+            for (entry.served) |range| try paths.put(a, range.path, {});
+            break;
+        }
+    }
     return paths.keys();
 }
 
@@ -898,6 +914,9 @@ pub const Session = struct {
 
         try review.object.put(a, "findings", .{ .array = kept });
         try review.object.put(a, "evidence_requests", .{ .array = std.json.Array.init(a) });
+        // The shadow gate credits this session's reads to the review. A key the
+        // reviewer wrote itself still fails the strict review parse.
+        try review.object.put(a, "evidence_session", if (review.object.contains("evidence_session")) .{ .bool = false } else .{ .string = self.id });
         if (gaps.items.len != 0) {
             try review.object.put(a, "complete", .{ .bool = false });
             var merged = std.json.Array.init(a);
@@ -1270,11 +1289,14 @@ test "evidence server refuses sensitive, linked, traversal and oversize reads an
     try t.expectEqual(@as(usize, 3), history.served.len);
     try t.expect(rangeServes(history.served, "src/a.zig", 2) and rangeServes(history.served, "src/a.zig", 3));
     try t.expect(!rangeServes(history.served, "src/a.zig", 1));
-    // The shadow gate reads each served path once, and nothing from a missing ledger.
-    const served = try servedPaths(a, fixture.ledger);
+    // The shadow gate credits a session with its own reads, each path once,
+    // and nothing without a session or from a missing ledger.
+    const served = try servedPaths(a, fixture.ledger, &.{"s1"});
     try t.expectEqual(@as(usize, 1), served.len);
     try t.expectEqualStrings("src/a.zig", served[0]);
-    try t.expectEqual(@as(usize, 0), (try servedPaths(a, "/nonexistent/ledger.jsonl")).len);
+    try t.expectEqual(@as(usize, 0), (try servedPaths(a, fixture.ledger, &.{"s2"})).len);
+    try t.expectEqual(@as(usize, 0), (try servedPaths(a, fixture.ledger, &.{})).len);
+    try t.expectEqual(@as(usize, 0), (try servedPaths(a, "/nonexistent/ledger.jsonl", &.{"s1"})).len);
     const ledger = try io.readFile(std.Io.Dir.cwd(), a, fixture.ledger, 1024 * 1024);
     try t.expect(std.mem.indexOf(u8, ledger, "SECRET") == null);
     try t.expectEqual(@as(usize, 1 + 32), std.mem.count(u8, ledger, "\n"));
@@ -1604,6 +1626,10 @@ test "tool reviewer findings need a served pinned line and a normal session" {
     const passed = try session.finish(cmd, terminal_success, try toolReview(a, "src/a.zig", 4, "return queue.push(item);"));
     const review = try core.parseReview(a, passed);
     try t.expect(review.complete and review.findings.len == 1 and review.coverage_gaps.len == 0);
+    try t.expectEqualStrings("s1", review.evidence_session.?);
+    // Only the gate names the session. A reviewer's own key fails the strict parse.
+    const named = try std.mem.concat(a, u8, &.{ "{\"evidence_session\":\"s9\",", (try toolReview(a, "src/a.zig", 4, "return queue.push(item);"))[1..] });
+    try t.expectError(error.InvalidReview, core.parseReview(a, try session.finish(cmd, terminal_success, named)));
     try t.expect(std.mem.indexOf(u8, passed, "source_quote") == null);
     const verified = try target.verifiedSource(a);
     try t.expect(std.mem.startsWith(u8, verified, "Pinned head file src/a.zig, lines 1-4:\nconst one = 1;\n"));

@@ -23,6 +23,8 @@ pub const PinnedEvidence = struct {
     partial: []const core.EvidenceRequest = &.{},
     limited: bool = false,
     omitted: core.EvidenceOmissions = .{},
+    // Head files whose source `source` carries.
+    delivered: []const []const u8 = &.{},
 
     fn verificationSource(self: PinnedEvidence) []const u8 {
         return self.source[0 .. self.proof_bytes orelse self.source.len];
@@ -343,6 +345,8 @@ fn combineSections(a: io.A, earlier: []const core.ReviewerResult, current: []con
             !keptAll(review.incomplete_nonblocking_gaps, pass.review.incomplete_nonblocking_gaps))
             combined.material_complete = false;
         review.observations = try mergeUnique(a, []const u8, review.observations, pass.review.observations, core.max_review_observations);
+        combined.delivered = try mergeUnique(a, []const u8, combined.delivered, pass.delivered, std.math.maxInt(usize));
+        combined.evidence_sessions = try mergeUnique(a, []const u8, combined.evidence_sessions, pass.evidence_sessions, std.math.maxInt(usize));
         review.existing_open_findings = try mergeUnique(a, []const u8, review.existing_open_findings, pass.review.existing_open_findings, 100);
         var prior = review.non_blocking_threads orelse &.{};
         var updated = pass.review.non_blocking_threads orelse &.{};
@@ -395,6 +399,11 @@ fn keptAll(merged: []const []const u8, added: []const []const u8) bool {
         } else return false;
     }
     return true;
+}
+
+fn withSession(a: io.A, sessions: []const []const u8, review: core.Review) ![]const []const u8 {
+    const session = review.evidence_session orelse return sessions;
+    return mergeUnique(a, []const u8, sessions, &.{session}, std.math.maxInt(usize));
 }
 
 fn mergeUnique(a: io.A, comptime T: type, earlier: []const T, current: []const T, limit: usize) ![]const T {
@@ -451,7 +460,8 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
         outcome.material_evidence_limited = outcome.material_evidence_limited or limited;
     }
     if (!completing) progress.initial_evidence_limited = outcome.evidence_limited;
-    outcome.failure = try fullReviews(a, reviewer, plan, progress, applied, context, required);
+    const prompted = try std.mem.concat(a, []const u8, &.{ try plan.prepared.snap.deliveredPaths(a), screened.delivered });
+    outcome.failure = try fullReviews(a, reviewer, plan, progress, applied, context, prompted, required);
     if (outcome.failure != null) return outcome;
     if (progress.results.len != required) {
         if (plan.providers.len -| @popCount(progress.malformed_reviewers) < required) {
@@ -528,7 +538,7 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
     return outcome;
 }
 
-fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress, applied: routing.Decision, context: []const u8, required: usize) !?anyerror {
+fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProgress, applied: routing.Decision, context: []const u8, delivered: []const []const u8, required: usize) !?anyerror {
     const parallel = applied.depth == .multi and supportsParallel(@TypeOf(reviewer));
     var tried: u8 = 0;
     var provider_failure: ?anyerror = null;
@@ -577,6 +587,8 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
                 .review = review,
                 .lens_index = request.lens_index,
                 .material_complete = core.materialComplete(review, &.{}, &.{}),
+                .delivered = delivered,
+                .evidence_sessions = try withSession(a, &.{}, review),
             };
             try plan.prepared.recordSectionThreadContext(a, &result);
             progress.results = try std.mem.concat(a, core.ReviewerResult, &.{ progress.results, &.{result} });
@@ -718,6 +730,8 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
             updated.review = if (review.complete and recipient.prior_visible) review else try core.preserveFindings(a, result.review, review);
             updated.material_complete = material_complete;
             updated.undelivered_requests = recipient.missing;
+            updated.delivered = try mergeUnique(a, []const u8, result.delivered, evidence.delivered, std.math.maxInt(usize));
+            updated.evidence_sessions = try withSession(a, result.evidence_sessions, review);
             try plan.prepared.recordSectionThreadContext(a, &updated);
             if (plan.prepared.section_source_only and result.section_thread_context_recorded) {
                 // A later excerpt cannot clear an open finding the earlier pass saw.
@@ -921,6 +935,8 @@ const MockReviewer = struct {
     failed_synthesizer: ?core.Engine = null,
     invalid_synthesizers: u8 = 0,
     synthesis_output: []const u8 = verified_singleton,
+    // When set, each review pass reports an evidence tool session named from this prefix.
+    sessions: ?struct { a: io.A, prefix: []const u8 } = null,
 
     pub fn available(self: *MockReviewer, engine: core.Engine) bool {
         return self.unavailable_engine != engine;
@@ -947,6 +963,13 @@ const MockReviewer = struct {
         }
         if (self.failed_engine == engine) return error.CodexFailed;
         if (self.malformed_engine == engine) return "{}";
+        if (self.sessions) |sessions| {
+            var plain = self.*;
+            plain.sessions = null;
+            plain.count -= 1;
+            const raw = try plain.routeReview(engine, model, schema, prompt);
+            return io.fmt(sessions.a, "{{\"evidence_session\":\"{s}-{s}\",{s}", .{ sessions.prefix, @tagName(engine), raw[1..] });
+        }
         if (std.mem.indexOf(u8, prompt, completion_instructions) != null) {
             if (self.completion_output) |reply| return reply;
         }
@@ -1124,6 +1147,45 @@ test "completion resumes just the requesting reviewer and forwards supported fin
     try t.expectEqual(@as(u8, 1), finished.report.?.evidence_passes);
     try t.expect(finished.review_results.?[0].review.complete);
     try t.expectEqual(@as(usize, 1), finished.review_results.?[0].review.findings.len);
+}
+
+test "each reviewer is credited with only the source and sessions of its own passes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plan = sample_plan;
+    plan.screen = .{ .floor = .{ .depth = .multi, .reliability = true }, .ask_model = false };
+    plan.prepared.snap.delivered = &.{ .{ .path = "work.zig", .end = 4 }, .{ .path = "cut.zig", .end = 5 } };
+    var first: MockReviewer = .{ .request_source = true, .sessions = .{ .a = a, .prefix = "first" } };
+    const pending = try run(a, &first, plan);
+    try t.expect(pending.report == null);
+    plan.progress = try io.parse(a, core.RouteProgress, try io.json(a, pending.progress));
+    const requests = plan.progress.completion_requests.?;
+    plan.completion_evidence = .{ .source = "caller source", .provided = requests, .delivered = &.{"caller.zig"} };
+
+    var second: MockReviewer = .{ .sessions = .{ .a = a, .prefix = "second" } };
+    const finished = try run(a, &second, plan);
+    try t.expectEqualSlices(core.Engine, &.{.codex}, second.calls[0..second.count]);
+    const results = finished.progress.results;
+    try t.expectEqual(@as(usize, 2), results.len);
+    // Only codex asked for and received the caller excerpt, in a second session.
+    const want = [_]struct { engine: core.Engine, delivered: []const []const u8, sessions: []const []const u8 }{
+        .{ .engine = .codex, .delivered = &.{ "work.zig", "caller.zig" }, .sessions = &.{ "first-codex", "second-codex" } },
+        .{ .engine = .claude, .delivered = &.{"work.zig"}, .sessions = &.{"first-claude"} },
+    };
+    for (want, results) |expected, result| {
+        try t.expectEqual(expected.engine, result.engine);
+        try t.expectEqual(expected.delivered.len, result.delivered.len);
+        for (expected.delivered, result.delivered) |path, got| try t.expectEqualStrings(path, got);
+        try t.expectEqual(expected.sessions.len, result.evidence_sessions.len);
+        for (expected.sessions, result.evidence_sessions) |session, got| try t.expectEqualStrings(session, got);
+    }
+
+    // Sections union what each engine saw across them.
+    const merged = try combineSections(a, results[0..1], &.{.{ .engine = .codex, .review = results[0].review, .delivered = &.{ "caller.zig", "other.zig" }, .evidence_sessions = &.{"third-codex"} }}, .full);
+    try t.expectEqual(@as(usize, 3), merged[0].delivered.len);
+    try t.expectEqual(@as(usize, 3), merged[0].evidence_sessions.len);
 }
 
 test "an evidence omission is visible context but cannot verify a finding" {

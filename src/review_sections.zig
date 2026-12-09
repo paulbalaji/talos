@@ -38,6 +38,44 @@ pub fn includesHeadPath(patch: []const u8, path: []const u8) bool {
     return false;
 }
 
+pub const FileDiff = struct { path: []const u8, end: usize };
+
+/// The head path of each file diff in `patch` and the offset where it ends.
+/// Git prefixes every content line, so only its own file headers start a line
+/// with "diff --git ", and the path comes from that header block. Deletions
+/// and names Git quoted are left out.
+pub fn fileDiffs(a: std.mem.Allocator, patch: []const u8) ![]const FileDiff {
+    var files: std.ArrayList(FileDiff) = .empty;
+    var current: ?[]const u8 = null;
+    var end: usize = 0;
+    var offset: usize = 0;
+    while (true) {
+        const next = nextBlock(patch, &offset);
+        if (next == null or next.?.file) {
+            if (current) |path| try files.append(a, .{ .path = path, .end = end });
+        }
+        const block = next orelse break;
+        if (block.file) current = headSide(patch[block.start..block.end]);
+        end = block.end;
+    }
+    return files.items;
+}
+
+fn headSide(header: []const u8) ?[]const u8 {
+    var renamed: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, header, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "deleted file mode ")) return null;
+        if (std.mem.startsWith(u8, line, "+++ ")) {
+            if (!std.mem.startsWith(u8, line, "+++ b/")) return null;
+            return std.mem.trimEnd(u8, line["+++ b/".len..], "\t\r");
+        }
+        if (std.mem.startsWith(u8, line, "rename to ")) renamed = line["rename to ".len..];
+    }
+    if (renamed) |name| return if (std.mem.startsWith(u8, name, "\"")) null else name;
+    return headerPath(header);
+}
+
 // Head-side lines a hunk changed. A deletion keeps the two lines around it.
 pub const ChangedSpan = struct { path: []const u8, first: u32, last: u32 };
 
@@ -239,6 +277,35 @@ test "changed spans widen hunks by four lines and reject unreadable headers" {
     try t.expectEqual(null, try changedSpans(a, "diff --git \"a/\\t\" \"b/\\t\"\nBinary files differ\n"));
     try t.expectEqual(null, try changedSpans(a, renamed ++ "@@ -1 +bad @@\n+a\n"));
     try t.expectEqual(null, try changedSpans(a, "not a diff"));
+}
+
+test "file diffs take head paths from Git's file headers only" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A changed path containing " b/" names itself, not the path after it,
+    // and an added line that reads like a header names nothing.
+    const spaced = "diff --git a/x b/src/core.zig b/x b/src/core.zig\nindex 1..2 100644\n--- a/x b/src/core.zig\t\n+++ b/x b/src/core.zig\t\n@@ -1 +1 @@\n-a\n+++ b/src/store.zig\n";
+    const renamed = "diff --git a/old.ts b/new.ts\nsimilarity index 90%\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n@@ -1 +1 @@\n-a\n+b\n";
+    const patch = spaced ++ renamed ++
+        "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n" ++
+        "diff --git a/img.png b/img.png\nindex 1..2 100644\nBinary files a/img.png and b/img.png differ\n" ++
+        "diff --git \"a/\\t\" \"b/\\t\"\n--- \"a/\\t\"\n+++ \"b/\\t\"\n@@ -1 +1 @@\n-a\n+b\n" ++
+        "diff --git a/a.ts b/moved.ts\nsimilarity index 100%\nrename from a.ts\nrename to moved.ts\n";
+    const files = try fileDiffs(a, patch);
+    const want = [_]FileDiff{
+        .{ .path = "x b/src/core.zig", .end = spaced.len },
+        .{ .path = "new.ts", .end = spaced.len + renamed.len },
+        .{ .path = "img.png", .end = std.mem.indexOf(u8, patch, "diff --git \"a/").? },
+        .{ .path = "moved.ts", .end = patch.len },
+    };
+    try t.expectEqual(want.len, files.len);
+    for (want, files) |expected, file| {
+        try t.expectEqualStrings(expected.path, file.path);
+        try t.expectEqual(expected.end, file.end);
+    }
+    try t.expectEqual(@as(usize, 0), (try fileDiffs(a, "+++ b/src/core.zig\n")).len);
 }
 
 test "source plan counts clipped hunks and metadata separately" {
