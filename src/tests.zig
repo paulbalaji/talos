@@ -1637,16 +1637,20 @@ test "replied review paraphrases stay on their original threads across heads" {
     try t.expect(std.mem.startsWith(u8, fake.posted_result.?.body, "Existing findings remain open."));
     try t.expect(std.mem.indexOf(u8, fake.posted_result.?.body, deployments) == null);
 
-    // A new trigger that reads like the answered point posts only when it cites
-    // the earlier thread. Uncited, it folds into that thread and stays local.
+    // Once reviewers agree the author's decline stands, a new trigger that reads
+    // like the answered point posts only when it cites the earlier thread.
+    // Uncited, it folds into that thread and stays local. After a fix it posts,
+    // since it may be a regression.
     var reworded = findings[0];
     reworded.body = "If either core deployment succeeds while the other is pending, setup captures suite snapshots too early and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before taking snapshots.";
     var distinct = reworded;
     distinct.body = "Unlike deploy-thread, if either core deployment succeeds while the other is pending, setup captures suite snapshots too early and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before taking snapshots.";
     var unrelated = findings[0];
     unrelated.body = "The hook logs the funded deployer key in plain text, so CI artifacts expose it. Redact the key before logging.";
-    for ([_]core.Finding{ reworded, distinct, unrelated }, [_]usize{ 0, 1, 1 }) |candidate, posted| {
+    const Disposition = @typeInfo(@typeInfo(@TypeOf(response.non_blocking_threads)).optional.child).pointer.child;
+    for ([_]core.Finding{ reworded, distinct, unrelated, reworded }, [_]usize{ 0, 1, 1, 1 }, [_]bool{ false, false, false, true }) |candidate, posted, fixed| {
         response.findings = &.{ findings[0], candidate };
+        response.non_blocking_threads = &[_]Disposition{.{ .id = "deploy-thread", .reason = "The hook matches the other suites.", .disposition = if (fixed) .fixed else .rebutted }};
         fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
         job = .{ .number = fixture_pull.number, .head = head };
         const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;

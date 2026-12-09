@@ -12,7 +12,8 @@
    {
     "id": "PRRT_kwDOGhryTs67B-aE",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10124#discussion_r4671008355",
-    "body": "**P2.** codex — The ordering fix in PRRT\\_kwDOGhryTs66PzPR defers the ownership transfer. The CLI then writes it to an independently submittable file. An immediately permitted transfer can execute from that file while an earlier owner-only update is still pending, causing the update to revert once the AccessManager loses ownership. Preserve the dependency in the execution artifact and release the transfer only after the earlier update succeeds."
+    "body": "**P2.** codex — The ordering fix in PRRT\\_kwDOGhryTs66PzPR defers the ownership transfer. The CLI then writes it to an independently submittable file. An immediately permitted transfer can execute from that file while an earlier owner-only update is still pending, causing the update to revert once the AccessManager loses ownership. Preserve the dependency in the execution artifact and release the transfer only after the earlier update succeeds.",
+    "outcome": "deferred"
    }
   ]
  },
@@ -29,7 +30,8 @@
    {
     "id": "PRRT_kwDOGhryTs6895wh",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4724533437",
-    "body": "**P3.** If one core deployment rejects, the setup hook fails before the other deployment settles, so it can keep changing shared test state while later suites run. Wait for both deployments to settle before reporting failures."
+    "body": "**P3.** If one core deployment rejects, the setup hook fails before the other deployment settles, so it can keep changing shared test state while later suites run. Wait for both deployments to settle before reporting failures.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -46,12 +48,14 @@
    {
     "id": "PRRT_kwDOGhryTs6895wh",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4724533437",
-    "body": "**P3.** If one core deployment rejects, the setup hook fails before the other deployment settles, so it can keep changing shared test state while later suites run. Wait for both deployments to settle before reporting failures."
+    "body": "**P3.** If one core deployment rejects, the setup hook fails before the other deployment settles, so it can keep changing shared test state while later suites run. Wait for both deployments to settle before reporting failures.",
+    "outcome": "rebutted"
    },
    {
     "id": "PRRT_kwDOGhryTs68-2yZ",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4724943166",
-    "body": "**P3.** If one core deployment rejects while the other is pending, the setup hook exits before taking suite snapshots and the pending deployment can keep writing state during teardown. Wait for both deployments to settle before failing the hook."
+    "body": "**P3.** If one core deployment rejects while the other is pending, the setup hook exits before taking suite snapshots and the pending deployment can keep writing state during teardown. Wait for both deployments to settle before failing the hook.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -68,7 +72,8 @@
    {
     "id": "PRRT_kwDOGhryTs68-2yd",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4724943171",
-    "body": "**P3.** If setOwner succeeds but balance restoration or impersonation cleanup fails, a rerun sees the deployer as owner and skips the unfinished cleanup. Retry failed cleanup RPCs while the previous owner and balance are still available."
+    "body": "**P3.** If setOwner succeeds but balance restoration or impersonation cleanup fails, a rerun sees the deployer as owner and skips the unfinished cleanup. Retry failed cleanup RPCs while the previous owner and balance are still available.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -85,7 +90,8 @@
    {
     "id": "PRRT_kwDOGhryTs683-Kj",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4721980535",
-    "body": "**P3.** If setCap succeeds but updateAuthority fails, the next apply submits setCap again because reconciliation discards the stored cap for unauthorized minters. Retain that cap for planning and skip setCap when it already matches."
+    "body": "**P3.** If setCap succeeds but updateAuthority fails, the next apply submits setCap again because reconciliation discards the stored cap for unauthorized minters. Retain that cap for planning and skip setCap when it already matches.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -102,17 +108,20 @@
    {
     "id": "PRRT_kwDOGhryTs6895wh",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4724533437",
-    "body": "**P3.** If one core deployment rejects, the setup hook fails before the other deployment settles, so it can keep changing shared test state while later suites run. Wait for both deployments to settle before reporting failures."
+    "body": "**P3.** If one core deployment rejects, the setup hook fails before the other deployment settles, so it can keep changing shared test state while later suites run. Wait for both deployments to settle before reporting failures.",
+    "outcome": "rebutted"
    },
    {
     "id": "PRRT_kwDOGhryTs68-2yZ",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4724943166",
-    "body": "**P3.** If one core deployment rejects while the other is pending, the setup hook exits before taking suite snapshots and the pending deployment can keep writing state during teardown. Wait for both deployments to settle before failing the hook."
+    "body": "**P3.** If one core deployment rejects while the other is pending, the setup hook exits before taking suite snapshots and the pending deployment can keep writing state during teardown. Wait for both deployments to settle before failing the hook.",
+    "outcome": "rebutted"
    },
    {
     "id": "PRRT_kwDOGhryTs69neYx",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4742237213",
-    "body": "**P3.** If either core deployment rejects while the other is pending, setup fails before the suite snapshots exist and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before reporting setup errors."
+    "body": "**P3.** If either core deployment rejects while the other is pending, setup fails before the suite snapshots exist and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before reporting setup errors.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -129,7 +138,8 @@
    {
     "id": "PRRT_kwDOGhryTs6895wl",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4724533445",
-    "body": "**P3.** If setOwner mines and balance restoration or impersonation cleanup fails, the next deployment sees the deployer as owner and skips the unfinished cleanup. Record pending cleanup and finish it before checking the owner on retry."
+    "body": "**P3.** If setOwner mines and balance restoration or impersonation cleanup fails, the next deployment sees the deployer as owner and skips the unfinished cleanup. Record pending cleanup and finish it before checking the owner on retry.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -146,7 +156,8 @@
    {
     "id": "PRRT_kwDOGhryTs69neZT",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4742237258",
-    "body": "**P2.** The update path reads the owner even when \\`includeOwnership\\` is false. If a token rejects \\`owner()\\` with a revert reason, this throw aborts the update before it generates any limit corrections. Skip the owner read when the update has ownership reconciliation disabled."
+    "body": "**P2.** The update path reads the owner even when \\`includeOwnership\\` is false. If a token rejects \\`owner()\\` with a revert reason, this throw aborts the update before it generates any limit corrections. Skip the owner read when the update has ownership reconciliation disabled.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -163,7 +174,8 @@
    {
     "id": "PRRT_kwDOGhryTs69neZC",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10136#discussion_r4742237240",
-    "body": "**P3.** When update receives an Aevo minter absent from the constructor config, read omits that minter and the planner treats it as missing. Repeated calls can emit writes even after the minter matches the desired state. Include minters from the incoming config in the read before computing drift."
+    "body": "**P3.** When update receives an Aevo minter absent from the constructor config, read omits that minter and the planner treats it as missing. Repeated calls can emit writes even after the minter matches the desired state. Include minters from the incoming config in the read before computing drift.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -180,7 +192,8 @@
    {
     "id": "PRRT_kwDOGhryTs68pfM0",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10137#discussion_r4715769831",
-    "body": "**P3.** If a reorg replaces the selected height between the cap and outstanding reads, the shared block number can pair the old cap with the replacement count and report zero mint headroom even when both blocks had room. Pin the state calls by block hash."
+    "body": "**P3.** If a reorg replaces the selected height between the cap and outstanding reads, the shared block number can pair the old cap with the replacement count and report zero mint headroom even when both blocks had room. Pin the state calls by block hash.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -197,7 +210,8 @@
    {
     "id": "PRRT_kwDOGhryTs67-_Mn",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10151#discussion_r4697395354",
-    "body": "**P1.** This reopens resolved thread PRRT\\_kwDOGhryTs67-Nwg with new evidence from the current head. On a non-sequence chain with a late or negative index.from, spawn anchors after the hook's first leaf. initialize then calls prepare\\_snapshot (store.rs:181) before the hook has any local insertion rows. In recover\\_snapshot, missing\\_prefix is true only if at least one row exists, so it is false here, and the replay over zero rows saves an empty frontier. Later, confirm sees has\\_snapshot true and calls advance\\_snapshot. The first confirmed insertion has an index K&gt;0, so ingest fails with Non-contiguous Merkle history. The transaction rolls back before the confirmed\\_height UPDATE, which stops confirmation for all four event types on that domain. A restart heals it only if the unconfirmed insertion rows still exist when prepare\\_snapshot runs. If the runtime rewinds the suffix, the empty frontier is restored and the failure repeats. The new test misses this because it calls prepare\\_snapshot by hand after ingestion. Fix: in advance\\_snapshot, when the stored snapshot has leaf\\_count 0 and the first new leaf\\_index is not 0, discard the snapshot and continue the confirmation instead of returning an error. Alternatively, skip saving an empty frontier at initialize when the anchor is not at the hook's genesis."
+    "body": "**P1.** This reopens resolved thread PRRT\\_kwDOGhryTs67-Nwg with new evidence from the current head. On a non-sequence chain with a late or negative index.from, spawn anchors after the hook's first leaf. initialize then calls prepare\\_snapshot (store.rs:181) before the hook has any local insertion rows. In recover\\_snapshot, missing\\_prefix is true only if at least one row exists, so it is false here, and the replay over zero rows saves an empty frontier. Later, confirm sees has\\_snapshot true and calls advance\\_snapshot. The first confirmed insertion has an index K&gt;0, so ingest fails with Non-contiguous Merkle history. The transaction rolls back before the confirmed\\_height UPDATE, which stops confirmation for all four event types on that domain. A restart heals it only if the unconfirmed insertion rows still exist when prepare\\_snapshot runs. If the runtime rewinds the suffix, the empty frontier is restored and the failure repeats. The new test misses this because it calls prepare\\_snapshot by hand after ingestion. Fix: in advance\\_snapshot, when the stored snapshot has leaf\\_count 0 and the first new leaf\\_index is not 0, discard the snapshot and continue the confirmation instead of returning an error. Alternatively, skip saving an empty frontier at initialize when the anchor is not at the hook's genesis.",
+    "outcome": "fixed"
    }
   ]
  },
@@ -214,7 +228,8 @@
    {
     "id": "PRRT_kwDOGhryTs68eHwI",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4710864077",
-    "body": "**P2.** After try\\_handoff stops the fallback once the DB reaches the first buffered leaf and drains pending, next\\_sequence can remain below target\\_count, since boundary\\_probe returns the count at the latest RPC tip. Line 877 then pages \\[next\\_sequence, target) from Explorer. When Explorer has not yet indexed up to that target, Explorer::page rejects the empty result, and with no fallback and no buffered leaf at next\\_sequence this arm returns Err. That drops the connection and buffer, although the live stream would deliver those leaves. The fallback is also None on the first connection when Explorer is configured and after any successful page, so with allowRpcFallback false this can recur on every connection and delay the handoff. Tolerating the error alone would spin, because the RETRY\\_DELAY gate and poll branch require a fallback. Stop paging at or beyond the first live leaf seen on the connection and wait for stream events, or apply the backoff and poll regardless of fallback."
+    "body": "**P2.** After try\\_handoff stops the fallback once the DB reaches the first buffered leaf and drains pending, next\\_sequence can remain below target\\_count, since boundary\\_probe returns the count at the latest RPC tip. Line 877 then pages \\[next\\_sequence, target) from Explorer. When Explorer has not yet indexed up to that target, Explorer::page rejects the empty result, and with no fallback and no buffered leaf at next\\_sequence this arm returns Err. That drops the connection and buffer, although the live stream would deliver those leaves. The fallback is also None on the first connection when Explorer is configured and after any successful page, so with allowRpcFallback false this can recur on every connection and delay the handoff. Tolerating the error alone would spin, because the RETRY\\_DELAY gate and poll branch require a fallback. Stop paging at or beyond the first live leaf seen on the connection and wait for stream events, or apply the backoff and poll regardless of fallback.",
+    "outcome": "fixed"
    }
   ]
  },
@@ -231,7 +246,8 @@
    {
     "id": "PRRT_kwDOGhryTs6-IzGx",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4756644149",
-    "body": "**P2.** run\\_loop now starts RpcFallback at first only when explorer is None and allow\\_rpc\\_indexing\\_fallback is true. The restart after stream\\_with\\_timeout checks only whether fallback is None or finished. With allow\\_rpc\\_indexing\\_fallback false, fallback starts as None, so any session end starts RPC log indexing from the floor on every reconnect. That includes a socket drop, an Explorer live-start marker timeout, a rollback, or a clean close. This ignores the operator setting and adds RPC load, possibly against providers the operator disabled for log indexing. Fix: gate this restart on self.allow\\_rpc\\_indexing\\_fallback. Keep the escalation that the Explorer page error arm relies on when the flag is true."
+    "body": "**P2.** run\\_loop now starts RpcFallback at first only when explorer is None and allow\\_rpc\\_indexing\\_fallback is true. The restart after stream\\_with\\_timeout checks only whether fallback is None or finished. With allow\\_rpc\\_indexing\\_fallback false, fallback starts as None, so any session end starts RPC log indexing from the floor on every reconnect. That includes a socket drop, an Explorer live-start marker timeout, a rollback, or a clean close. This ignores the operator setting and adds RPC load, possibly against providers the operator disabled for log indexing. Fix: gate this restart on self.allow\\_rpc\\_indexing\\_fallback. Keep the escalation that the Explorer page error arm relies on when the flag is true.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -248,7 +264,8 @@
    {
     "id": "PRRT_kwDOGhryTs6-ELwl",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4754665842",
-    "body": "**P3.** GCS can return metadata for 100 objects in a page, but the client rejects the page above 64 KiB before checking the names. A fresh signer whose prefix contains enough unrelated objects with long names can therefore fall back to full history replay. Request only object names and the next page token, and reduce the page size to fit the response limit."
+    "body": "**P3.** GCS can return metadata for 100 objects in a page, but the client rejects the page above 64 KiB before checking the names. A fresh signer whose prefix contains enough unrelated objects with long names can therefore fall back to full history replay. Request only object names and the next page token, and reduce the page size to fit the response limit.",
+    "outcome": "deferred"
    }
   ]
  },
@@ -265,7 +282,8 @@
    {
     "id": "PRRT_kwDOGhryTs6-IzG9",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10158#discussion_r4756644167",
-    "body": "**P2.** bootstrap\\_frontier makes only two attempts. It returns None both when chain\\_start proves the signer is not fresh and when RPC or Explorer reads fail or time out. Startup cannot tell those cases apart and never retries. On a fresh classic (single/fallback) validator, a brief RPC outage at startup leaves tree empty, so run\\_checkpoint\\_submitters starts the live worker from zero with an indexing floor of 0. The current checkpoint then stays unsigned until every leaf from 0 is indexed and replayed. Before this change, the classic tip submitter started at the chain tip. Fix: keep retrying while chain\\_start returns Err, and fall back to replay only on Ok(None)."
+    "body": "**P2.** bootstrap\\_frontier makes only two attempts. It returns None both when chain\\_start proves the signer is not fresh and when RPC or Explorer reads fail or time out. Startup cannot tell those cases apart and never retries. On a fresh classic (single/fallback) validator, a brief RPC outage at startup leaves tree empty, so run\\_checkpoint\\_submitters starts the live worker from zero with an indexing floor of 0. The current checkpoint then stays unsigned until every leaf from 0 is indexed and replayed. Before this change, the classic tip submitter started at the chain tip. Fix: keep retrying while chain\\_start returns Err, and fall back to replay only on Ok(None).",
+    "outcome": "deferred"
    }
   ]
  },
@@ -282,7 +300,8 @@
    {
     "id": "PRRT_kwDOGhryTs69wq4H",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4746251379",
-    "body": "**P3.** If a fetch completes after its timeout and its continuation runs before the delayed timer callback, the transport returns the response even after the attempt limit or request deadline has elapsed. Check the monotonic clock before returning a successful response and route expired attempts through the existing timeout handling."
+    "body": "**P3.** If a fetch completes after its timeout and its continuation runs before the delayed timer callback, the transport returns the response even after the attempt limit or request deadline has elapsed. Check the monotonic clock before returning a successful response and route expired attempts through the existing timeout handling.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -299,7 +318,8 @@
    {
     "id": "PRRT_kwDOGhryTs69yPzR",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4746937220",
-    "body": "**P3.** Expired cooldowns leave their URL keys in the provider's map. A long-lived provider that rotates RPC URLs accumulates entries for retired endpoints that failed, including any credentials embedded in those URLs. Prune expired entries when recording a cooldown."
+    "body": "**P3.** Expired cooldowns leave their URL keys in the provider's map. A long-lived provider that rotates RPC URLs accumulates entries for retired endpoints that failed, including any credentials embedded in those URLs. Prune expired entries when recording a cooldown.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -316,12 +336,14 @@
    {
     "id": "PRRT_kwDOGhryTs69wq4H",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4746251379",
-    "body": "**P3.** If a fetch completes after its timeout and its continuation runs before the delayed timer callback, the transport returns the response even after the attempt limit or request deadline has elapsed. Check the monotonic clock before returning a successful response and route expired attempts through the existing timeout handling."
+    "body": "**P3.** If a fetch completes after its timeout and its continuation runs before the delayed timer callback, the transport returns the response even after the attempt limit or request deadline has elapsed. Check the monotonic clock before returning a successful response and route expired attempts through the existing timeout handling.",
+    "outcome": "rebutted"
    },
    {
     "id": "PRRT_kwDOGhryTs69xYOJ",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4746562226",
-    "body": "**P3.** If response processing stalls the event loop past the attempt timeout, the transport promise can resolve before the timeout callback runs. The wrapper then returns the late response, even past the 60 second request deadline, and skips failover when time remains. Check the monotonic clock when the attempt settles and route an expired attempt through the timeout path."
+    "body": "**P3.** If response processing stalls the event loop past the attempt timeout, the transport promise can resolve before the timeout callback runs. The wrapper then returns the late response, even past the 60 second request deadline, and skips failover when time remains. Check the monotonic clock when the attempt settles and route an expired attempt through the timeout path.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -338,12 +360,14 @@
    {
     "id": "PRRT_kwDOGhryTs69yPzR",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4746937220",
-    "body": "**P3.** Expired cooldowns leave their URL keys in the provider's map. A long-lived provider that rotates RPC URLs accumulates entries for retired endpoints that failed, including any credentials embedded in those URLs. Prune expired entries when recording a cooldown."
+    "body": "**P3.** Expired cooldowns leave their URL keys in the provider's map. A long-lived provider that rotates RPC URLs accumulates entries for retired endpoints that failed, including any credentials embedded in those URLs. Prune expired entries when recording a cooldown.",
+    "outcome": "rebutted"
    },
    {
     "id": "PRRT_kwDOGhryTs69yuci",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4747143149",
-    "body": "**P3.** When a long lived provider reuses this store across metadata refreshes or RPC key rotations, every retired URL that entered cooldown stays in memory until the provider is destroyed. Prune expired entries from the store, including URLs that will never be looked up again."
+    "body": "**P3.** When a long lived provider reuses this store across metadata refreshes or RPC key rotations, every retired URL that entered cooldown stays in memory until the provider is destroyed. Prune expired entries from the store, including URLs that will never be looked up again.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -360,7 +384,8 @@
    {
     "id": "PRRT_kwDOGhryTs69yuck",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4747143151",
-    "body": "**P3.** The HTTP date patterns accept arbitrary weekday names. A malformed future Retry-After can override a valid RateLimit-Reset and fail a read when no backup is available. Require an RFC 9110 weekday token in each date format before honoring the wait."
+    "body": "**P3.** The HTTP date patterns accept arbitrary weekday names. A malformed future Retry-After can override a valid RateLimit-Reset and fail a read when no backup is available. Require an RFC 9110 weekday token in each date format before honoring the wait.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -377,17 +402,20 @@
    {
     "id": "PRRT_kwDOGhryTs69wq4H",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4746251379",
-    "body": "**P3.** If a fetch completes after its timeout and its continuation runs before the delayed timer callback, the transport returns the response even after the attempt limit or request deadline has elapsed. Check the monotonic clock before returning a successful response and route expired attempts through the existing timeout handling."
+    "body": "**P3.** If a fetch completes after its timeout and its continuation runs before the delayed timer callback, the transport returns the response even after the attempt limit or request deadline has elapsed. Check the monotonic clock before returning a successful response and route expired attempts through the existing timeout handling.",
+    "outcome": "rebutted"
    },
    {
     "id": "PRRT_kwDOGhryTs69xYOJ",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4746562226",
-    "body": "**P3.** If response processing stalls the event loop past the attempt timeout, the transport promise can resolve before the timeout callback runs. The wrapper then returns the late response, even past the 60 second request deadline, and skips failover when time remains. Check the monotonic clock when the attempt settles and route an expired attempt through the timeout path."
+    "body": "**P3.** If response processing stalls the event loop past the attempt timeout, the transport promise can resolve before the timeout callback runs. The wrapper then returns the late response, even past the 60 second request deadline, and skips failover when time remains. Check the monotonic clock when the attempt settles and route an expired attempt through the timeout path.",
+    "outcome": "rebutted"
    },
    {
     "id": "PRRT_kwDOGhryTs69yucp",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10171#discussion_r4747143162",
-    "body": "**P3.** If response processing delays the timeout callback, the transport can return success after the request deadline because it clears the timer and accepts the result without checking elapsed time. Check the monotonic attempt cutoff before returning a response and handle late results as timeouts."
+    "body": "**P3.** If response processing delays the timeout callback, the transport can return success after the request deadline because it clears the timer and accepts the result without checking elapsed time. Check the monotonic attempt cutoff before returning a response and handle late results as timeouts.",
+    "outcome": "rebutted"
    }
   ]
  },
@@ -404,7 +432,8 @@
    {
     "id": "PRRT_kwDOGhryTs69wgM3",
     "url": "https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10172#discussion_r4746177785",
-    "body": "**P2.** A batch with an unfinished predecessor reverts before any inner call runs, so Step 6c can reject a valid proposal and send the operator looking for an inner call failure. Execute planned predecessors first and report any remaining unmet dependency directly."
+    "body": "**P2.** A batch with an unfinished predecessor reverts before any inner call runs, so Step 6c can reject a valid proposal and send the operator looking for an inner call failure. Execute planned predecessors first and report any remaining unmet dependency directly.",
+    "outcome": "fixed"
    }
   ]
  }

@@ -138,9 +138,10 @@ fn contentWords(body: []const u8, buffer: *[max_content_words][]const u8) ?[]con
 }
 
 // Same-anchor overlap with a finding the author already answered. Rewordings of
-// a declined point keep most of its content words. A different trigger at the
-// same line shares far fewer. Callers let a citation of the earlier thread
-// override this, since a reviewer reporting a new trigger is told to cite it.
+// a declined point keep many of its content words. A different trigger at the
+// same line shares fewer. Callers fold only into a declined thread, and let a
+// citation of it override this, since a reviewer reporting a new trigger is
+// told to cite it.
 pub fn overlaps(earlier: []const u8, later: []const u8) bool {
     var earlier_buffer: [max_content_words][]const u8 = undefined;
     var later_buffer: [max_content_words][]const u8 = undefined;
@@ -148,8 +149,8 @@ pub fn overlaps(earlier: []const u8, later: []const u8) bool {
     const second = contentWords(later, &later_buffer) orelse return false;
     var shared: usize = 0;
     for (first) |word| shared += @intFromBool(contains(second, word));
-    // At least 6 shared words, and 40% of the shorter finding's words.
-    return shared >= 6 and shared * 5 >= @min(first.len, second.len) * 2;
+    // At least 6 shared words, and 30% of the shorter finding's words.
+    return shared >= 6 and shared * 10 >= @min(first.len, second.len) * 3;
 }
 
 test "overlap separates a reworded answered finding from another trigger at the line" {
