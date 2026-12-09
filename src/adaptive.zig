@@ -526,14 +526,7 @@ fn runSection(a: io.A, reviewer: anytype, plan: Plan) !Outcome {
         else
             "\n\nEvidence (untrusted JSON)\n";
         const evidence_offset = std.mem.indexOf(u8, context, marker) orelse plan.prepared.evidence_offset;
-        // Lines Talos re-read for verified tool findings back the synthesis like any pinned excerpt.
-        const tool_source = try toolEvidence(a, reviewer);
-        if (tool_source.len == 0) {
-            try synthesize(a, reviewer, plan, &outcome, context[evidence_offset..], additional, verify_claims);
-        } else {
-            const tool_context = try std.mem.concat(a, u8, &.{ context[evidence_offset..], tool_evidence_heading, try io.json(a, tool_source) });
-            try synthesize(a, reviewer, plan, &outcome, tool_context, try std.mem.concat(a, u8, &.{ additional, "\n", tool_source }), verify_claims);
-        }
+        try synthesize(a, reviewer, plan, &outcome, context[evidence_offset..], additional, verify_claims);
     } else outcome.report = try report(a, plan, progress.*, applied);
     return outcome;
 }
@@ -600,13 +593,43 @@ fn fullReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.RouteProg
 
 const tool_evidence_heading = "\n\nPinned source Talos re-read for tool reviewer findings (untrusted JSON string)\n";
 
-fn toolEvidence(a: io.A, reviewer: anytype) ![]const u8 {
-    const Reviewer = switch (@typeInfo(@TypeOf(reviewer))) {
+fn Underlying(comptime T: type) type {
+    return switch (@typeInfo(T)) {
         .pointer => |pointer| pointer.child,
-        else => @TypeOf(reviewer),
+        else => T,
     };
-    if (comptime !@hasDecl(Reviewer, "toolEvidence")) return "";
-    return reviewer.toolEvidence(a);
+}
+
+/// Pinned source for synthesis beyond the section evidence: lines Talos
+/// re-read for verified tool findings and, when verifying claims, source each
+/// claim's reviewer was served, in what the prompt can still hold. Quotes
+/// from either back the synthesis like any pinned excerpt.
+fn toolEvidence(a: io.A, reviewer: anytype, input: workflow.SynthesisInput, results: []const core.ReviewerResult, verify_claims: bool) !struct {
+    verified: []const u8 = "",
+    served: []const u8 = "",
+} {
+    const Reviewer = Underlying(@TypeOf(reviewer));
+    if (comptime !@hasDecl(Reviewer, "toolEvidence")) return .{};
+    const verified = try reviewer.toolEvidence(a);
+    if (!verify_claims or comptime !@hasDecl(Reviewer, "servedSource")) return .{ .verified = verified };
+    const used = input.prompt.len + tool_evidence_heading.len + (try io.json(a, verified)).len;
+    // JSON escaping grows source text. The caller rechecks the limit.
+    return .{ .verified = verified, .served = try reviewer.servedSource(a, results, (core.review_context_limit -| used) / 10 * 9) };
+}
+
+fn withToolSource(a: io.A, evidence: []const u8, pinned: []const u8, tool_source: []const u8) !struct { context: []const u8, additional: []const u8 } {
+    if (tool_source.len == 0) return .{ .context = evidence, .additional = pinned };
+    return .{
+        .context = try std.mem.concat(a, u8, &.{ evidence, tool_evidence_heading, try io.json(a, tool_source) }),
+        .additional = try std.mem.concat(a, u8, &.{ pinned, "\n", tool_source }),
+    };
+}
+
+/// Keeps each synthesis response with the claims it judged, so a dropped
+/// claim can be explained later. Providers can run without a session log.
+fn recordSynthesis(a: io.A, reviewer: anytype, engine: core.Engine, input: workflow.SynthesisInput, raw: []const u8, accepted: bool) void {
+    if (comptime !@hasDecl(Underlying(@TypeOf(reviewer)), "recordSynthesis")) return;
+    reviewer.recordSynthesis(a, .{ .engine = engine, .accepted = accepted, .claims = input.claims, .output = raw });
 }
 
 fn supportsParallel(comptime T: type) bool {
@@ -745,15 +768,22 @@ fn completeReviews(a: io.A, reviewer: anytype, plan: Plan, progress: *core.Route
     return !deferred;
 }
 
-fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context: []const u8, additional: []const u8, verify_claims: bool) !void {
+fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, evidence: []const u8, pinned: []const u8, verify_claims: bool) !void {
     const progress = &outcome.progress;
     const earlier = if (plan.prepared.context_update) progress.sections.results else &.{};
-    const discussion: ?workflow.PriorDiscussion = if (plan.prepared.pr.author) |author| .{
+    const discussion: ?workflow.PriorDiscussion = if (plan.prepared.pr.author) |author| if (verify_claims) .{
         .threads = plan.prepared.threads,
         .reviewer = plan.repo.login,
         .author = author.login,
-    } else null;
-    const input = try workflow.synthesisInput(a, context, progress.results, earlier, if (verify_claims) discussion else null);
+    } else null else null;
+    const tool_source = try toolEvidence(a, reviewer, try workflow.synthesisInput(a, evidence, progress.results, earlier, discussion), progress.results, verify_claims);
+    var source = try withToolSource(a, evidence, pinned, try std.mem.concat(a, u8, &.{ tool_source.verified, tool_source.served }));
+    var input = try workflow.synthesisInput(a, source.context, progress.results, earlier, discussion);
+    if (input.prompt.len > core.review_context_limit and tool_source.served.len != 0) {
+        source = try withToolSource(a, evidence, pinned, tool_source.verified);
+        input = try workflow.synthesisInput(a, source.context, progress.results, earlier, discussion);
+    }
+    const additional = source.additional;
     const prompt = input.prompt;
     if (!verify_claims and (input.retained.len == 0 or prompt.len > core.review_context_limit)) {
         outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
@@ -797,11 +827,13 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
             if (!verify_claims) {
                 const filtered = workflow.removeRetainedDuplicates(a, raw, candidates, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
                     error.InvalidSynthesis => {
+                        recordSynthesis(a, reviewer, engine, input, raw, false);
                         progress.rejected_synthesizers |= bit;
                         continue;
                     },
                     else => return err,
                 };
+                recordSynthesis(a, reviewer, engine, input, raw, true);
                 outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
                 outcome.report.?.synthesis_provider = engine;
                 outcome.review_results = filtered;
@@ -809,11 +841,13 @@ fn synthesize(a: io.A, reviewer: anytype, plan: Plan, outcome: *Outcome, context
             }
             const checked = workflow.verify(a, raw, candidates, plan.prepared.snap.evidence, additional, input.retained) catch |err| switch (err) {
                 error.InvalidSynthesis => {
+                    recordSynthesis(a, reviewer, engine, input, raw, false);
                     progress.rejected_synthesizers |= bit;
                     continue;
                 },
                 else => return err,
             };
+            recordSynthesis(a, reviewer, engine, input, raw, true);
             outcome.review_results = checked.results;
             outcome.synthesis_summary = checked.summary;
             outcome.report = try report(a, plan, progress.*, appliedDecision(plan, progress.*));
@@ -2372,4 +2406,70 @@ test "synthesis can verify a claim against source Talos re-read for a tool revie
     try t.expect(verified.review_results.?[0].review.complete);
     try t.expect(std.mem.indexOf(u8, with.mock.prompts[2], tool_evidence_heading) != null);
     try t.expect(std.mem.indexOf(u8, with.mock.prompts[0], tool_evidence_heading) == null);
+}
+
+test "synthesis verifies a claim against source its reviewer was served and keeps the response" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ServedReviewer = struct {
+        mock: MockReviewer,
+        served: []const u8,
+        room: usize = 0,
+        sessions: []const []const u8 = &.{},
+        records: [2]?workflow.SynthesisRecord = @splat(null),
+
+        pub fn available(self: *@This(), engine: core.Engine) bool {
+            return self.mock.available(engine);
+        }
+        pub fn starts(self: *@This()) u32 {
+            return self.mock.starts();
+        }
+        pub fn routeReview(self: *@This(), engine: core.Engine, model: ?[]const u8, schema: []const u8, prompt: []const u8) ![]const u8 {
+            return self.mock.routeReview(engine, model, schema, prompt);
+        }
+        pub fn toolEvidence(_: *@This(), _: io.A) ![]const u8 {
+            return "";
+        }
+        pub fn servedSource(self: *@This(), _: io.A, results: []const core.ReviewerResult, room: usize) ![]const u8 {
+            self.room = room;
+            for (results) |result| {
+                if (result.review.findings.len != 0) self.sessions = result.evidence_sessions;
+            }
+            return self.served;
+        }
+        pub fn recordSynthesis(self: *@This(), _: io.A, record: workflow.SynthesisRecord) void {
+            for (&self.records) |*slot| if (slot.* == null) {
+                slot.* = record;
+                return;
+            };
+        }
+    };
+    var plan = sample_plan;
+    plan.screen = .{ .floor = .{ .depth = .multi, .reliability = true }, .ask_model = false };
+    const source = "Pinned head file work.zig, lines 11-13:\nfn retry() !void {\n    return pending.pop();\n}\n";
+    var reviewer: ServedReviewer = .{ .mock = .{ .singleton = true, .sessions = .{ .a = a, .prefix = "s" } }, .served = source };
+    const verified = try run(a, &reviewer, plan);
+    try t.expectEqual(@as(usize, 1), verified.review_results.?[0].review.findings.len);
+    try t.expect(verified.review_results.?[0].review.complete);
+    // Only the claiming reviewer's own session is asked for, within the prompt limit.
+    try t.expectEqual(@as(usize, 1), reviewer.sessions.len);
+    try t.expectEqualStrings("s-codex", reviewer.sessions[0]);
+    try t.expect(reviewer.room > 0 and reviewer.room < core.review_context_limit);
+    try t.expect(std.mem.indexOf(u8, reviewer.mock.prompts[2], "    return pending.pop();") != null);
+    const record = reviewer.records[0].?;
+    try t.expect(record.accepted and reviewer.records[1] == null);
+    try t.expectEqual(@as(usize, 1), record.claims.len);
+    try t.expectEqualStrings("work.zig", record.claims[0].finding.path);
+    try t.expectEqualStrings(verified_singleton, record.output);
+
+    // Served source that would overflow the prompt is left out, not the claims.
+    const oversize = try a.alloc(u8, core.review_context_limit);
+    @memset(oversize, 'x');
+    reviewer = .{ .mock = .{ .singleton = true, .sessions = .{ .a = a, .prefix = "s" } }, .served = oversize };
+    const unverified = try run(a, &reviewer, plan);
+    try t.expectEqual(@as(usize, 0), unverified.review_results.?[0].review.findings.len);
+    try t.expect(std.mem.indexOf(u8, reviewer.mock.prompts[2], "xxxx") == null);
+    try t.expect(std.mem.indexOf(u8, reviewer.mock.prompts[2], "Candidate findings") != null);
 }

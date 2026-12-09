@@ -794,6 +794,7 @@ fn recordVerdict(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []con
         .shadow_material_complete = detail.coverage.material_complete,
         .shadow_clean = detail.coverage.shadow_clean,
         .shadow_would_approve = detail.coverage.shadow_would_approve,
+        .own_pr_would_approve = detail.coverage.own_pr_would_approve,
         .approval_lost_to_nonblocking = detail.coverage.approval_lost_to_nonblocking,
         .nonblocking_unseen = detail.coverage.nonblocking_unseen,
         .reviewer_gaps = reviewer_gaps,

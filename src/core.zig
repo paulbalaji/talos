@@ -766,6 +766,9 @@ const Coverage = struct {
     // repository policy. Runs with approvals off can still measure it.
     shadow_clean: bool = false,
     shadow_would_approve: bool = false,
+    // The same gate on a PR by the configured account, which Talos cannot
+    // approve. Local only.
+    own_pr_would_approve: bool = false,
     // Gaps a reviewer called non-blocking that the shadow gate still counts
     // because they name source at the pinned head the reviewer never saw.
     nonblocking_unseen: usize = 0,
@@ -2072,6 +2075,13 @@ fn ownThreadRoot(thread: Thread, login: []const u8) ?Reply {
     return if (std.ascii.eqlIgnoreCase(reviewer.login, login)) root else null;
 }
 
+/// A thread Talos opened with only P3 findings. Left open, it does not
+/// block approval of a later head.
+fn optionalThread(thread: Thread, login: []const u8) bool {
+    const root = ownThreadRoot(thread, login) orelse return false;
+    return std.mem.startsWith(u8, root.body, "**P3.** ");
+}
+
 fn threadFinding(thread: Thread, login: []const u8) ?Finding {
     if (!thread.currentRightAnchor()) return null;
     const root = ownThreadRoot(thread, login) orelse return null;
@@ -2819,6 +2829,9 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const details_start = body.items.len;
     var omitted: usize = 0;
     var repeated: usize = 0;
+    // P3 findings post as before but do not block approval, new or repeated.
+    var new_optional: usize = 0;
+    var repeated_optional: usize = 0;
     var unchanged: std.ArrayList(u8) = .empty;
     var kept_local: std.ArrayList(FindingGroup) = .empty;
     var logged: std.ArrayList(LoggedFinding) = .empty;
@@ -2846,19 +2859,23 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             .body = message.items[0..safePrefix(message.items, finding_body_limit)],
             .published = if (local) .local else if (anchored) .@"inline" else .body,
         });
+        const optional = group.notes.items[0].severity == .P3;
         if (repeats) {
             repeated += 1;
+            repeated_optional += @intFromBool(optional);
         } else if (local) {
             try kept_local.append(a, group);
             try unchanged.appendSlice(a, "\n- ");
             try escape(a, &unchanged, group.path);
             try unchanged.print(a, ":{d}. {s}", .{ group.line, message.items });
         } else if (anchored) {
+            new_optional += @intFromBool(optional);
             try ranked_comments.append(a, .{
                 .comment = .{ .path = group.path, .line = group.line, .body = message.items },
                 .severity = group.notes.items[0].severity,
             });
         } else {
+            new_optional += @intFromBool(optional);
             const before = body.items.len;
             try body.appendSlice(a, "\n\n");
             try escape(a, &body, group.path);
@@ -2928,14 +2945,16 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     }
     var blockers: std.EnumSet(ApprovalBlocker) = .empty;
     blockers.setPresent(.focused_review, !options.general());
-    blockers.setPresent(.new_findings, groups.len != repeated + unchanged_count);
-    blockers.setPresent(.open_findings, open_findings.len != 0 or repeated != 0);
-    const shadow_clean = material_complete and blockers.count() == 0 and firstUnassessedThread(prepared, results) == null;
+    var open_blocking: usize = 0;
+    for (open_findings) |thread| open_blocking += @intFromBool(!optionalThread(thread, login));
+    blockers.setPresent(.new_findings, groups.len != repeated + unchanged_count + new_optional);
+    blockers.setPresent(.open_findings, open_blocking != 0 or repeated != repeated_optional);
+    const shadow_clean = material_complete and blockers.count() == 0 and firstUnassessedThread(prepared, results, login) == null;
     blockers.setPresent(.limited_coverage, !complete);
     var clean = blockers.count() == 0;
     var unassessed_thread: ?UnassessedThread = null;
     if (clean) {
-        unassessed_thread = firstUnassessedThread(prepared, results);
+        unassessed_thread = firstUnassessedThread(prepared, results, login);
         clean = unassessed_thread == null;
         var remaining: usize = 0;
         for (threads) |thread| remaining += @intFromBool(!thread.isResolved and !(prepared.sections.len != 0 and Discussion.automatedThread(thread)));
@@ -2952,7 +2971,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
                 try body.appendSlice(a, "\n- ");
                 try appendThreadReference(a, &body, thread, if (thread.replies.len == 0) "" else thread.replies[0].url);
                 try body.appendSlice(a, ". ");
-                try reviewProse(a, &body, assessmentReason(results[0], thread.id).?);
+                try reviewProse(a, &body, assessmentReason(results[0], thread.id) orelse "A P3 finding does not block approval.");
                 shown += 1;
             }
         }
@@ -3047,9 +3066,9 @@ fn unseenNonblocking(a: A, adapter: anytype, pr: Pull, results: []const Reviewer
     return unseen;
 }
 
-fn firstUnassessedThread(prepared: Prepared, results: []const ReviewerResult) ?UnassessedThread {
+fn firstUnassessedThread(prepared: Prepared, results: []const ReviewerResult, login: []const u8) ?UnassessedThread {
     for (prepared.threads) |thread| {
-        if (thread.isResolved or (prepared.sections.len != 0 and Discussion.automatedThread(thread))) continue;
+        if (thread.isResolved or (prepared.sections.len != 0 and Discussion.automatedThread(thread)) or optionalThread(thread, login)) continue;
         for (results) |result| {
             if (assessmentReason(result, thread.id) == null) return .{ .engine = result.engine, .path = thread.path, .line = thread.line };
         }
@@ -5001,6 +5020,8 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     // Mirror the route and policy gates above for the shadow material gate.
     coverage.shadow_would_approve = evaluated.shadow_clean and prepared.route_depth != .light and
         (prepared.dry or (repo.approvals and !own_pr));
+    coverage.own_pr_would_approve = evaluated.shadow_clean and prepared.route_depth != .light and
+        !prepared.dry and repo.approvals and own_pr and latest.author != null;
     coverage.approval_lost_to_nonblocking = coverage.shadow_would_approve and evaluated.nonblocking_only;
     coverage.folded_into_answered = reconciled.folded.len;
     reviewed.event = result.event;

@@ -60,7 +60,7 @@ const synthesis_instructions =
 ;
 
 const Finding = std.meta.Child(@FieldType(core.Review, "findings"));
-const Claim = struct { claim: usize, engine: core.Engine, finding: Finding };
+pub const Claim = struct { claim: usize, engine: core.Engine, finding: Finding };
 const Disposition = enum { verified, duplicate, refuted, unresolved };
 const Assessment = struct {
     claim: u32,
@@ -94,7 +94,9 @@ pub fn waitsForSynthesis(repo: core.Repo, progress: core.RouteProgress) bool {
 }
 
 const RetainedFinding = struct { finding: Finding, thread_id: ?[]const u8 = null };
-pub const SynthesisInput = struct { prompt: []const u8, retained: []const RetainedFinding = &.{} };
+/// One synthesis response and the claims it judged, kept for later audit.
+pub const SynthesisRecord = struct { engine: core.Engine, accepted: bool, claims: []const Claim, output: []const u8 };
+pub const SynthesisInput = struct { prompt: []const u8, claims: []const Claim = &.{}, retained: []const RetainedFinding = &.{} };
 pub const PriorDiscussion = struct { threads: []const core.Thread, reviewer: []const u8, author: []const u8 };
 
 fn canUseRetainedRoot(finding: Finding, retained: Finding) bool {
@@ -158,7 +160,7 @@ pub fn synthesisInput(a: io.A, context: []const u8, results: []const core.Review
         "Sharing a cause or a proposed fix is insufficient. If one finding describes rejecting valid actions " ++
         "and the other describes allowing invalid actions, assess the second consequence independently against source.\n";
     const budget = @min(8 * 1024, core.review_context_limit -| prompt.len -| heading.len);
-    if (budget == 0) return .{ .prompt = prompt };
+    if (budget == 0) return .{ .prompt = prompt, .claims = claims.items };
     var roots: RetainedRoots = .{ .claims = claims.items, .budget = budget };
     for (earlier) |result| {
         for (result.review.findings) |finding| {
@@ -174,8 +176,8 @@ pub fn synthesisInput(a: io.A, context: []const u8, results: []const core.Review
             try roots.add(a, .{ .finding = finding.finding, .thread_id = thread.id }, excerpt);
         }
     }
-    if (roots.findings.items.len == 0) return .{ .prompt = prompt };
-    return .{ .prompt = try std.mem.concat(a, u8, &.{ prompt, heading, roots.encoded.items }), .retained = roots.findings.items };
+    if (roots.findings.items.len == 0) return .{ .prompt = prompt, .claims = claims.items };
+    return .{ .prompt = try std.mem.concat(a, u8, &.{ prompt, heading, roots.encoded.items }), .claims = claims.items, .retained = roots.findings.items };
 }
 
 pub fn overCapacity(a: io.A, results: []const core.ReviewerResult) !Synthesis {

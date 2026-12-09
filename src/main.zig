@@ -13,6 +13,7 @@ const repo_config = @import("repo_config.zig");
 const queue = @import("queue.zig");
 const routing = @import("routing.zig");
 const adaptive = @import("adaptive.zig");
+const workflow = @import("review_workflow.zig");
 const usage_meter = @import("usage.zig");
 const followup = @import("followup.zig");
 const followup_git = @import("followup_git.zig");
@@ -772,6 +773,40 @@ const ReviewWorker = struct {
     pub fn toolEvidence(self: *ReviewWorker, a: A) ![]const u8 {
         const target = self.evidence_target orelse return "";
         return target.verifiedSource(a);
+    }
+
+    pub fn servedSource(self: *ReviewWorker, a: A, results: []const core.ReviewerResult, room: usize) ![]const u8 {
+        const target = self.evidence_target orelse return "";
+        var env = try evidence_mcp.offlineEnv(a);
+        const cmd: io.Command = .{ .a = a, .env = &env, .cwd = self.tools.scratch, .dir = self.tools.scratch_dir };
+        return target.servedSource(cmd, results, @min(room, evidence_mcp.served_source_limit)) catch |err| switch (err) {
+            error.OutOfMemory => err,
+            else => {
+                std.log.warn("synthesis could not re-read served source for #{d} ({s})", .{ self.prepared.pr.number, @errorName(err) });
+                return "";
+            },
+        };
+    }
+
+    /// Appends the record beside the head's evidence ledger, where ledger
+    /// pruning ages it out. Best effort: the review does not depend on it.
+    pub fn recordSynthesis(self: *ReviewWorker, a: A, record: workflow.SynthesisRecord) void {
+        const pr = self.prepared.pr;
+        const scope = if (self.tools.telemetry) |recorder| recorder.scope else null;
+        const line = io.json(a, .{
+            .at = io.timestamp(),
+            .section = if (scope) |known| known.section else null,
+            .engine = record.engine,
+            .accepted = record.accepted,
+            .claims = record.claims,
+            .output = record.output[0..core.safePrefix(record.output, 128 * 1024)],
+        }) catch return;
+        const written = write: {
+            const ledger = evidence_mcp.ledgerPath(a, self.adapter.db.path, self.adapter.repo.name, pr.number, pr.headRefOid) catch |err| break :write err;
+            std.Io.Dir.cwd().createDirPath(io.system(), std.fs.path.dirname(ledger).?) catch |err| break :write err;
+            break :write evidence_mcp.appendLocked(std.mem.concat(a, u8, &.{ ledger, ".synthesis" }) catch |err| break :write err, std.mem.concat(a, u8, &.{ line, "\n" }) catch |err| break :write err);
+        };
+        written catch |err| std.log.warn("synthesis record for #{d} was not saved ({s})", .{ pr.number, @errorName(err) });
     }
 
     pub fn review(self: *ReviewWorker, engine: core.Engine, prompt: []const u8) ![]const u8 {
