@@ -1736,17 +1736,6 @@ const Main = struct {
         if (work.prepared.inherited.pins.len != 0) {
             work.prepared.inherited = try io.parse(self.a, stack.Context, try io.json(self.a, work.prepared.inherited));
         }
-        if (work.prepared.reused_results) |results| {
-            if (try self.db.paused(repo.name)) return;
-            if (work.publicationBlocked(state.queue_budget)) {
-                try self.keepAnalysis(state, work, results);
-                try self.db.save(state);
-                return;
-            }
-            work.adapter.db.a = state_allocator;
-            _ = try core.finish(state_allocator, &work.adapter, entry.repo, job, work.prepared, results);
-            return;
-        }
         work.prepared.all_models = work.prepared.options.all_models or
             (repo.routing_mode == .adaptive and work.prepared.options.allowRouting() and
                 (routing.messageVerificationChanged(repo.name, work.adapter.files) or

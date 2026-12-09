@@ -1244,7 +1244,7 @@ test "upgrading baselines existing drafts and reviews their next heads" {
     try t.expectEqual(@as(u32, 43), entry.jobs[0].number);
 }
 
-test "draft findings publish while clean draft approvals wait until ready" {
+test "draft findings publish and clean drafts approve directly" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1258,67 +1258,43 @@ test "draft findings publish while clean draft approvals wait until ready" {
     _ = try core.run(a, &with_issue, configured, &issue_job, .scheduled);
     try t.expectEqual(@as(usize, 1), with_issue.posts);
     try t.expectEqual(.COMMENT, with_issue.posted_result.?.event);
-    try t.expect(!issue_job.awaiting_ready);
 
-    const patch = "diff --git a/watch.rs b/watch.rs\n--- a/watch.rs\n+++ b/watch.rs\n@@ -1 +1 @@\n-old source\n+new source\n";
-    const pinned: core.Snapshot = .{
-        .merge_base = base,
-        .evidence = patch,
-        .diff = .{ .patch = patch, .start = 0, .end = patch.len },
-        .source_tree = io.repeat("d", 40),
-    };
-    var covered: Fake = .{ .a = a, .target = draft, .result = clean, .pinned_snapshot = pinned };
+    var covered: Fake = .{ .a = a, .target = draft, .result = clean };
     var job: core.Job = .{ .number = 42, .head = head };
     const result = (try core.run(a, &covered, configured, &job, .scheduled)).?;
-    try t.expectEqual(.local, result.explanation.?.publication);
-    try t.expectEqualSlices(@TypeOf(result.explanation.?.blockers[0]), &.{.draft}, result.explanation.?.blockers);
-    try t.expect(job.awaiting_ready);
-    try t.expectEqual(@as(usize, 0), covered.posts);
-    job.observeReviewInput(try core.ReviewInput.init(a, configured, draft, base, .{}), false, true);
-    try t.expectEqual(.complete, job.phase);
-
-    covered.target = fixture_pull;
-    const ready_input = try core.ReviewInput.init(a, configured, fixture_pull, base, .{});
-    job.observeReviewInput(ready_input, false, true);
-    try t.expectEqual(.pending, job.phase);
-    const published = (try core.run(a, &covered, configured, &job, .scheduled)).?;
     try t.expectEqual(@as(usize, 1), covered.posts);
-    try t.expectEqual(@as(usize, 1), covered.reviews_run);
     try t.expectEqual(.APPROVE, covered.posted_result.?.event);
-    const plan = published.explanation.?.coverage.coverage_plan.?;
-    try t.expectEqual(.publication, plan.scope);
-    try t.expectEqual(@as(usize, 0), plan.planned_sections);
-    try t.expectEqual(plan.required_source_units, plan.reused_source_units);
-    job.observeReviewInput(ready_input, false, true);
+    try t.expectEqual(@as(usize, 0), result.explanation.?.blockers.len);
+    try t.expect(result.explanation.?.coverage.shadow_would_approve);
+    try t.expectEqual(.posted, job.verdict.?.disposition);
+
+    // Marking the draft ready at the same head does not queue another review.
+    job.observeReviewInput(try core.ReviewInput.init(a, configured, fixture_pull, base, .{}), false, true);
     try t.expectEqual(.complete, job.phase);
 
-    var edited: Fake = .{ .a = a, .target = draft, .result = clean, .pinned_snapshot = pinned };
-    var edited_job: core.Job = .{ .number = 42, .head = head };
-    _ = try core.run(a, &edited, configured, &edited_job, .scheduled);
-    edited.target.isDraft = false;
-    edited.target.body = "Updated rollout plan.";
-    edited_job.observeReviewInput(try core.ReviewInput.init(a, configured, edited.target, base, .{}), false, true);
-    const edited_result = (try core.run(a, &edited, configured, &edited_job, .scheduled)).?;
-    try t.expectEqual(.discussion, edited_result.explanation.?.coverage.coverage_plan.?.scope);
-    try t.expectEqual(@as(usize, 2), edited.reviews_run);
+    // Results saved while drafts waited for ready still decode.
+    var legacy = result;
+    legacy.explanation.?.blockers = &.{.draft};
+    legacy.explanation.?.disposition = null;
+    legacy.explanation.?.publication = .local;
+    const reloaded = try io.parse(a, core.Result, try io.json(a, legacy));
+    try t.expectEqual(.draft, reloaded.explanation.?.publicationReason().?);
+}
 
-    // A new thread at publication time invalidates the no-thread proof.
-    var late: Fake = .{ .a = a, .target = draft, .result = clean, .pinned_snapshot = pinned };
-    var late_job: core.Job = .{ .number = 42, .head = head };
-    _ = try core.run(a, &late, configured, &late_job, .scheduled);
-    late.target.isDraft = false;
-    late.thread_reads = 0;
-    late.late_discussion = &.{.{
-        .id = "late",
-        .isResolved = false,
-        .isOutdated = false,
-        .path = "watch.rs",
-        .line = 1,
-        .replies = &.{.{ .author = .{ .login = "automation[bot]" }, .body = "Failure in rollout signal.", .url = "late" }},
-    }};
-    late_job.observeReviewInput(ready_input, false, true);
-    try t.expectError(error.ThreadsChanged, core.run(a, &late, configured, &late_job, .scheduled));
-    try t.expectEqual(@as(usize, 0), late.posts);
+test "jobs saved while drafts waited for ready still load" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var job = try io.parse(a, core.Job, "{\"number\":42,\"head\":\"" ++ head ++ "\",\"phase\":\"complete\",\"awaiting_ready\":true," ++
+        "\"review_input\":{\"base\":{\"oid\":\"" ++ base ++ "\",\"ref\":\"main\"},\"merge_base\":\"" ++ base ++ "\",\"discussion\":[" ++ io.repeat("0,", 31) ++ "0],\"is_draft\":true}," ++
+        "\"last_review\":{\"head\":\"" ++ head ++ "\",\"base\":{\"oid\":\"" ++ base ++ "\",\"ref\":\"main\"},\"merge_base\":\"" ++ base ++ "\",\"notes\":[],\"clean_source\":{\"key\":[" ++ io.repeat("0,", 31) ++ "0],\"providers\":[\"codex\"],\"route\":\"regular\"}}," ++
+        "\"verdict\":{\"head\":\"" ++ head ++ "\",\"event\":\"COMMENT\",\"complete\":true,\"at\":1,\"publication\":\"local\",\"disposition\":\"draft\"}}");
+    try t.expectEqual(.complete, job.phase);
+    try t.expectEqual(.draft, job.verdict.?.disposition);
+    try t.expect(job.last_review.?.clean_source != null);
+    // Marking it ready at the same head no longer reopens it.
+    job.observeReviewInput(.{ .base = .{ .oid = base, .ref = "main" }, .merge_base = base, .discussion = @splat(0) }, false, true);
+    try t.expectEqual(.complete, job.phase);
 }
 
 test "overflow source sections retain full diff coverage without claiming to assess threads" {

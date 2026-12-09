@@ -4,7 +4,7 @@ Talos reviews open GitHub pull requests, including drafts, from your machine usi
 
 [![Talos dashboard with simulated PRs, stack colors, and review progress](docs/dashboard-queue.png)](#monitor-reviews-locally)
 
-Talos baselines existing PRs and picks up new PRs and new heads. Existing drafts are baselined on upgrade and get reviewed on their next head or when marked ready. Talos can post findings on drafts. A clean draft gets a fresh approval decision when it is marked ready. Each repo can opt into comments and approvals separately.
+Talos baselines existing PRs and picks up new PRs and new heads. Existing drafts are baselined on upgrade and get reviewed on their next head or when marked ready. Drafts go through the same approval gates as ready PRs. Each repo can opt into comments and approvals separately.
 
 ## Use Talos
 
@@ -103,7 +103,7 @@ Scheduled reviews split large diffs on Git hunk boundaries. A large hunk can use
 
 Once Talos decides the review scope, it can run up to three independent source sections at once within the configured reviewer start budget. Each section keeps its own checkpoint and temporary reviewer directories.
 
-For a sectioned review on the same pinned source, new discussion leaves completed source work intact. New human discussion or edits to the PR description get a focused follow-up pass before publication. Automated threads can inform remaining passes. They do not require a new pass on their own. A clean draft with unchanged source and discussion can reuse its review when marked ready.
+For a sectioned review on the same pinned source, new discussion leaves completed source work intact. New human discussion or edits to the PR description get a focused follow-up pass before publication. Automated threads can inform remaining passes. They do not require a new pass on their own.
 
 A new thread containing only automated replies does not invalidate an in-flight review. Edits to reviewed threads and new human threads still require current inputs.
 
