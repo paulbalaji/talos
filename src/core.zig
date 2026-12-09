@@ -505,7 +505,6 @@ pub const ReviewInput = struct {
     base: ReviewBase,
     merge_base: []const u8,
     discussion: [Sha256.digest_length]u8,
-    is_draft: bool = false,
     // Keep the old values for receipts and for the first scan of an older job.
     checks_passed: bool = false,
     material_discussion: ?[Sha256.digest_length]u8 = null,
@@ -518,7 +517,6 @@ pub const ReviewInput = struct {
             .base = .fromPull(pr),
             .merge_base = merge_base,
             .discussion = try discussion.fingerprint(a, repo.login, .legacy),
-            .is_draft = pr.isDraft,
             .material_discussion = try discussion.fingerprint(a, repo.login, .material),
             .description = description.finalResult(),
         };
@@ -704,11 +702,12 @@ pub const Event = enum { COMMENT, APPROVE };
 pub const Inline = struct { path: []const u8, line: u32, side: []const u8 = "RIGHT", body: []const u8 };
 pub const Payload = struct { commit_id: []const u8, event: Event, body: []const u8, comments: []const Inline };
 
+// `draft` is never produced: it only decodes explanations saved while drafts waited for ready.
 const ApprovalBlocker = enum { focused_review, limited_coverage, new_findings, open_findings, unassessed_threads, light_review, approvals_disabled, own_pr, unknown_author, draft };
 const ReviewerCoverage = struct { engine: Engine, complete: bool, gaps: []const []const u8, nonblocking_gaps: []const []const u8 = &.{} };
 const UnassessedThread = struct { engine: Engine, path: []const u8, line: ?u32 };
 pub const CoveragePlan = struct {
-    scope: enum { full, discussion, publication } = .full,
+    scope: enum { full, discussion } = .full,
     required_source_units: usize,
     planned_source_units: usize,
     reused_source_units: usize = 0,
@@ -831,6 +830,7 @@ pub const PublicationDisposition = enum {
     already_published,
     repeated_finding,
     repository_policy,
+    // Never produced: decodes verdicts saved while drafts waited for ready.
     draft,
     own_pr,
     unknown_author,
@@ -876,7 +876,7 @@ pub const ReviewRecord = struct {
     general: bool = false,
 };
 
-const CleanSourceProof = struct { key: [32]u8, providers: []const Engine, route: routing.Depth };
+const CleanSourceProof = struct { key: [32]u8 };
 
 const ReviewNote = struct {
     thread: ?[]const u8 = null,
@@ -911,7 +911,6 @@ pub const Job = struct {
     followup: bool = false,
     // Completed clean reviews that the old policy held for CI get one rereview.
     awaiting_checks: bool = false,
-    awaiting_ready: bool = false,
     // An operator asked to review this head again in full.
     manual_rerun: bool = false,
     followup_id: [16]u8 = @splat(0),
@@ -943,8 +942,7 @@ pub const Job = struct {
     pub fn observeReviewInput(self: *Job, current: ReviewInput, legacy_changed: bool, approvals_enabled: bool) void {
         if (self.phase != .complete) return;
         const discussion_or_diff = if (self.review_input) |old| !old.same(current) else false;
-        const ready_for_approval = self.awaiting_ready and !current.is_draft;
-        const changed = discussion_or_diff or legacy_changed or ((self.awaiting_checks or ready_for_approval) and approvals_enabled);
+        const changed = discussion_or_diff or legacy_changed or (self.awaiting_checks and approvals_enabled);
         if (!changed) {
             if (self.review_input) |*recorded| {
                 recorded.base = current.base;
@@ -3117,7 +3115,6 @@ pub const Prepared = struct {
     section_excerpted_open_threads: []const []const u8 = &.{},
     context_update: bool = false,
     coverage_plan: ?CoveragePlan = null,
-    reused_results: ?[]const ReviewerResult = null,
     evidence_offset: usize,
     route_depth: routing.Depth = .regular,
     options: ReviewOptions,
@@ -3894,7 +3891,6 @@ pub const SavedAnalysis = struct {
 // The same workflow runs against the CLI adapter and deterministic fakes.
 pub fn run(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?Result {
     const prepared = (try prepare(a, adapter, repo, job, mode)) orelse return null;
-    if (prepared.reused_results) |results| return finish(a, adapter, repo, job, prepared, results);
     if (prepared.sections.len != 0) return error.SectionReviewRequiresScheduler;
     const prompt = try withReviewChecks(a, prepared.pr, prepared.context);
     const results = try analyze(a, adapter, prepared.engines, prompt);
@@ -4481,34 +4477,6 @@ fn cleanSourceKey(a: A, repo: Repo, prepared: Prepared) !?[32]u8 {
     return hash.finalResult();
 }
 
-fn readyDraftProof(a: A, repo: Repo, prepared: *Prepared, job: Job, record: ReviewRecord) !bool {
-    if (!job.awaiting_ready or !repo.approvals or prepared.pr.isDraft or !eq(u8, record.head, prepared.pr.headRefOid)) return false;
-    const earlier = job.review_input orelse return false;
-    const latest = prepared.review_input orelse return false;
-    if (!earlier.is_draft or earlier.description == null or !earlier.same(latest)) return false;
-    for (prepared.threads) |thread| if (!thread.isResolved) return false;
-    const proof = record.clean_source orelse return false;
-    if (proof.route == .light or proof.providers.len == 0) return false;
-    const current = (try cleanSourceKey(a, repo, prepared.*)) orelse return false;
-    if (!eq(u8, &proof.key, &current)) return false;
-
-    const results = try a.alloc(ReviewerResult, proof.providers.len);
-    for (proof.providers, results) |engine, *result| {
-        result.* = .{
-            .engine = engine,
-            .review = .{ .complete = true, .summary = "", .findings = &.{}, .existing_open_findings = &.{} },
-        };
-    }
-    prepared.route_depth = proof.route;
-    prepared.sections = &.{};
-    prepared.reused_results = results;
-    prepared.coverage_plan.?.scope = .publication;
-    prepared.coverage_plan.?.planned_sections = 0;
-    prepared.coverage_plan.?.reused_source_units = prepared.coverage_plan.?.required_source_units;
-    prepared.coverage_plan.?.planned_source_units = 0;
-    return true;
-}
-
 fn narrowDiscussion(a: A, repo: Repo, prepared: *Prepared, discussion: Discussion, record: ReviewRecord) !void {
     if (prepared.pr.body.len > description_limit) return;
     const prior = record.clean_source orelse return;
@@ -4581,7 +4549,7 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
     for (discussion.comments) |comment| {
         if (comment.truncated) try snap.markLimited(a, "A PR conversation comment was truncated");
     }
-    const retry_held_approval = (job.awaiting_checks or (job.awaiting_ready and !pr.isDraft)) and repo.approvals;
+    const retry_held_approval = job.awaiting_checks and repo.approvals;
     if (!dry and job.followup and !retry_held_approval and job.review_input != null and job.review_input.?.same(review_input)) {
         job.phase = .complete;
         job.last_failure = null;
@@ -4680,7 +4648,6 @@ pub fn prepare(a: A, adapter: anytype, repo: Repo, job: *Job, mode: RunMode) !?P
     };
     if (!dry) {
         if (job.last_review) |record| {
-            if (try readyDraftProof(a, repo, &prepared, job.*, record)) return prepared;
             const same_head = eq(u8, record.head, pr.headRefOid);
             if ((same_head and job.followup and job.review_input != null) or
                 (!same_head and snap.source_tree != null)) try narrowDiscussion(a, repo, &prepared, discussion, record);
@@ -4711,11 +4678,8 @@ pub fn analyze(a: A, reviewer: anytype, engines: []const Engine, context: []cons
     return results;
 }
 
-fn checkDiscussion(a: A, adapter: anytype, number: u32, original: Discussion, sectioned: bool, reused: bool, login: []const u8) !void {
+fn checkDiscussion(a: A, adapter: anytype, number: u32, original: Discussion, sectioned: bool, login: []const u8) !void {
     var latest = try adapter.reviewDiscussion(number);
-    if (reused) {
-        for (latest.threads) |thread| if (!thread.isResolved) return error.ThreadsChanged;
-    }
     if (sectioned) {
         if (!eq(u8, &(try original.fingerprint(a, login, .section)), &(try latest.fingerprint(a, login, .section)))) return error.ThreadsChanged;
         return;
@@ -4746,7 +4710,6 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     const snap = prepared.snap;
     const original_discussion: Discussion = .{ .threads = threads, .comments = prepared.comments };
     const sectioned = prepared.sections.len != 0;
-    const reused = prepared.reused_results != null;
     const latest = try adapter.pull(job.number);
     try checkOpenTarget(latest, job.number);
     if (!sameTarget(pr, latest)) return error.TargetChanged;
@@ -4755,7 +4718,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         if (!proof.matches(latest.headRefOid, latest.baseRefOid, latest.warpCheckJob())) return error.WarpCheckChanged;
     }
     if (!eq(u8, pr.title, latest.title) or !eq(u8, pr.body, latest.body)) return error.ThreadsChanged;
-    try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
+    try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, repo.login);
     if (supports_stacks) try adapter.checkStack(inherited);
     var reviewed = job.*;
     reviewed.review_input = prepared.review_input;
@@ -4770,20 +4733,15 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     }
     const own_pr = if (latest.author) |author| std.ascii.eqlIgnoreCase(author.login, repo.login) else true;
     reviewed.awaiting_checks = job.awaiting_checks and !repo.approvals and !own_pr and result.event == .APPROVE;
-    reviewed.awaiting_ready = latest.isDraft and repo.approvals and !own_pr and result.event == .APPROVE;
     if (!prepared.dry and result.event == .APPROVE and (!repo.approvals or own_pr)) {
         blockers.setPresent(.approvals_disabled, !repo.approvals);
         if (own_pr) blockers.insert(if (latest.author == null) .unknown_author else .own_pr);
         result.event = .COMMENT;
     }
-    if (latest.isDraft and result.event == .APPROVE) {
-        blockers.insert(.draft);
-        result.event = .COMMENT;
-    }
     var coverage = evaluated.coverage;
     // Mirror the route and policy gates above for the shadow material gate.
     coverage.shadow_would_approve = evaluated.shadow_clean and prepared.route_depth != .light and
-        (prepared.dry or (repo.approvals and !own_pr)) and !latest.isDraft;
+        (prepared.dry or (repo.approvals and !own_pr));
     coverage.approval_lost_to_nonblocking = coverage.shadow_would_approve and evaluated.nonblocking_only;
     reviewed.event = result.event;
     const token = try marker(a, repo, reviewed);
@@ -4818,7 +4776,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         if (!permitted and repeated_body) duplicate = .repeated_finding;
     }
     const disposition: PublicationDisposition = if (permitted) .ready_to_publish else duplicate orelse
-        if (blockers.contains(.draft)) .draft else if (blockers.contains(.own_pr)) .own_pr else if (blockers.contains(.unknown_author)) .unknown_author else if (!enabled) .repository_policy else if (!evaluated.coverage.complete or blockers.contains(.unassessed_threads)) .insufficient_evidence else .no_material_change;
+        if (blockers.contains(.own_pr)) .own_pr else if (blockers.contains(.unknown_author)) .unknown_author else if (!enabled) .repository_policy else if (!evaluated.coverage.complete or blockers.contains(.unassessed_threads)) .insufficient_evidence else .no_material_change;
     const baseline_gap = baselineGap(prepared, results, evaluated, permitted);
     const reasons = try a.alloc(ApprovalBlocker, blockers.count());
     var blocker_iter = blockers.iterator();
@@ -4863,7 +4821,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         }
         if (!eq(u8, pr.title, final.title) or !eq(u8, pr.body, final.body)) return error.ThreadsChanged;
         if (supports_stacks) try adapter.checkStackBeforePost(inherited, final);
-        try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, reused, repo.login);
+        try checkDiscussion(a, adapter, pr.number, original_discussion, sectioned, repo.login);
         if (warning) saved.body = try io.fmt(a, "{s}\n\n{s}", .{ saved.body, approval_warning });
         if (acknowledgement.len != 0) saved.body = try io.fmt(a, "{s}\n\n{s}", .{ saved.body, acknowledgement });
     }
@@ -4875,14 +4833,9 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     if (supports_stacks) try adapter.saveStackContext(pr, snap, result);
     job.review_input = reviewed.review_input;
     job.awaiting_checks = reviewed.awaiting_checks;
-    job.awaiting_ready = reviewed.awaiting_ready;
     job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, baseline_gap == null);
     if (evaluated.review.event == .APPROVE and prepared.route_depth != .light) {
-        if (try cleanSourceKey(a, repo, prepared)) |key| {
-            const providers = try a.alloc(Engine, results.len);
-            for (results, providers) |result_value, *engine| engine.* = result_value.engine;
-            job.last_review.?.clean_source = .{ .key = key, .providers = providers, .route = prepared.route_depth };
-        }
+        if (try cleanSourceKey(a, repo, prepared)) |key| job.last_review.?.clean_source = .{ .key = key };
     }
     job.verdict = .{
         .head = saved.commit_id,

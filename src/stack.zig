@@ -762,11 +762,9 @@ test "draft descendants wait for review and readiness alone preserves stack resu
     try t.expect(!blocked(entry, entry.jobs[0]));
     try t.expect(blocked(entry, entry.jobs[1]));
     entry.jobs[0].phase = .complete;
-    entry.jobs[0].awaiting_ready = true;
     parent.isDraft = false;
     try refresh(&entry, a, &.{ parent, child });
     try t.expectEqual(.complete, entry.jobs[0].phase);
-    try t.expect(entry.jobs[0].awaiting_ready);
     try t.expect(!blocked(entry, entry.jobs[1]));
     const report = try statuses(a, entry);
     try t.expect(!report[0].members[0].is_draft);
