@@ -1,6 +1,6 @@
 # Big Brain: repo memory for Talos
 
-Status: slice 1 in progress (December 2026). Results of slice 0 are on #111. Live tracking is in the [#111](https://github.com/paulbalaji/talos/issues/111).
+Status: slice 1 deployed (December 2026), collecting data. Progress is on #111. Live tracking is in the [#111](https://github.com/paulbalaji/talos/issues/111).
 
 Big Brain lets Talos remember what happened to its past findings, so it stops raising points that were already answered and starts a review of a file knowing that file's history.
 
@@ -37,8 +37,8 @@ GitHub is the only lasting record of findings and what happened to them.
 - #103 and #108 don't address same-PR re-raises. #103 would have scoped none of the 17, and the thread IDs #108 fixed don't feed the inline fold. In 10 of the 17, an answered thread sat on the same path and line and the finding still posted.
 - Exp 0: cross-PR repeats were 0.5% of 622 findings (threshold 2%), and 6.3% of 126 PRs would have had a hit (threshold 5%). Only 1 of those 8 PRs saw an actual repeat. Cross-PR retrieval is deferred, with a re-run on the finding log around Jan 20.
 
-**Slice 1: fold fix and finding log (in progress).**
-- 1a. Find why the same-PR fold misses answered threads, and fix it. Gate: an offline replay over past threads catches the labelled re-raises and folds zero genuinely new triggers. Folded findings stay local with a counter on the verdict, never dropped.
+**Slice 1: fold fix and finding log (deployed Dec 9: #112, #113).**
+- 1a. A finding on the same line as an answered open thread folds into it only when reviewers agreed the author's decline stands, the wording overlaps, and the finding doesn't cite the thread. A fixed or unassessed prior thread never absorbs a new finding, since a repeat there may be a regression. Offline replay over 22 past cases: 17 of 17 re-raises folded and 0 of 4 new triggers, in-sample and leave-one-PR-out. Live recall will be lower until reviewers agree on prior outcomes more often. Folded findings stay local with a counter on the verdict, never dropped.
 - 1b. Append-only `finding` log: repo, PR, head, path, line, severity, the body Talos wrote, published or kept local, and an outcome stored as text. Write-only, no prompt effect. Added with `CREATE TABLE IF NOT EXISTS`, schema version unchanged so rollback binaries still load. The hunk hash waits for slice 2.
 
 **Slice 2: cross-PR knowledge in shadow mode.** Deferred until Exp 0 re-runs on the finding log.
@@ -52,6 +52,6 @@ GitHub is the only lasting record of findings and what happened to them.
 ## Rules that hold in every slice
 
 - **Leads, not verdicts.** A remembered outcome never clears a thread, never counts toward approval and never suppresses a finding on its own. The main risk is a reviewer dropping a real defect because a similar finding was declined before.
-- **Only text Talos wrote.** Entries hold Talos's finding and its assessment, not author replies. A declined entry needs a reply from the operator or an OWNER, MEMBER or COLLABORATOR. Fork PRs never write. Entries go live only after their source PR merges.
+- **Only text Talos wrote.** Entries hold Talos's finding and its assessment, not author replies. The local finding log records every PR, forks included. Cross-PR retrieval will only use entries from non-fork PRs, where a declined outcome comes from a reply by the operator or an OWNER, MEMBER or COLLABORATOR, and only after the source PR merges.
 - **Repo-scoped.** Knowledge from a repo only reaches reviews of that repo, so it only reaches providers already trusted with that source. Private repos stay private: their entries never leave the local database.
 - **Shadow before effect.** Every slice that could change a review runs in shadow first, with the same rollout and live-verification steps as the rest of Talos.
