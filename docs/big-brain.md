@@ -1,6 +1,6 @@
 # Big Brain: repo memory for Talos
 
-Status: research done, slice 1 pending results (December 2026). Live tracking is in the [#111](https://github.com/paulbalaji/talos/issues/111).
+Status: slice 1 in progress (December 2026). Results of slice 0 are on #111. Live tracking is in the [#111](https://github.com/paulbalaji/talos/issues/111).
 
 Big Brain lets Talos remember what happened to its past findings, so it stops raising points that were already answered and starts a review of a file knowing that file's history.
 
@@ -13,7 +13,7 @@ Read-only pass over Talos's own threads, Nov 21 to Dec 8 2026: 600 threads on 74
 | Talos threads with a human reply | 221 | 600 threads |
 | Fixed | 134 | 221 replies |
 | Declined or deferred | 70 | 221 replies |
-| Re-raise of an answered point, same PR | 15 | 3 PRs |
+| Re-raise of an answered point, same PR | 17 | 4 PRs, 144 rereview rounds |
 | Declined finding raised again on a later PR | 1 | 23 accepted pushbacks |
 
 Two things follow:
@@ -33,16 +33,15 @@ GitHub is the only lasting record of findings and what happened to them.
 
 ## Slices
 
-**Slice 0: measure first (in progress).**
-- Re-count same-PR re-raises after #103 (rereview scoping) and #108 (thread IDs in `existing_open_findings`). Before #108, 670 of 1981 open-repeat references were prose that never matched a thread, which plausibly caused some re-raises.
-- Exp 0: cross-PR repeat rate and hit rate from GitHub history, hand-labelled. Kill cross-PR retrieval if repeats are under ~2% of findings and fewer than ~5% of PRs would get a hit.
+**Slice 0: measure first (done, Dec 9).**
+- #103 and #108 don't address same-PR re-raises. #103 would have scoped none of the 17, and the thread IDs #108 fixed don't feed the inline fold. In 10 of the 17, an answered thread sat on the same path and line and the finding still posted.
+- Exp 0: cross-PR repeats were 0.5% of 622 findings (threshold 2%), and 6.3% of 126 PRs would have had a hit (threshold 5%). Only 1 of those 8 PRs saw an actual repeat. Cross-PR retrieval is deferred, with a re-run on the finding log around Jan 20.
 
-**Slice 1: finding ledger.** Only if same-PR re-raises survive #103 and #108.
-- One durable `finding` table: stable id, repo, PR, head, path, line plus hunk hash, severity, the body Talos wrote, published or kept local, and an outcome with timestamps.
-- Written in `finish`, read on rereview, so an answered finding is never raised again on the same PR.
-- Added with `CREATE TABLE IF NOT EXISTS`; schema version unchanged so rollback binaries still load.
+**Slice 1: fold fix and finding log (in progress).**
+- 1a. Find why the same-PR fold misses answered threads, and fix it. Gate: an offline replay over past threads catches the labelled re-raises and folds zero genuinely new triggers. Folded findings stay local with a counter on the verdict, never dropped.
+- 1b. Append-only `finding` log: repo, PR, head, path, line, severity, the body Talos wrote, published or kept local, and an outcome stored as text. Write-only, no prompt effect. Added with `CREATE TABLE IF NOT EXISTS`, schema version unchanged so rollback binaries still load. The hunk hash waits for slice 2.
 
-**Slice 2: cross-PR knowledge in shadow mode.** Only if Exp 0 passes.
+**Slice 2: cross-PR knowledge in shadow mode.** Deferred until Exp 0 re-runs on the finding log.
 - Retrieval by exact changed path, scoped to the repo, with a blob-unchanged check. No embeddings.
 - Hits are recorded on the verdict. Nothing goes into prompts.
 
