@@ -144,6 +144,13 @@ pub fn endedNormally(a: io.A, output: []const u8) bool {
 
 fn finalJson(final: ?[]const u8) ![]const u8 {
     var json = io.trim(u8, final orelse return error.InvalidReview, " \r\n\t");
+    // Kimi sometimes writes a sentence before the answer. Start at the first
+    // fence or unindented object; schema validation still checks the rest.
+    if (!std.mem.startsWith(u8, json, "{") and !std.mem.startsWith(u8, json, "```")) {
+        if (std.mem.indexOf(u8, json, "\n```json\n")) |at| {
+            json = json[at + 1 ..];
+        } else if (std.mem.indexOf(u8, json, "\n{")) |at| json = json[at + 1 ..];
+    }
     if (std.mem.startsWith(u8, json, "```json\n") and std.mem.endsWith(u8, json, "\n```"))
         json = json["```json\n".len .. json.len - "\n```".len];
     return json;
