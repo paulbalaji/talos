@@ -2057,7 +2057,10 @@ byId("history-search").addEventListener("input", renderHistory);
 byId("history-filter").addEventListener("change", renderHistory);
 byId("metrics-range").addEventListener("change", refreshMetrics);
 byId("human-list").addEventListener("keydown", moveHumanSelection);
-document.addEventListener("keydown", (event) => { if (view === "human" && event.target === document.body) moveHumanSelection(event); });
+// The stacked layout scrolls the page, so arrows keep scrolling there.
+document.addEventListener("keydown", (event) => {
+  if (view === "human" && event.target === document.body && !narrowLayout.matches) moveHumanSelection(event);
+});
 const reviewDialog = byId("review-dialog");
 let pressedBackdrop = false;
 function hitReviewBackdrop(event) {
