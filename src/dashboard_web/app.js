@@ -9,6 +9,7 @@ const shortDays = new Intl.DateTimeFormat(undefined, { month: "short", day: "num
 const repoPattern = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i;
 const views = new Set(["queue", "human", "history", "followups", "usage"]);
 const queueMotion = matchMedia("(prefers-reduced-motion: no-preference)");
+const narrowLayout = matchMedia("(max-width: 61rem)");
 const labelNames = {
   all_models: "All models",
   approve: "Approval",
@@ -55,6 +56,10 @@ let followupsSnapshot = null;
 let humanSnapshot = null;
 let humanSending = null;
 let humanArmed = null;
+// The selected head as repo#number@head, and the order it was shown in.
+let humanSelected = null;
+let humanOrder = [];
+let humanNeedsOpen = false;
 // Threads read live from GitHub, by repo, PR and head.
 const humanThreads = new Map();
 let stateUnavailable = false;
@@ -870,15 +875,137 @@ function humanButton(item, decision, label, primary = false, thread = null) {
   return button;
 }
 
+function humanKey(item) {
+  return `${keyOf(item.repo, item.number)}@${item.head}`;
+}
+
+// Keep the selection across refreshes. When the selected head leaves the
+// queue, take the one that now sits where it was.
+function humanSelection(items) {
+  const keys = items.map(humanKey);
+  if (!keys.includes(humanSelected)) {
+    const index = Math.max(0, humanOrder.indexOf(humanSelected));
+    humanSelected = keys[Math.min(index, keys.length - 1)] ?? null;
+    if (items[keys.indexOf(humanSelected)]?.ready === false) humanNeedsOpen = true;
+  }
+  humanOrder = keys;
+  return items.find((item) => humanKey(item) === humanSelected) || null;
+}
+
+function selectHuman(key, reveal = false) {
+  const item = list(humanSnapshot?.items).find((candidate) => humanKey(candidate) === key);
+  if (!item) return;
+  if (key !== humanSelected) {
+    humanSelected = key;
+    humanArmed = null;
+    if (!item.ready) humanNeedsOpen = true;
+    renderHuman();
+  }
+  if (reveal && narrowLayout.matches) byId("human-detail").scrollIntoView({ block: "start" });
+}
+
+function moveHumanSelection(event) {
+  if ((event.key !== "ArrowDown" && event.key !== "ArrowUp") || hasClickModifier(event)) return;
+  const rows = [...byId("human-list").querySelectorAll("[data-human-key]")].filter((row) => !row.closest("details:not([open])"));
+  if (!rows.length) return;
+  event.preventDefault();
+  const current = rows.findIndex((row) => row.dataset.humanKey === humanSelected);
+  const step = event.key === "ArrowDown" ? 1 : -1;
+  const next = rows[current < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, current + step))];
+  selectHuman(next.dataset.humanKey);
+  const row = [...byId("human-list").querySelectorAll("[data-human-key]")].find((node) => node.dataset.humanKey === humanSelected);
+  row?.focus({ preventScroll: true });
+  row?.scrollIntoView({ block: "nearest" });
+}
+
+function chip(label, tone = "", title = "") {
+  const node = element("span", "chip", label);
+  node.dataset.tone = tone;
+  if (title) node.title = title;
+  return node;
+}
+
+function humanHeldOn(item) {
+  return item.class === "threads" ? "Open threads" : "Coverage";
+}
+
+function humanReadiness(item) {
+  if (item.ready) {
+    return chip(item.shadow_clean ? "Shadow clean" : "Ready", "good",
+      item.shadow_clean ? "The shadow gate found nothing to hold on." : "No reviewer gap blocks this head.");
+  }
+  return chip(`${count(item.blocking_gaps)} blocking`, "warning", plural(item.blocking_gaps, "blocking reviewer gap"));
+}
+
+function humanRow(item) {
+  const key = humanKey(item);
+  const row = element("button", "human-row");
+  row.type = "button";
+  row.dataset.humanKey = key;
+  row.dataset.reviewKey = key;
+  if (key === humanSelected) row.setAttribute("aria-current", "true");
+  const heading = element("span", "human-row-title");
+  heading.append(element("span", "review-number", `#${item.number}`), element("span", "review-title", item.title));
+  const meta = element("span", "human-row-meta");
+  const repo = element("span", "review-repo", item.repo.split("/")[1] || item.repo);
+  repo.title = item.repo;
+  meta.append(repo);
+  if (item.draft) meta.append(chip("Draft"));
+  meta.append(chip(humanHeldOn(item), "", list(item.causes).map(humanize).join(", ")), humanReadiness(item));
+  row.append(heading, meta);
+  row.addEventListener("click", () => selectHuman(key, true));
+  const entry = element("li");
+  entry.append(row);
+  return entry;
+}
+
+function humanList(items, empty) {
+  if (!items.length) return element("p", "empty", empty);
+  const ready = items.filter((item) => item.ready);
+  const rest = items.filter((item) => !item.ready);
+  const wrap = element("div");
+  const title = element("h2", "human-group-title", `Ready · ${count(ready.length)}`);
+  title.title = "Shadow clean or no blocking reviewer gaps. Newest first.";
+  const rows = element("ul", "human-rows");
+  rows.append(...ready.map(humanRow));
+  wrap.append(title, ready.length ? rows : element("p", "human-group-empty", "Nothing ready yet."));
+  if (rest.length) {
+    const group = element("details", "human-group");
+    group.open = humanNeedsOpen;
+    group.addEventListener("toggle", () => { humanNeedsOpen = group.open; });
+    const summary = element("summary", "human-group-title", `Needs more · ${count(rest.length)}`);
+    summary.title = "Blocking reviewer gaps. Fewest first.";
+    const more = element("ul", "human-rows");
+    more.append(...rest.map(humanRow));
+    group.append(summary, more);
+    wrap.append(group);
+  }
+  return wrap;
+}
+
+function facts(rows) {
+  const grid = element("dl", "human-facts");
+  for (const [name, value] of rows) {
+    if (!value) continue;
+    const detail = element("dd");
+    detail.append(value);
+    grid.append(element("dt", null, name), detail);
+  }
+  return grid;
+}
+
+function humanSection(title, ...content) {
+  const section = element("section", "human-section");
+  section.append(element("h3", null, title), ...content);
+  return section;
+}
+
 function humanHold(item) {
-  const reasons = item.class === "threads" ? "Open threads" : "Coverage";
-  const status = phaseLabel({ title: reasons, detail: list(item.causes).map(humanize).join(", "), tone: "warning" });
-  status.classList.add("inspectable");
   const plan = item.coverage_plan;
   const omitted = Object.entries(item.evidence_omitted || {}).filter(([, value]) => value > 0)
     .map(([name, value]) => `${humanize(name)} ${value}`).join(", ");
-  return tooltipFor(status, `Held #${item.number}`, [
-    ["Head", item.head.slice(0, 12)],
+  return humanSection("Held on", facts([
+    ["Held on", humanHeldOn(item)],
     ["Blockers", list(item.blockers).map(humanize).join(", ")],
     ["Causes", list(item.causes).map(humanize).join(", ")],
     ["Snapshot", list(item.coverage_reasons).join("; ")],
@@ -887,46 +1014,57 @@ function humanHold(item) {
     ["Evidence omitted", omitted],
     ["Per-file delivery", "Not recorded yet"],
     ["Saved", date(item.at)],
-  ]);
+  ]));
+}
+
+function gapList(label, texts, tone) {
+  const heading = element("p", "human-gap-label", `${label} · ${count(texts.length)}`);
+  heading.dataset.tone = tone;
+  const items = element("ul", "coverage-list");
+  for (const text of texts) items.append(element("li", null, text));
+  return [heading, items];
 }
 
 function humanGaps(item) {
-  const gaps = list(item.gaps);
-  const blocking = gaps.reduce((sum, gap) => sum + list(gap.blocking).length, 0);
-  const nonblocking = gaps.reduce((sum, gap) => sum + list(gap.nonblocking).length, 0);
-  if (!blocking && !nonblocking) return "—";
-  const details = element("details", "human-gaps");
-  details.dataset.detailId = `${keyOf(item.repo, item.number)}:${item.head}:gaps`;
-  details.append(element("summary", null, phrase([blocking && plural(blocking, "blocking gap"), nonblocking && `${count(nonblocking)} non-blocking`])));
-  const items = element("ul", "coverage-list");
-  for (const gap of gaps) {
-    for (const text of list(gap.blocking)) items.append(element("li", null, `${humanize(gap.engine)}: ${text}`));
-    for (const text of list(gap.nonblocking)) items.append(element("li", "minor", `${humanize(gap.engine)}, non-blocking: ${text}`));
-  }
-  details.append(items);
-  return details;
+  const engines = list(item.gaps).filter((gap) => list(gap.blocking).length || list(gap.nonblocking).length);
+  if (!engines.length) return humanSection("Reviewer gaps", element("p", "minor", "No reviewer gaps."));
+  return humanSection("Reviewer gaps", ...engines.map((gap) => {
+    const engine = element("div", "human-engine");
+    const name = element("h4", null, humanize(gap.engine));
+    name.append(element("span", "minor", gap.complete ? " · complete" : " · incomplete"));
+    engine.append(name);
+    if (list(gap.blocking).length) engine.append(...gapList("Blocking", gap.blocking, "warning"));
+    if (list(gap.nonblocking).length) engine.append(...gapList("Non-blocking", gap.nonblocking, ""));
+    return engine;
+  }));
 }
 
 function humanShadow(item) {
   const title = item.shadow_would_approve ? "Would approve" : item.shadow_clean ? "Clean" : "Held";
-  const status = phaseLabel({ title, tone: item.shadow_would_approve ? "good" : "" });
-  status.classList.add("inspectable");
-  return tooltipFor(status, "Shadow gate", [
+  const verdict = element("span", "phase-text", title);
+  verdict.dataset.tone = item.shadow_would_approve ? "good" : "";
+  return humanSection("Shadow gate", facts([
+    ["Verdict", verdict],
     ["Material evidence", item.material_complete ? "Complete" : "Incomplete"],
     ["Clean", item.shadow_clean ? "Yes" : "No"],
     ["Would approve", item.shadow_would_approve ? "Yes" : "No"],
     ["Unseen non-blocking gaps", item.nonblocking_unseen ? count(item.nonblocking_unseen) : ""],
-  ]);
+  ]));
 }
 
 function humanActions(item) {
-  const cell = element("div");
+  const cell = element("div", "human-decision");
   const actions = element("div", "human-actions");
   actions.append(humanButton(item, "approve", "Approve", true), humanButton(item, "hold", "Hold"));
   cell.append(actions);
   if (item.approval_issue) cell.append(element("span", "phase-note", `Last approval not posted: ${item.approval_issue}`));
+  return cell;
+}
+
+function humanThreadList(item) {
   const threads = list(item.threads);
-  if (!threads.length) return cell;
+  if (!threads.length) return null;
+  const section = humanSection(`Open threads · ${count(threads.length)}`);
   const key = `${keyOf(item.repo, item.number)}:${item.head}`;
   const loaded = humanThreads.get(key);
   if (!Array.isArray(loaded)) {
@@ -937,21 +1075,19 @@ function humanActions(item) {
     load.addEventListener("click", () => loadHumanThreads(item));
     const actions = element("div", "human-actions");
     actions.append(load);
-    cell.append(actions);
-    if (loaded?.error) cell.append(element("span", "phase-note", loaded.error));
-    return cell;
+    section.append(actions);
+    if (loaded?.error) section.append(element("span", "phase-note", loaded.error));
+    return section;
   }
   const rows = element("ul", "human-threads");
   for (const thread of loaded) {
     const row = element("li");
     const where = thread.path ? `${thread.path}${thread.line ? `:${thread.line}` : ""}` : "Review thread";
     const label = element("span", "phase-text inspectable", where);
-    tooltipFor(label, where, [["Thread", thread.id], ["First comment", thread.finding], ["Talos note", thread.note], ["State", humanize(thread.disposition)]]);
+    tooltipFor(label, where, [["Thread", thread.id], ["Talos note", thread.note], ["State", humanize(thread.disposition)]]);
     row.append(label);
-    if (thread.reply) {
-      const reply = element("span", "phase-note", `${item.author}: ${thread.reply}`);
-      row.append(reply);
-    }
+    if (thread.finding) row.append(element("span", "phase-note", thread.finding));
+    if (thread.reply) row.append(element("span", "human-reply", `${item.author}: ${thread.reply}`));
     if (thread.decision) {
       row.append(element("span", "phase-note", humanChoices[thread.decision]));
     } else if (thread.resolved) {
@@ -966,8 +1102,34 @@ function humanActions(item) {
     }
     rows.append(row);
   }
-  cell.append(rows);
-  return cell;
+  section.append(rows);
+  return section;
+}
+
+function commitLink(item) {
+  const pull = gitHubLink(item.repo, item.number);
+  if (!pull || !/^[0-9a-f]{40}$/i.test(item.head)) return item.head?.slice(0, 12) || "";
+  pull.href += `/commits/${item.head}`;
+  pull.textContent = item.head.slice(0, 12);
+  pull.title = "Open this head on GitHub";
+  return pull;
+}
+
+function humanDetail(item) {
+  const pane = element("div", "human-pane");
+  const title = element("h2");
+  title.append(element("span", "review-number", `#${item.number}`), element("span", null, item.title));
+  const meta = element("div", "detail-meta");
+  const review = element("button", "review-link", "Talos review");
+  review.type = "button";
+  review.addEventListener("click", () => openReview(item.repo, item.number, item.head, item.at ?? null));
+  meta.append(element("span", null, item.repo), commitLink(item), element("span", null, `by ${item.author}`));
+  if (item.draft) meta.append(chip("Draft"));
+  meta.append(review, gitHubLink(item.repo, item.number) || "");
+  pane.append(title, meta, humanActions(item), humanHold(item), humanGaps(item), humanShadow(item));
+  const threads = humanThreadList(item);
+  if (threads) pane.append(threads);
+  return pane;
 }
 
 async function loadHumanThreads(item) {
@@ -987,14 +1149,22 @@ async function loadHumanThreads(item) {
 function renderHuman() {
   const items = list(humanSnapshot?.items);
   const recent = list(humanSnapshot?.recent);
-  byId("human-summary").textContent = humanSnapshot ? plural(items.length, "head") + " waiting" : "Loading held reviews…";
+  const ready = items.filter((item) => item.ready).length;
+  byId("human-summary").textContent = humanSnapshot ?
+    phrase([`${plural(items.length, "head")} waiting`, items.length && `${count(ready)} ready`]) : "Loading held reviews…";
   const empty = humanSnapshot ? "Nothing is waiting for a human call." :
     stateUnavailable ? "Human review unavailable. Retrying…" : "Loading held reviews…";
-  update("human", items.length ? [items, humanSending, humanArmed, [...humanThreads]] : [empty], () => {
-    replace(byId("human-results"), renderTable(["Pull request", "Held on", "Reviewer gaps", "Shadow", "Decision"], items.map((item) => [
-      reviewKey(item, item.head, true, null, gitHubLink(item.repo, item.number)),
-      humanHold(item), humanGaps(item), humanShadow(item), humanActions(item),
-    ]), empty));
+  const selected = humanSelection(items);
+  update("human-list", items.length ? [items, humanSelected, humanNeedsOpen] : [empty], () => {
+    replace(byId("human-list"), humanList(items, empty));
+  });
+  const threads = selected ? humanThreads.get(`${keyOf(selected.repo, selected.number)}:${selected.head}`) ?? null : null;
+  update("human-detail", selected ? [selected, humanSending, humanArmed, threads] : null, () => {
+    const pane = byId("human-detail");
+    const moved = pane.dataset.shown !== (humanSelected ?? "");
+    pane.dataset.shown = humanSelected ?? "";
+    replace(pane, selected ? humanDetail(selected) : element("p", "empty", "No head selected."));
+    if (moved) pane.scrollTop = 0;
   });
   update("human-recent", humanSnapshot ? recent : null, () => {
     replace(byId("human-recent"), renderTable(["Pull request", "Decision", "Status", ["When", "time-cell"]], recent.map((row) => {
@@ -1886,6 +2056,11 @@ byId("queue-focuses").addEventListener("change", ({ target, currentTarget }) => 
 byId("history-search").addEventListener("input", renderHistory);
 byId("history-filter").addEventListener("change", renderHistory);
 byId("metrics-range").addEventListener("change", refreshMetrics);
+byId("human-list").addEventListener("keydown", moveHumanSelection);
+// The stacked layout scrolls the page, so arrows keep scrolling there.
+document.addEventListener("keydown", (event) => {
+  if (view === "human" && event.target === document.body && !narrowLayout.matches) moveHumanSelection(event);
+});
 const reviewDialog = byId("review-dialog");
 let pressedBackdrop = false;
 function hitReviewBackdrop(event) {
