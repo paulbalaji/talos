@@ -188,7 +188,7 @@ In adaptive routing, changes to Hyperlane's production CCIP Read verification an
 
 Add `--rerun` after `--all-maxxing` to review completed members again at the same head. Pending all-model jobs keep their progress. The normal publication rules still suppress unchanged findings.
 
-On scheduled reviews, the screening model can request up to six specific files or excerpts from the pinned commit. Talos reads one excerpt per distinct file before repeats. Changes to Hyperlane Merkle snapshot and insertion projections also get pinned schema, writer, and database adapter excerpts. Multi review uses a synthesis pass to verify candidate claims. If that response is malformed, Talos retains the independent passes and tries an eligible provider, resuming on a later tick if needed.
+On scheduled reviews, the screening model can request up to six specific files or excerpts from the pinned commit. Talos reads one excerpt per distinct file before repeats. Changes to Hyperlane Merkle snapshot and insertion projections also get pinned schema, writer, and database adapter excerpts. Multi review uses a synthesis pass to verify candidate claims. With evidence tools on, it also sees pinned lines each claim's reviewer read through its own tool sessions, within the prompt limit. Talos keeps each synthesis response with the claims it judged next to the head's evidence ledger. If that response is malformed, Talos retains the independent passes and tries an eligible provider, resuming on a later tick if needed.
 
 ### Configure provider fallback
 
@@ -269,7 +269,7 @@ Full reviewers can request specific missing source. Talos fetches one shared bat
 
 When space remains after pinned evidence, reviewers receive a bounded GitHub check rollup from the PR snapshot. The statuses help reviewers choose where to look in the source. Status updates leave saved source analysis reusable.
 
-`--comments` allows publishing new findings and warnings about earlier approvals. `--approvals` requires complete coverage and no findings from every configured reviewer. Talos can approve while CI is running. GitHub enforces required checks, merge conflicts, and conversation resolution when merging. Each reviewer must give an evidence-based reason why each open thread is non-blocking. Any active finding or unassessed thread blocks approval. The author must differ from the configured GitHub identity.
+`--comments` allows publishing new findings and warnings about earlier approvals. `--approvals` requires complete coverage and no P0 to P2 findings from every configured reviewer. P3 findings post inline with the approval, and an open P3 thread from the configured account does not hold a later approval. Talos can approve while CI is running. GitHub enforces required checks, merge conflicts, and conversation resolution when merging. Each reviewer must give an evidence-based reason why each open thread is non-blocking. Any other active finding or unassessed thread blocks approval. The author must differ from the configured GitHub identity.
 
 ### macOS build fallback
 

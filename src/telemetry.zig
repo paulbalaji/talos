@@ -78,6 +78,7 @@ pub const Verdict = struct {
     shadow_material_complete: bool = false,
     shadow_clean: bool = false,
     shadow_would_approve: bool = false,
+    own_pr_would_approve: bool = false,
     approval_lost_to_nonblocking: bool = false,
     nonblocking_unseen: usize = 0,
     reviewer_gaps: []const ReviewerGaps = &.{},

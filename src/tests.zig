@@ -449,6 +449,18 @@ test "moving gaps between lists leaves the live verdict unchanged and keeps non-
     try t.expectEqual(.APPROVE, approved.event);
     try t.expect(approved.explanation.?.coverage.material_complete and approved.explanation.?.coverage.shadow_would_approve);
     try t.expect(!approved.explanation.?.coverage.approval_lost_to_nonblocking);
+    try t.expect(!approved.explanation.?.coverage.own_pr_would_approve);
+
+    // The same review of the configured account's own PR stays a comment and
+    // records only locally that it would otherwise approve.
+    fake.target.author = .{ .login = configured.login };
+    job = .{ .number = fixture_pull.number, .head = head };
+    const own = (try core.finish(a, &fake, configured, &job, prepared, &.{
+        .{ .engine = .codex, .review = try core.parseReview(a, clean) },
+    })).?;
+    try t.expectEqual(.COMMENT, own.event);
+    try t.expect(hasBlocker(own, "own_pr"));
+    try t.expect(!own.explanation.?.coverage.shadow_would_approve and own.explanation.?.coverage.own_pr_would_approve);
 }
 
 test "a non-blocking gap on a finding file or open thread still blocks the shadow gate" {
@@ -1656,9 +1668,10 @@ test "replied review paraphrases stay on their original threads across heads" {
     fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
     job = .{ .number = fixture_pull.number, .head = head };
     const unchanged = (try core.run(a, &fake, configured, &job, .scheduled)).?;
-    try t.expectEqual(core.Event.COMMENT, unchanged.event);
+    // Both repeats are of open P3 threads, which do not hold approval.
+    try t.expectEqual(core.Event.APPROVE, unchanged.event);
     try t.expectEqual(@as(usize, 0), unchanged.comments.len);
-    try t.expectEqual(@as(usize, 0), fake.posts);
+    try t.expectEqual(@as(usize, 1), fake.posts);
     try t.expect(std.mem.indexOf(u8, unchanged.body, "2 existing findings still open.") != null);
     try t.expect(std.mem.indexOf(u8, unchanged.body, deployments) == null);
 
@@ -2542,6 +2555,73 @@ fn hasBlocker(result: core.Result, blocker: []const u8) bool {
     return false;
 }
 
+test "an open Talos P3 thread does not hold approval of a later head" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var configured = repo;
+    configured.approvals = true;
+    const listed =
+        \\{"complete":true,"summary":"Static review.","findings":[],"existing_open_findings":["thread-1"],"non_blocking_threads":[]}
+    ;
+    // A reviewer can list the thread as still open or leave it unassessed.
+    // Either way only a P3 thread lets the review approve.
+    const Case = struct { root: []const u8, result: []const u8, blocker: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .root = "**P3.** Rename the cursor.", .result = listed, .blocker = null },
+        .{ .root = "**P3.** Rename the cursor.", .result = clean, .blocker = null },
+        .{ .root = "**P2.** The cursor skips a height.", .result = listed, .blocker = "open_findings" },
+        .{ .root = "**P2.** The cursor skips a height.", .result = clean, .blocker = "unassessed_threads" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s} {s}\n", .{ case.root, case.result });
+        var thread = open_nit;
+        thread.diffSide = .RIGHT;
+        thread.replies = &.{.{ .author = .{ .login = repo.login }, .body = case.root, .url = "talos-finding" }};
+        var fake: Fake = .{ .a = a, .result = case.result, .discussion = &.{thread} };
+        var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+        const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+        if (case.blocker) |blocker| {
+            try t.expectEqual(core.Event.COMMENT, result.event);
+            try t.expect(hasBlocker(result, blocker));
+            continue;
+        }
+        try t.expectEqual(core.Event.APPROVE, result.event);
+        try t.expectEqual(@as(usize, 0), result.explanation.?.blockers.len);
+        try t.expectEqual(core.Event.APPROVE, fake.posted_result.?.event);
+        try t.expect(std.mem.indexOf(u8, result.body, "1 open thread can stay open.") != null);
+    }
+
+    // A new P3 posts inline with the approval. A new P2 still holds it.
+    for ([_][]const u8{ findingAt("P3"), findingAt("P2") }, [_]core.Event{ .APPROVE, .COMMENT }) |output, event| {
+        var fake: Fake = .{ .a = a, .result = output };
+        var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+        const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+        try t.expectEqual(event, fake.posted_result.?.event);
+        try t.expectEqual(@as(usize, 1), fake.posted_result.?.comments.len);
+        try t.expectEqual(event == .COMMENT, hasBlocker(result, "new_findings"));
+    }
+}
+
+test "a stacked child reviewed as one section credits its snapshot files" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var snapshot = diffSnapshot(false, false);
+    snapshot.delivered = &.{.{ .path = "src/watch.rs", .end = snapshot.evidence.len }};
+    const pin = stack.Pin{ .number = 41, .headRefOid = changed, .baseRefOid = base, .headRefName = "parent", .baseRefName = "main", .headRepository = null, .state = .OPEN, .isDraft = false };
+    var child = pin;
+    child.number = fixture_pull.number;
+    child.headRefOid = head;
+    var fake: Fake = .{ .a = a, .pinned_snapshot = snapshot, .inherited = .{ .pins = &.{ pin, child }, .native = .{ .id = "stack", .number = 1 } } };
+    var job: core.Job = .{ .number = fixture_pull.number, .head = head };
+    const prepared = (try core.prepare(a, &fake, repo, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 1), prepared.sections.len);
+    const paths = try prepared.section(0).snap.deliveredPaths(a);
+    try t.expectEqual(@as(usize, 1), paths.len);
+    try t.expectEqualStrings("src/watch.rs", paths[0]);
+}
+
 test "a rereview keeps lower severity findings on unchanged code local" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -2616,7 +2696,9 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         }, @tagName(logged[0].published));
         try t.expectEqual(local, std.mem.indexOf(u8, result.body, "1 lower-severity finding on code unchanged since the last review stayed local:\n- src/watch.rs:20.") != null);
         try t.expectEqual(@as(usize, @intFromBool(local)), result.explanation.?.coverage.unchanged_findings);
-        try t.expectEqual(case.outcome == .inline_post or case.outcome == .body_post, hasBlocker(result, "new_findings"));
+        // A posted P3 does not block approval.
+        const blocking = !local and std.mem.indexOf(u8, case.result, "\"P3\"") == null;
+        try t.expectEqual(blocking, hasBlocker(result, "new_findings"));
         try t.expectEqualStrings(if (local) "non_blocking" else "new", @tagName(job.last_review.?.notes[0].disposition));
         try t.expectEqual(case.general, job.last_review.?.general);
         try t.expectEqual(case.general, result.explanation.?.baseline_gap == null);
@@ -2628,7 +2710,7 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         }
         const posted = fake.posted_result.?;
         try t.expectEqual(@as(usize, @intFromBool(case.outcome == .inline_post)), posted.comments.len);
-        try t.expectEqual(if (local) core.Event.APPROVE else core.Event.COMMENT, posted.event);
+        try t.expectEqual(if (blocking or !case.general) core.Event.COMMENT else core.Event.APPROVE, posted.event);
         try t.expectEqual(case.outcome == .body_post, std.mem.indexOf(u8, posted.body, "cursor skips") != null);
     }
 }

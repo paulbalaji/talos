@@ -100,7 +100,7 @@ const Record = struct {
     reason: ?[]const u8 = null,
 };
 
-fn appendLocked(path: []const u8, data: []const u8) !void {
+pub fn appendLocked(path: []const u8, data: []const u8) !void {
     const file = try std.Io.Dir.cwd().createFile(io.system(), path, .{ .truncate = false, .lock = .exclusive, .permissions = .fromMode(0o600) });
     defer file.close(io.system());
     try file.writePositionalAll(io.system(), data, try file.length(io.system()));
@@ -816,7 +816,263 @@ pub const Target = struct {
         const end = std.mem.lastIndexOf(u8, &buffer, "\nPinned head file ") orelse return "";
         return a.dupe(u8, buffer[0 .. end + 1]);
     }
+
+    /// Pinned lines each claim's reviewer was served by its own tool
+    /// sessions, for synthesis, in at most `budget` bytes. Windows around
+    /// served lines that name the claim's identifiers come first, rarer
+    /// identifiers before common ones, one window per claim in turn. Short
+    /// served runs fill what is left. Empty when nothing was served or the
+    /// pinned tree cannot be read.
+    pub fn servedSource(self: Target, cmd: io.Command, results: []const core.ReviewerResult, budget: usize) ![]const u8 {
+        const a = cmd.a;
+        if (budget < 512) return "";
+        const text = io.readFile(std.Io.Dir.cwd(), a, self.ledger, ledger_read_limit) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return "",
+        };
+        const Line = struct { session: []const u8 = "", served: []const Range = &.{} };
+        var entries: std.ArrayList(Line) = .empty;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const entry = io.parse(a, Line, line) catch continue;
+            if (entry.served.len != 0) try entries.append(a, entry);
+        }
+        var reader = try Server.init(a, cmd.env, cmd.cwd, cmd.dir, .{
+            .git = self.git,
+            .git_dir = self.git_dir,
+            .head = self.head,
+            .ledger = self.ledger,
+            .session = "",
+            .deadline_seconds = 1,
+        });
+        var loaded = false;
+        var files: std.StringHashMapUnmanaged(?[]const []const u8) = .empty;
+        var selection: Selection = .{ .budget = budget };
+        var claims: std.ArrayList(ServedClaim) = .empty;
+        for (results) |result| {
+            if (result.review.findings.len == 0) continue;
+            var served: std.ArrayList(Range) = .empty;
+            for (entries.items) |entry| {
+                for (result.evidence_sessions) |session| {
+                    if (eq(u8, entry.session, session)) try served.appendSlice(a, entry.served);
+                }
+            }
+            if (served.items.len == 0) continue;
+            if (!loaded) {
+                reader.load() catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return "",
+                };
+                loaded = true;
+            }
+            var readable: std.ArrayList(Range) = .empty;
+            for (served.items) |range| {
+                const slot = try files.getOrPut(a, range.path);
+                if (!slot.found_existing) slot.value_ptr.* = try pinnedLines(a, &reader, range.path);
+                const content = slot.value_ptr.* orelse continue;
+                const end = @min(range.end_line, content.len);
+                if (range.start_line >= 1 and range.start_line <= end) try readable.append(a, .{ .path = range.path, .start_line = range.start_line, .end_line = @intCast(end) });
+            }
+            for (result.review.findings) |finding| {
+                try claims.append(a, .{ .finding = finding, .hits = try servedHits(a, &files, readable.items, try claimTerms(a, finding.body)), .served = readable.items });
+            }
+        }
+        std.mem.sort(ServedClaim, claims.items, {}, ServedClaim.higherPriority);
+        // One window per claim in turn, so no claim takes the whole budget.
+        var progressed = true;
+        while (progressed) {
+            progressed = false;
+            for (claims.items) |*claim| {
+                while (claim.next < claim.hits.len) {
+                    const hit = claim.hits[claim.next];
+                    claim.next += 1;
+                    if (selection.covers(hit.path, hit.line)) continue;
+                    const count: u32 = @intCast(files.get(hit.path).?.?.len);
+                    if (try selection.add(a, &files, .{ .path = hit.path, .start_line = @max(hit.line -| served_window, 1), .end_line = @min(hit.line + served_window, count) })) progressed = true;
+                    break;
+                }
+            }
+        }
+        // Short reads are usually the reviewer checking one fact.
+        var runs: std.ArrayList(Range) = .empty;
+        for (claims.items) |claim| try runs.appendSlice(a, claim.served);
+        std.mem.sort(Range, runs.items, {}, shorterRange);
+        for (runs.items) |range| {
+            if (range.end_line - range.start_line >= served_run_limit) break;
+            _ = try selection.add(a, &files, range);
+        }
+        return selection.render(a, &files);
+    }
 };
+
+pub const served_source_limit = 48 * 1024;
+const served_window = 8;
+const served_run_limit = 60;
+
+const ServedHit = struct { path: []const u8, line: u32, score: f64 };
+
+const ServedClaim = struct {
+    finding: core.Finding,
+    hits: []const ServedHit,
+    served: []const Range,
+    next: usize = 0,
+
+    fn higherPriority(_: void, left: ServedClaim, right: ServedClaim) bool {
+        return left.finding.moreSevereThan(right.finding);
+    }
+};
+
+fn shorterRange(_: void, left: Range, right: Range) bool {
+    return left.end_line - left.start_line < right.end_line - right.start_line;
+}
+
+/// The text of a servable regular file at the pinned head, by line, or null.
+fn pinnedLines(a: A, reader: *const Server, path: []const u8) !?[]const []const u8 {
+    if (servablePath(path) != null) return null;
+    const entry = switch (reader.resolve(path)) {
+        .file => |entry| entry,
+        else => return null,
+    };
+    if (entry.missing or (entry.size orelse return null) > blob_limit) return null;
+    const blob = reader.run(a, &.{ "cat-file", "blob", entry.oid }, "", blob_limit + 1) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (std.mem.indexOfScalar(u8, blob, 0) != null or !std.unicode.utf8ValidateSlice(blob)) return null;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, blob, '\n');
+    while (split.next()) |line| try lines.append(a, line);
+    if (lines.items.len != 0 and lines.items[lines.items.len - 1].len == 0) _ = lines.pop();
+    return lines.items;
+}
+
+/// Names a source line can carry: words in code spans, and words with an
+/// underscore, a digit or an inner capital.
+fn claimTerms(a: A, body: []const u8) ![]const []const u8 {
+    var terms: std.ArrayList([]const u8) = .empty;
+    var code = false;
+    var index: usize = 0;
+    while (index < body.len) {
+        if (body[index] == '`') code = !code;
+        if (!identifierByte(body[index])) {
+            index += 1;
+            continue;
+        }
+        const start = index;
+        while (index < body.len and identifierByte(body[index])) index += 1;
+        const word = body[start..index];
+        if (word.len < 4 or word.len > 128) continue;
+        var shaped = code;
+        var digits = true;
+        for (word, 0..) |byte, offset| {
+            if (!std.ascii.isDigit(byte)) digits = false;
+            if (byte == '_' or std.ascii.isDigit(byte) or (offset != 0 and std.ascii.isUpper(byte))) shaped = true;
+        }
+        if (!shaped or digits) continue;
+        for (terms.items) |known| {
+            if (eq(u8, known, word)) break;
+        } else try terms.append(a, word);
+    }
+    return terms.items;
+}
+
+fn identifierByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// Served lines naming the terms, best first. A term on fewer served lines
+/// weighs more.
+fn servedHits(a: A, files: *const std.StringHashMapUnmanaged(?[]const []const u8), served: []const Range, terms: []const []const u8) ![]const ServedHit {
+    if (terms.len == 0) return &.{};
+    var seen: std.StringHashMapUnmanaged(std.DynamicBitSetUnmanaged) = .empty;
+    const counts = try a.alloc(usize, terms.len);
+    @memset(counts, 0);
+    var matched: std.ArrayList(ServedHit) = .empty;
+    for (served) |range| {
+        const content = files.get(range.path).?.?;
+        const slot = try seen.getOrPut(a, range.path);
+        if (!slot.found_existing) slot.value_ptr.* = try .initEmpty(a, content.len + 1);
+        for (range.start_line..range.end_line + 1) |line| {
+            if (slot.value_ptr.isSet(line)) continue;
+            slot.value_ptr.set(line);
+            var any = false;
+            for (terms, counts) |term, *count| {
+                if (std.mem.indexOf(u8, content[line - 1], term) == null) continue;
+                count.* += 1;
+                any = true;
+            }
+            if (any) try matched.append(a, .{ .path = range.path, .line = @intCast(line), .score = 0 });
+        }
+    }
+    for (matched.items) |*hit| {
+        const text = files.get(hit.path).?.?[hit.line - 1];
+        for (terms, counts) |term, count| {
+            if (std.mem.indexOf(u8, text, term) != null) hit.score += 1 / @as(f64, @floatFromInt(count));
+        }
+    }
+    std.mem.sort(ServedHit, matched.items, {}, struct {
+        fn better(_: void, left: ServedHit, right: ServedHit) bool {
+            return left.score > right.score;
+        }
+    }.better);
+    return matched.items;
+}
+
+/// Disjoint line windows per path and their rendered size.
+const Selection = struct {
+    budget: usize,
+    windows: std.ArrayList(Range) = .empty,
+
+    fn covers(self: Selection, path: []const u8, line: u32) bool {
+        for (self.windows.items) |window| {
+            if (eq(u8, window.path, path) and window.start_line <= line and line <= window.end_line) return true;
+        }
+        return false;
+    }
+
+    /// Adds the window, merged with any it touches, when the result fits.
+    fn add(self: *Selection, a: A, files: *const std.StringHashMapUnmanaged(?[]const []const u8), range: Range) !bool {
+        var merged = range;
+        var kept: std.ArrayList(Range) = .empty;
+        for (self.windows.items) |window| {
+            if (eq(u8, window.path, range.path) and window.start_line <= merged.end_line + 1 and merged.start_line <= window.end_line + 1) {
+                merged.start_line = @min(merged.start_line, window.start_line);
+                merged.end_line = @max(merged.end_line, window.end_line);
+            } else try kept.append(a, window);
+        }
+        try kept.append(a, merged);
+        var size: usize = 0;
+        for (kept.items) |window| size += windowSize(files, window);
+        if (size > self.budget) return false;
+        self.windows = kept;
+        return true;
+    }
+
+    fn render(self: Selection, a: A, files: *const std.StringHashMapUnmanaged(?[]const []const u8)) ![]const u8 {
+        std.mem.sort(Range, self.windows.items, {}, struct {
+            fn before(_: void, left: Range, right: Range) bool {
+                const order = std.mem.order(u8, left.path, right.path);
+                return order == .lt or (order == .eq and left.start_line < right.start_line);
+            }
+        }.before);
+        var out: std.ArrayList(u8) = .empty;
+        for (self.windows.items) |window| {
+            try out.print(a, "Pinned head file {s}, lines {d}-{d}:\n", .{ window.path, window.start_line, window.end_line });
+            for (files.get(window.path).?.?[window.start_line - 1 .. window.end_line]) |text| {
+                try out.appendSlice(a, text[0..core.safePrefix(text, display_line_limit)]);
+                try out.append(a, '\n');
+            }
+        }
+        return out.items;
+    }
+};
+
+fn windowSize(files: *const std.StringHashMapUnmanaged(?[]const []const u8), window: Range) usize {
+    var size = "Pinned head file , lines -:\n".len + window.path.len + 20;
+    for (files.get(window.path).?.?[window.start_line - 1 .. window.end_line]) |text| size += core.safePrefix(text, display_line_limit) + 1;
+    return size;
+}
 
 /// Holds the repository's evidence-session lock shared, so cache eviction
 /// skips it. Take it before the head prefetch and keep it until the last
@@ -1597,6 +1853,53 @@ fn toolReviewAt(a: A, own_line: u32, path: []const u8, line: u32, quote: []const
         .existing_open_findings = [_][]const u8{},
         .non_blocking_threads = [_][]const u8{},
     });
+}
+
+test "synthesis gets windows on what each claim's reviewer was served" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = try Fixture.init(a);
+    defer fixture.tmp.cleanup();
+    var long: std.ArrayList(u8) = .empty;
+    for (1..101) |line| try long.print(a, "{s}\n", .{if (line == 50) "    submit_tip(tree, None);" else if (line == 70) "    let tree = restore();" else "    work(); // ordinary line, no names here"});
+    const code = try fixture.blob(long.items);
+    const short = try fixture.blob("const one = 1;\npub fn retry() void {}\n");
+    const other = try fixture.blob("fn submit_tip() {}\n");
+    const src = try fixture.tree(try io.fmt(a, "100644 blob {s}\ta.zig\n100644 blob {s}\tlong.rs\n100644 blob {s}\tother.rs\n", .{ short, code, other }));
+    _ = try fixture.commit(try fixture.tree(try io.fmt(a, "040000 tree {s}\tsrc\n100644 blob {s}\t.env\n", .{ src, short })));
+    try appendLocked(fixture.ledger,
+        \\{"session":"s1","event":"call","served":[{"path":"src/long.rs","start_line":1,"end_line":100}]}
+        \\{"session":"s1","event":"call","served":[{"path":"src/a.zig","start_line":2,"end_line":2},{"path":".env","start_line":1,"end_line":1}]}
+        \\{"session":"s2","event":"call","served":[{"path":"src/other.rs","start_line":1,"end_line":1}]}
+        \\
+    );
+    const target: Target = .{ .talos = "/bin/false", .git = fixture.bin, .git_dir = fixture.git_dir, .head = fixture.head, .ledger = fixture.ledger };
+    const cmd: io.Command = .{ .a = a, .env = &fixture.env, .cwd = fixture.cwd, .dir = fixture.tmp.dir };
+    const finding: core.Finding = .{ .severity = .P2, .path = "src/caller.rs", .line = 3, .body = "The worker runs `submit_tip(tree, None)` and never saves a snapshot." };
+    var result: core.ReviewerResult = .{
+        .engine = .claude,
+        .review = .{ .complete = true, .summary = "", .findings = &.{finding}, .existing_open_findings = &.{} },
+        .evidence_sessions = &.{"s1"},
+    };
+    // The rarer name wins the first window. A short read fills the rest.
+    // Another session's file and a sensitive path stay out.
+    const served = try target.servedSource(cmd, &.{result}, 1024);
+    try t.expect(std.mem.startsWith(u8, served, "Pinned head file src/a.zig, lines 2-2:\npub fn retry() void {}\nPinned head file src/long.rs, lines 42-58:\n"));
+    try t.expect(std.mem.indexOf(u8, served, "    submit_tip(tree, None);\n") != null);
+    try t.expect(std.mem.indexOf(u8, served, "other.rs") == null and std.mem.indexOf(u8, served, ".env") == null);
+    try t.expect(served.len <= 1024);
+    try t.expect(std.mem.indexOf(u8, served, "restore") == null);
+    // The common name gets a window once the budget allows it.
+    const wider = try target.servedSource(cmd, &.{result}, 2048);
+    try t.expect(std.mem.indexOf(u8, wider, "Pinned head file src/long.rs, lines 62-78:\n") != null);
+    try t.expectEqualStrings("", try target.servedSource(cmd, &.{result}, 511));
+    result.evidence_sessions = &.{};
+    try t.expectEqualStrings("", try target.servedSource(cmd, &.{result}, 1024));
+    result.evidence_sessions = &.{"s1"};
+    result.review.findings = &.{};
+    try t.expectEqualStrings("", try target.servedSource(cmd, &.{result}, 1024));
 }
 
 test "tool reviewer findings need a served pinned line and a normal session" {
