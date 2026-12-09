@@ -55,6 +55,8 @@ let followupsSnapshot = null;
 let humanSnapshot = null;
 let humanSending = null;
 let humanArmed = null;
+// Threads read live from GitHub, by repo, PR and head.
+const humanThreads = new Map();
 let stateUnavailable = false;
 let queueRenderVersion = 0;
 let stateRequest = null;
@@ -826,6 +828,7 @@ async function decide(item, decision, thread = null) {
     });
     note(byId("human-message"), `#${item.number}: ${result.message}`);
     humanSending = null;
+    if (thread) humanThreads.delete(`${keyOf(item.repo, item.number)}:${item.head}`);
     if (view === "human") await refreshState();
   } catch (error) {
     note(byId("human-message"), `#${item.number}: ${error.message}`, "error");
@@ -924,16 +927,37 @@ function humanActions(item) {
   if (item.approval_issue) cell.append(element("span", "phase-note", `Last approval not posted: ${item.approval_issue}`));
   const threads = list(item.threads);
   if (!threads.length) return cell;
+  const key = `${keyOf(item.repo, item.number)}:${item.head}`;
+  const loaded = humanThreads.get(key);
+  if (!Array.isArray(loaded)) {
+    const load = element("button", "button button-secondary", loaded === "loading" ? "Reading threads…" : `Read ${plural(threads.length, "open thread")}`);
+    load.type = "button";
+    load.disabled = loaded === "loading";
+    load.title = "Reads the author's latest reply on each thread from GitHub.";
+    load.addEventListener("click", () => loadHumanThreads(item));
+    const actions = element("div", "human-actions");
+    actions.append(load);
+    cell.append(actions);
+    if (loaded?.error) cell.append(element("span", "phase-note", loaded.error));
+    return cell;
+  }
   const rows = element("ul", "human-threads");
-  for (const thread of threads) {
+  for (const thread of loaded) {
     const row = element("li");
     const where = thread.path ? `${thread.path}${thread.line ? `:${thread.line}` : ""}` : "Review thread";
     const label = element("span", "phase-text inspectable", where);
-    tooltipFor(label, where, [["Thread", thread.id], ["Talos", thread.finding], ["State", humanize(thread.disposition)]]);
+    tooltipFor(label, where, [["Thread", thread.id], ["First comment", thread.finding], ["Talos note", thread.note], ["State", humanize(thread.disposition)]]);
     row.append(label);
-    if (thread.reply) row.append(element("span", "phase-note", thread.reply));
+    if (thread.reply) {
+      const reply = element("span", "phase-note", `${item.author}: ${thread.reply}`);
+      row.append(reply);
+    }
     if (thread.decision) {
       row.append(element("span", "phase-note", humanChoices[thread.decision]));
+    } else if (thread.resolved) {
+      row.append(element("span", "phase-note", "Resolved on GitHub"));
+    } else if (!thread.reply) {
+      row.append(element("span", "phase-note", "No author reply yet"));
     } else {
       const choices = element("div", "human-actions");
       choices.append(humanButton(item, "accept_decline", "Accept decline", false, thread.id),
@@ -946,13 +970,27 @@ function humanActions(item) {
   return cell;
 }
 
+async function loadHumanThreads(item) {
+  const key = `${keyOf(item.repo, item.number)}:${item.head}`;
+  humanThreads.set(key, "loading");
+  renderHuman();
+  const query = new URLSearchParams({ repo: item.repo, number: String(item.number), head: item.head });
+  try {
+    const threads = await request(`/api/human-threads?${query}`, { headers: { "X-Talos-Request": "1" } });
+    humanThreads.set(key, list(threads));
+  } catch (error) {
+    humanThreads.set(key, { error: error.message });
+  }
+  renderHuman();
+}
+
 function renderHuman() {
   const items = list(humanSnapshot?.items);
   const recent = list(humanSnapshot?.recent);
   byId("human-summary").textContent = humanSnapshot ? plural(items.length, "head") + " waiting" : "Loading held reviews…";
   const empty = humanSnapshot ? "Nothing is waiting for a human call." :
     stateUnavailable ? "Human review unavailable. Retrying…" : "Loading held reviews…";
-  update("human", items.length ? [items, humanSending, humanArmed] : [empty], () => {
+  update("human", items.length ? [items, humanSending, humanArmed, [...humanThreads]] : [empty], () => {
     replace(byId("human-results"), renderTable(["Pull request", "Held on", "Reviewer gaps", "Shadow", "Decision"], items.map((item) => [
       reviewKey(item, item.head, true, null, gitHubLink(item.repo, item.number)),
       humanHold(item), humanGaps(item), humanShadow(item), humanActions(item),

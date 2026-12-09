@@ -2559,6 +2559,15 @@ fn checkPassed(check: Check) bool {
 /// Marks an approval a person posted from the human review queue.
 pub const human_approval_marker = "<!-- talos:human-approval:";
 
+/// Whether a review body ends with the human queue marker. Quoted text earlier
+/// in a body does not count.
+pub fn humanApproval(body: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, body, " \t\r\n");
+    const start = std.mem.lastIndexOf(u8, trimmed, human_approval_marker) orelse return false;
+    const tail = trimmed[start..];
+    return std.mem.endsWith(u8, tail, " -->") and std.mem.count(u8, tail, "-->") == 1 and std.mem.indexOfAny(u8, tail, "\r\n") == null;
+}
+
 fn marker(a: A, repo: Repo, job: Job) ![]const u8 {
     if (job.followup) {
         const key = job.review_input orelse return error.MissingReviewInput;
@@ -3160,7 +3169,7 @@ fn receipt(a: A, repo: Repo, job: Job, reviews: []const Prior) !?Prior {
     for (reviews) |review| {
         if (!review.matchesHead(job.head) or eq(u8, review.state, "PENDING")) continue;
         // A queue approval is a person's review, never this job's receipt.
-        if (std.mem.indexOf(u8, review.body orelse "", human_approval_marker) != null) continue;
+        if (humanApproval(review.body orelse "")) continue;
         const own = if (review.user) |user| eq(u8, user.login, repo.login) else false;
         const marked = std.mem.indexOf(u8, review.body orelse "", token) != null;
         if (job.phase == .uncertain) {

@@ -23,12 +23,18 @@ const request_ttl = 15 * std.time.s_per_min;
 pub const Thread = struct {
     id: []const u8,
     disposition: @FieldType(Note, "disposition"),
-    // The first reply, usually the author's, as the review recorded it.
-    reply: ?[]const u8,
+    // What the last review recorded for the thread.
+    note: ?[]const u8,
     path: ?[]const u8 = null,
     line: ?u32 = null,
+    // The thread's first comment: Talos's finding when Talos started it.
     finding: ?[]const u8 = null,
     decision: ?HumanDecision.Choice = null,
+    // Read live from GitHub by `withDiscussion`. The saved review keeps neither.
+    reply: ?[]const u8 = null,
+    reply_url: ?[]const u8 = null,
+    resolved: bool = false,
+    live: bool = false,
 };
 
 pub const Gap = struct { engine: core.Engine, complete: bool, blocking: []const []const u8, nonblocking: []const []const u8 };
@@ -38,6 +44,7 @@ pub const Item = struct {
     number: u32,
     title: []const u8,
     head: []const u8,
+    author: []const u8,
     draft: bool,
     class: Class,
     at: i64,
@@ -225,6 +232,7 @@ fn itemFor(a: A, db: store.Store, entry: core.Entry, pull: core.Seen, decisions:
         .number = pull.number,
         .title = if (detail.title.len != 0) detail.title else pull.title,
         .head = pull.head,
+        .author = pull.author,
         .draft = pull.is_draft,
         .class = class,
         .at = detail.at,
@@ -252,7 +260,7 @@ fn openThreads(a: A, db: store.Store, repo: []const u8, job: core.Job, pull: cor
     for (record.notes) |note| {
         const id = note.thread orelse continue;
         if (note.disposition != .open and note.disposition != .unverified) continue;
-        var thread: Thread = .{ .id = id, .disposition = note.disposition, .reply = note.reason };
+        var thread: Thread = .{ .id = id, .disposition = note.disposition, .note = note.reason };
         for (decisions) |decision| {
             const decided = decision.thread_id orelse continue;
             if (decision.pr != pull.number or !eqi(decision.repo, repo) or !std.mem.eql(u8, decision.head, pull.head) or
@@ -273,6 +281,52 @@ fn openThreads(a: A, db: store.Store, repo: []const u8, job: core.Job, pull: cor
     return threads.items;
 }
 
+/// The item's threads with what GitHub shows now: where each thread sits, its
+/// first comment, and the author's latest reply. Only a thread with an author
+/// reply has a decline to accept.
+pub fn withDiscussion(a: A, item: Item, discussion: core.Discussion) !Item {
+    var updated = item;
+    const threads = try a.dupe(Thread, item.threads);
+    for (threads) |*thread| {
+        thread.live = true;
+        const current = for (discussion.threads) |candidate| {
+            if (std.mem.eql(u8, candidate.id, thread.id)) break candidate;
+        } else {
+            thread.resolved = true;
+            continue;
+        };
+        thread.resolved = current.isResolved;
+        thread.path = thread.path orelse current.path;
+        thread.line = thread.line orelse current.line;
+        if (thread.finding == null and current.replies.len != 0) {
+            const root = current.replies[0].body;
+            thread.finding = root[0..@min(root.len, 400)];
+        }
+        var index = current.replies.len;
+        while (index > 1) {
+            index -= 1;
+            const reply = current.replies[index];
+            const user = reply.author orelse continue;
+            if (!eqi(user.login, item.author) or std.mem.trim(u8, reply.body, " \t\r\n").len == 0) continue;
+            thread.reply = reply.body[0..@min(reply.body.len, 1200)];
+            thread.reply_url = reply.url;
+            break;
+        }
+    }
+    updated.threads = threads;
+    return updated;
+}
+
+/// The thread a decision targets, if a person can accept or keep its decline.
+pub fn declinedThread(item: Item, id: []const u8) ?Thread {
+    for (item.threads) |thread| {
+        if (!std.mem.eql(u8, thread.id, id)) continue;
+        if (!thread.live or thread.resolved or thread.reply == null or thread.decision != null) return null;
+        return thread;
+    }
+    return null;
+}
+
 /// Feed an accepted or kept decline into the assessment the next review folds
 /// against. False when the job has no recorded note for the thread.
 pub fn assessThread(a: A, entry: *core.Entry, number: u32, head: []const u8, thread_id: []const u8, choice: HumanDecision.Choice) !bool {
@@ -291,7 +345,7 @@ pub fn assessThread(a: A, entry: *core.Entry, number: u32, head: []const u8, thr
     return false;
 }
 
-pub const Refusal = error{ PullClosed, HeadChanged, OwnPull, ChecksNotPassing };
+pub const Refusal = error{ PullClosed, HeadChanged, OwnPull, NoChecks, ChecksNotPassing };
 
 /// The live checks an approval needs, at click time and again before posting.
 pub fn checkApprovable(pull: core.Pull, head: []const u8, login: []const u8) Refusal!void {
@@ -299,6 +353,9 @@ pub fn checkApprovable(pull: core.Pull, head: []const u8, login: []const u8) Ref
     if (!std.mem.eql(u8, pull.headRefOid, head)) return error.HeadChanged;
     const author = if (pull.author) |user| user.login else "";
     if (author.len == 0 or eqi(author, login)) return error.OwnPull;
+    // Checks can take a moment to register after a push.
+    const checks = pull.statusCheckRollup orelse return error.NoChecks;
+    if (checks.len == 0) return error.NoChecks;
     if (!core.checksPassed(pull)) return error.ChecksNotPassing;
 }
 
@@ -307,6 +364,7 @@ fn refusalText(err: Refusal) []const u8 {
         error.PullClosed => "The PR is closed.",
         error.HeadChanged => "The PR has a new head.",
         error.OwnPull => "Talos cannot approve its own account's PR.",
+        error.NoChecks => "No checks reported yet.",
         error.ChecksNotPassing => "Checks have not all passed.",
     };
 }
@@ -349,7 +407,7 @@ pub fn publish(a: A, db: store.Store, client: anytype, entry: core.Entry, paused
         .requested => {},
         else => return,
     }
-    if (try preflight(a, client, entry, paused, row, now)) |reason| {
+    if (try preflight(a, db, client, entry, paused, row, now)) |reason| {
         _ = try db.moveApproval(row.id, .requested, .refused, reason, null);
         return;
     }
@@ -379,7 +437,7 @@ fn confirm(a: A, db: store.Store, client: anytype, login: []const u8, row: Human
     _ = try db.moveApproval(row.id, .pending, .unconfirmed, "Talos could not confirm the approval on GitHub. Approve again to retry.", null);
 }
 
-fn preflight(a: A, client: anytype, entry: core.Entry, paused: bool, row: HumanDecision, now: i64) !?[]const u8 {
+fn preflight(a: A, db: store.Store, client: anytype, entry: core.Entry, paused: bool, row: HumanDecision, now: i64) !?[]const u8 {
     if (now - row.at > request_ttl) return "Expired before Talos could post it.";
     if (paused) return "The repository is paused.";
     if (!entry.repo.approvals) return "Approvals are off for this repository.";
@@ -392,6 +450,11 @@ fn preflight(a: A, client: anytype, entry: core.Entry, paused: bool, row: HumanD
     } else return "Talos no longer tracks this head.";
     const saved = job.review_input orelse return "Talos has no record of the discussion it reviewed.";
     if (job.phase != .complete) return "Talos is reviewing this head again.";
+    // The approval answers the hold the person saw, not a later verdict.
+    const shown = io.parse(a, struct { at: i64 = 0 }, row.shown) catch return "The decision has no saved verdict.";
+    const latest = latestVerdict((try db.loadResult(entry.repo.name, row.pr)) orelse return "Talos has no saved verdict for this head.", row.head) orelse
+        return "Talos has no saved verdict for this head.";
+    if (latest.detail.at != shown.at) return "Talos saved a newer verdict for this head.";
     // Same rule the scan uses to schedule a rereview: a new thread, reply,
     // description edit, or base change voids the hold this approval answers.
     const merge_base = if (std.mem.eql(u8, saved.base.oid, pull.baseRefOid)) saved.merge_base else try client.mergeBase(pull.baseRefOid, pull.headRefOid);
@@ -515,9 +578,10 @@ const Fake = struct {
     existing: []const core.Prior = &.{},
     posted: ?core.Payload = null,
     post_fails: bool = false,
+    login: []const u8 = "reviewer",
 
-    pub fn identity(_: *Fake) ![]const u8 {
-        return "reviewer";
+    pub fn identity(self: *Fake) ![]const u8 {
+        return self.login;
     }
     pub fn pull(self: *Fake, _: u32) !core.Pull {
         return self.target;
@@ -643,7 +707,8 @@ test "the queue holds coverage-only and thread-only heads from someone else" {
     const thread_items = try threads.items();
     try t.expectEqual(.threads, thread_items[0].class);
     try t.expectEqualStrings("PRRT_open", thread_items[0].threads[0].id);
-    try t.expectEqualStrings("This is intended.", thread_items[0].threads[0].reply.?);
+    try t.expectEqualStrings("This is intended.", thread_items[0].threads[0].note.?);
+    try t.expect(thread_items[0].threads[0].reply == null);
     _ = try threads.decide(.accept_decline, "PRRT_open", .recorded);
     try t.expectEqual(@as(usize, 0), (try threads.items()).len);
 }
@@ -679,6 +744,11 @@ test "an approval is refused when the head moved, the PR closed, or checks fail"
     var own = live;
     own.author = .{ .login = "Reviewer" };
     try t.expectError(error.OwnPull, checkApprovable(own, test_head, "reviewer"));
+    for ([_]@FieldType(core.Pull, "statusCheckRollup"){ null, &.{} }) |none| {
+        var unreported = live;
+        unreported.statusCheckRollup = none;
+        try t.expectError(error.NoChecks, checkApprovable(unreported, test_head, "reviewer"));
+    }
 
     // The watcher repeats the checks and refuses instead of posting.
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -759,4 +829,90 @@ test "a queue approval posts as a person's approval and never counts as Talos's"
     const confirmed = (try retry.db.decisions(0))[0];
     try t.expectEqual(.verified, confirmed.status);
     try t.expectEqual(@as(?u64, 91), confirmed.github_review_id);
+}
+
+test "the watcher refuses approvals the repo, account, job, or a newer verdict no longer allow" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = enum { paused, approvals_off, identity, approved, rereviewing, newer_verdict };
+    for (std.meta.tags(Case)) |case| {
+        var fixture = try Fixture.init(a, &.{.limited_coverage}, "author");
+        defer fixture.deinit();
+        _ = try fixture.decide(.approve, null, .requested);
+        var entry = fixture.state.entries[0];
+        var fake: Fake = .{ .a = a };
+        const reason = switch (case) {
+            .paused => "The repository is paused.",
+            .approvals_off => blk: {
+                entry.repo.approvals = false;
+                break :blk "Approvals are off for this repository.";
+            },
+            .identity => blk: {
+                fake.login = "someone-else";
+                break :blk "The GitHub account changed.";
+            },
+            .approved => blk: {
+                fake.existing = &.{.{ .id = 5, .commit_id = test_head, .state = "APPROVED", .user = .{ .login = "Reviewer" }, .body = null }};
+                break :blk "This head already has an approval from this account.";
+            },
+            .rereviewing => blk: {
+                entry.jobs[0].phase = .pending;
+                break :blk "Talos is reviewing this head again.";
+            },
+            .newer_verdict => blk: {
+                var later = heldOn(&.{.limited_coverage});
+                later.at = epoch + 150;
+                try fixture.db.saveResultAndState(test_repo.name, 42, .{ .commit_id = test_head, .event = .COMMENT, .body = "", .comments = &.{}, .explanation = later }, &fixture.state, .{});
+                break :blk "Talos saved a newer verdict for this head.";
+            },
+        };
+        try publish(a, fixture.db, &fake, entry, case == .paused, (try fixture.db.dueApprovals())[0], epoch + 210);
+        try t.expect(fake.posted == null);
+        const row = (try fixture.db.decisions(0))[0];
+        try t.expectEqual(.refused, row.status);
+        try t.expectEqualStrings(reason, row.detail.?);
+    }
+}
+
+test "a decline needs an open thread with an author reply, read from GitHub" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = try Fixture.init(a, &.{.unassessed_threads}, "author");
+    defer fixture.deinit();
+    const item = (try find(a, fixture.db, fixture.state.entries[0], 42, test_head, epoch + 200)).?;
+    try t.expect(declinedThread(item, "PRRT_open") == null);
+    const root: core.Reply = .{ .author = .{ .login = "reviewer" }, .body = "**P2.** The retry can loop forever.", .url = "https://github.com/example/repo/pull/42#discussion_r1" };
+    const decline: core.Reply = .{ .author = .{ .login = "Author" }, .body = "The caller bounds the retry.", .url = "https://github.com/example/repo/pull/42#discussion_r2" };
+    const other: core.Reply = .{ .author = .{ .login = "maintainer" }, .body = "Agreed with the bot.", .url = "https://github.com/example/repo/pull/42#discussion_r3" };
+    var thread: core.Thread = .{ .id = "PRRT_open", .isResolved = false, .isOutdated = false, .path = "src/watch.rs", .line = 20, .replies = &.{ root, decline, other } };
+
+    const shown = try withDiscussion(a, item, .{ .threads = &.{thread} });
+    const open = declinedThread(shown, "PRRT_open").?;
+    try t.expectEqualStrings("The caller bounds the retry.", open.reply.?);
+    try t.expectEqualStrings(decline.url, open.reply_url.?);
+    // No finding row links this thread, so the thread itself supplies the rest.
+    try t.expectEqualStrings("src/watch.rs", open.path.?);
+    try t.expectEqual(@as(?u32, 20), open.line);
+    try t.expectEqualStrings(root.body, open.finding.?);
+
+    thread.replies = &.{ root, other };
+    try t.expect(declinedThread(try withDiscussion(a, item, .{ .threads = &.{thread} }), "PRRT_open") == null);
+    thread.replies = &.{ root, decline };
+    thread.isResolved = true;
+    try t.expect(declinedThread(try withDiscussion(a, item, .{ .threads = &.{thread} }), "PRRT_open") == null);
+    try t.expect(declinedThread(try withDiscussion(a, item, .{}), "PRRT_open") == null);
+}
+
+test "only a trailing queue marker identifies a person's approval" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const row: HumanDecision = .{ .id = 3, .repo = "example/repo", .pr = 42, .head = test_head, .kind = .coverage, .decision = .approve, .status = .pending, .build = build, .shown = "{}", .at = epoch };
+    try t.expect(core.humanApproval(try approvalBody(arena.allocator(), row)));
+    try t.expect(core.humanApproval(try io.fmt(arena.allocator(), "{s}\n", .{try approvalBody(arena.allocator(), row)})));
+    const quoted = "> " ++ core.human_approval_marker ++ "v1:example/repo:42:" ++ test_head ++ ":3 -->\n\nLooks fine.\n\n<!-- talos:review:v1:example/repo:42:" ++ test_head ++ " -->";
+    try t.expect(!core.humanApproval(quoted));
+    try t.expect(!core.humanApproval(core.human_approval_marker ++ "v1 --> trailing text -->"));
+    try t.expect(!core.humanApproval("Approved."));
 }

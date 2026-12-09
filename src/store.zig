@@ -352,9 +352,9 @@ pub const Store = struct {
         return id;
     }
 
-    /// Decisions made at or after `since`, oldest first.
+    /// The newest 5000 decisions made at or after `since`, oldest first.
     pub fn decisions(self: Store, since: i64) ![]const HumanDecision {
-        return self.readDecisions("SELECT " ++ decision_columns ++ " FROM human_decision WHERE at>=? ORDER BY id LIMIT 5000", .{since});
+        return self.readDecisions("SELECT * FROM (SELECT " ++ decision_columns ++ " FROM human_decision WHERE at>=? ORDER BY id DESC LIMIT 5000) ORDER BY id", .{since});
     }
 
     /// Approvals the watcher still has to post or confirm.
