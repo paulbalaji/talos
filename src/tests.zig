@@ -777,6 +777,25 @@ test "a capacity sync requires the proposed value from a pinned resolved module"
     try t.expect(try core.appendOnchain(a, &context, &.{reading}));
 }
 
+test "a queue approval is never adopted as the receipt for Talos's own review" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var approval: core.Prior = .{ .id = 30, .commit_id = head, .state = "APPROVED", .user = .{ .login = repo.login }, .body = null };
+    // Without the marker, an own review on the head is this job's receipt.
+    var adopted: Fake = .{ .a = a, .result = clean, .offered = approval };
+    var first: core.Job = .{ .number = 42, .head = head };
+    try t.expect((try core.run(a, &adopted, repo, &first, .scheduled)) == null);
+    try t.expectEqual(@as(?u64, 30), first.receipt);
+
+    approval.body = "Approved by a person after Talos held this head.\n\n" ++ core.human_approval_marker ++ "v1:example/repo:42:" ++ head ++ ":1 -->";
+    var person: Fake = .{ .a = a, .result = clean, .offered = approval };
+    var second: core.Job = .{ .number = 42, .head = head };
+    try t.expect((try core.run(a, &person, repo, &second, .scheduled)) != null);
+    try t.expect(second.receipt != 30);
+    try t.expect(person.reviews_run != 0);
+}
+
 test "a same-head approval and its warning are not posted twice" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

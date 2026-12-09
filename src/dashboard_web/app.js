@@ -7,7 +7,7 @@ const compactNumbers = new Intl.NumberFormat("en", { notation: "compact", maximu
 const dates = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 const shortDays = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 const repoPattern = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i;
-const views = new Set(["queue", "history", "followups", "usage"]);
+const views = new Set(["queue", "human", "history", "followups", "usage"]);
 const queueMotion = matchMedia("(prefers-reduced-motion: no-preference)");
 const labelNames = {
   all_models: "All models",
@@ -52,6 +52,9 @@ let snapshot = null;
 let historySnapshot = null;
 let historyTruncated = false;
 let followupsSnapshot = null;
+let humanSnapshot = null;
+let humanSending = null;
+let humanArmed = null;
 let stateUnavailable = false;
 let queueRenderVersion = 0;
 let stateRequest = null;
@@ -797,6 +800,172 @@ function renderFollowups() {
         phaseLabel({ title: row.paused ? "Paused" : humanize(row.stage), detail: row.note,
           tone: merged ? "good" : "", completed: merged })];
     }), empty));
+  });
+}
+
+const humanChoices = { approve: "Approve", hold: "Hold", accept_decline: "Accept decline", keep_open: "Keep open" };
+const humanStatuses = {
+  recorded: ["Recorded", "good"],
+  requested: ["Waiting for Talos", "warning"],
+  pending: ["Posting", "warning"],
+  verified: ["Approved on GitHub", "good"],
+  refused: ["Not posted", "error"],
+  unconfirmed: ["Unconfirmed", "error"],
+};
+
+async function decide(item, decision, thread = null) {
+  if (humanSending) return;
+  humanSending = phrase([keyOf(item.repo, item.number), decision, thread]);
+  humanArmed = null;
+  renderHuman();
+  try {
+    const result = await request("/api/human-decision", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Talos-Request": "1" },
+      body: JSON.stringify({ repo: item.repo, number: item.number, head: item.head, decision, ...(thread ? { thread } : {}) }),
+    });
+    note(byId("human-message"), `#${item.number}: ${result.message}`);
+    humanSending = null;
+    if (view === "human") await refreshState();
+  } catch (error) {
+    note(byId("human-message"), `#${item.number}: ${error.message}`, "error");
+  } finally {
+    humanSending = null;
+    renderHuman();
+  }
+}
+
+function humanButton(item, decision, label, primary = false, thread = null) {
+  const button = element("button", `button ${primary ? "button-primary" : "button-secondary"}`, label);
+  button.type = "button";
+  const key = phrase([keyOf(item.repo, item.number), item.head, decision, thread]);
+  button.disabled = humanSending !== null;
+  if (decision === "approve") {
+    // A GitHub write takes a second click.
+    if (!item.approvals) {
+      button.disabled = true;
+      button.title = "Approvals are off for this repository.";
+    } else if (humanArmed === key) {
+      button.textContent = "Confirm approve";
+    } else {
+      button.title = "Posts an approval as your GitHub account, after Talos rechecks the head, checks and discussion.";
+    }
+  }
+  button.addEventListener("click", () => {
+    if (decision === "approve" && humanArmed !== key) {
+      humanArmed = key;
+      renderHuman();
+      setTimeout(() => {
+        if (humanArmed !== key) return;
+        humanArmed = null;
+        renderHuman();
+      }, 4000);
+      return;
+    }
+    decide(item, decision, thread);
+  });
+  return button;
+}
+
+function humanHold(item) {
+  const reasons = item.class === "threads" ? "Open threads" : "Coverage";
+  const status = phaseLabel({ title: reasons, detail: list(item.causes).map(humanize).join(", "), tone: "warning" });
+  status.classList.add("inspectable");
+  const plan = item.coverage_plan;
+  const omitted = Object.entries(item.evidence_omitted || {}).filter(([, value]) => value > 0)
+    .map(([name, value]) => `${humanize(name)} ${value}`).join(", ");
+  return tooltipFor(status, `Held #${item.number}`, [
+    ["Head", item.head.slice(0, 12)],
+    ["Blockers", list(item.blockers).map(humanize).join(", ")],
+    ["Causes", list(item.causes).map(humanize).join(", ")],
+    ["Snapshot", list(item.coverage_reasons).join("; ")],
+    ["Source units", plan ? `${count(plan.planned_source_units + plan.reused_source_units)} of ${count(plan.required_source_units)}` : ""],
+    ["Missing files", plan?.missing_changed_files ? count(plan.missing_changed_files) : ""],
+    ["Evidence omitted", omitted],
+    ["Per-file delivery", "Not recorded yet"],
+    ["Saved", date(item.at)],
+  ]);
+}
+
+function humanGaps(item) {
+  const gaps = list(item.gaps);
+  const blocking = gaps.reduce((sum, gap) => sum + list(gap.blocking).length, 0);
+  const nonblocking = gaps.reduce((sum, gap) => sum + list(gap.nonblocking).length, 0);
+  if (!blocking && !nonblocking) return "—";
+  const details = element("details", "human-gaps");
+  details.dataset.detailId = `${keyOf(item.repo, item.number)}:${item.head}:gaps`;
+  details.append(element("summary", null, phrase([blocking && plural(blocking, "blocking gap"), nonblocking && `${count(nonblocking)} non-blocking`])));
+  const items = element("ul", "coverage-list");
+  for (const gap of gaps) {
+    for (const text of list(gap.blocking)) items.append(element("li", null, `${humanize(gap.engine)}: ${text}`));
+    for (const text of list(gap.nonblocking)) items.append(element("li", "minor", `${humanize(gap.engine)}, non-blocking: ${text}`));
+  }
+  details.append(items);
+  return details;
+}
+
+function humanShadow(item) {
+  const title = item.shadow_would_approve ? "Would approve" : item.shadow_clean ? "Clean" : "Held";
+  const status = phaseLabel({ title, tone: item.shadow_would_approve ? "good" : "" });
+  status.classList.add("inspectable");
+  return tooltipFor(status, "Shadow gate", [
+    ["Material evidence", item.material_complete ? "Complete" : "Incomplete"],
+    ["Clean", item.shadow_clean ? "Yes" : "No"],
+    ["Would approve", item.shadow_would_approve ? "Yes" : "No"],
+    ["Unseen non-blocking gaps", item.nonblocking_unseen ? count(item.nonblocking_unseen) : ""],
+  ]);
+}
+
+function humanActions(item) {
+  const cell = element("div");
+  const actions = element("div", "human-actions");
+  actions.append(humanButton(item, "approve", "Approve", true), humanButton(item, "hold", "Hold"));
+  cell.append(actions);
+  if (item.approval_issue) cell.append(element("span", "phase-note", `Last approval not posted: ${item.approval_issue}`));
+  const threads = list(item.threads);
+  if (!threads.length) return cell;
+  const rows = element("ul", "human-threads");
+  for (const thread of threads) {
+    const row = element("li");
+    const where = thread.path ? `${thread.path}${thread.line ? `:${thread.line}` : ""}` : "Review thread";
+    const label = element("span", "phase-text inspectable", where);
+    tooltipFor(label, where, [["Thread", thread.id], ["Talos", thread.finding], ["State", humanize(thread.disposition)]]);
+    row.append(label);
+    if (thread.reply) row.append(element("span", "phase-note", thread.reply));
+    if (thread.decision) {
+      row.append(element("span", "phase-note", humanChoices[thread.decision]));
+    } else {
+      const choices = element("div", "human-actions");
+      choices.append(humanButton(item, "accept_decline", "Accept decline", false, thread.id),
+        humanButton(item, "keep_open", "Keep open", false, thread.id));
+      row.append(choices);
+    }
+    rows.append(row);
+  }
+  cell.append(rows);
+  return cell;
+}
+
+function renderHuman() {
+  const items = list(humanSnapshot?.items);
+  const recent = list(humanSnapshot?.recent);
+  byId("human-summary").textContent = humanSnapshot ? plural(items.length, "head") + " waiting" : "Loading held reviews…";
+  const empty = humanSnapshot ? "Nothing is waiting for a human call." :
+    stateUnavailable ? "Human review unavailable. Retrying…" : "Loading held reviews…";
+  update("human", items.length ? [items, humanSending, humanArmed] : [empty], () => {
+    replace(byId("human-results"), renderTable(["Pull request", "Held on", "Reviewer gaps", "Shadow", "Decision"], items.map((item) => [
+      reviewKey(item, item.head, true, null, gitHubLink(item.repo, item.number)),
+      humanHold(item), humanGaps(item), humanShadow(item), humanActions(item),
+    ]), empty));
+  });
+  update("human-recent", humanSnapshot ? recent : null, () => {
+    replace(byId("human-recent"), renderTable(["Pull request", "Decision", "Status", ["When", "time-cell"]], recent.map((row) => {
+      const [label, tone] = humanStatuses[row.status] || [humanize(row.status), ""];
+      const link = row.github_review_id ? gitHubLink(row.repo, row.pr, row.github_review_id) : null;
+      const status = phaseLabel({ title: label, detail: row.detail, tone });
+      if (link) status.append(link);
+      return [`${row.repo} #${row.pr}`, phrase([humanChoices[row.decision], row.thread_id && "thread"]), status, date(row.at)];
+    }), humanSnapshot ? "No decisions yet." : "Loading decisions…"));
   });
 }
 
@@ -1561,7 +1730,7 @@ function refreshState() {
   const flight = { view, promise: null };
   stateRequest = flight;
   syncRefreshIndicator();
-  const path = view === "queue" ? "/api/state" : `/api/${view}`;
+  const path = view === "queue" ? "/api/state" : view === "human" ? "/api/human-queue" : `/api/${view}`;
   flight.promise = request(path).then((data) => {
     if (stateRequest !== flight || view !== flight.view) return;
     stateUnavailable = false;
@@ -1571,6 +1740,9 @@ function refreshState() {
       snapshot = data;
       renderQueue({ animate });
       renderRepos();
+    } else if (view === "human") {
+      humanSnapshot = data;
+      renderHuman();
     } else if (view === "history") {
       historySnapshot = list(data.rows);
       historyTruncated = data.truncated === true;
@@ -1582,9 +1754,10 @@ function refreshState() {
   }).catch(() => {
     if (stateRequest !== flight || view !== flight.view) return;
     stateUnavailable = true;
-    const saved = view === "queue" ? snapshot : view === "history" ? historySnapshot : followupsSnapshot;
+    const saved = view === "queue" ? snapshot : view === "human" ? humanSnapshot : view === "history" ? historySnapshot : followupsSnapshot;
     setConnection(false, saved ? "Connection lost. Showing the last saved dashboard state." : "Talos could not be reached. Retrying shortly.");
     if (view === "queue" && !saved) renderQueue();
+    if (view === "human" && !saved) renderHuman();
     if (view === "history" && !saved) renderHistory();
     if (view === "followups" && !saved) renderFollowups();
   }).finally(() => {
@@ -1628,7 +1801,7 @@ function poll() {
   if (view === "usage") refreshMetrics();
   else refreshState();
   refreshDetail();
-  const interval = view === "usage" ? 20000 : view === "history" ? 12000 : 6000;
+  const interval = view === "usage" ? 20000 : view === "history" || view === "human" ? 12000 : 6000;
   pollTimer = setTimeout(poll, detailSelection ? Math.min(interval, 6000) : interval);
 }
 
@@ -1644,6 +1817,8 @@ function navigate() {
   if (view === "queue") {
     renderQueue();
     renderRepos();
+  } else if (view === "human") {
+    renderHuman();
   } else if (view === "history") {
     renderHistory();
   } else if (view === "followups") {

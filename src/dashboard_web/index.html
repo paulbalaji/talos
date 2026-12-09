@@ -17,6 +17,7 @@
       <a class="wordmark" href="#queue" aria-label="Talos home"><span class="mark" aria-hidden="true"></span>Talos</a>
       <nav aria-label="Dashboard">
         <a href="#queue" data-view="queue" aria-current="page">Queue</a>
+        <a href="#human" data-view="human">Human review</a>
         <a href="#history" data-view="history">History</a>
         <a href="#followups" data-view="followups">Follow-ups</a>
         <a href="#usage" data-view="usage">Usage</a>
@@ -107,6 +108,19 @@
           </section>
         </aside>
       </div>
+    </section>
+
+    <section id="human-view" aria-labelledby="human-title" hidden>
+      <header class="page-heading">
+        <h1 id="human-title">Human review</h1>
+        <p id="human-summary" class="heading-meta">Loading held reviews…</p>
+      </header>
+      <p id="human-message" class="notice" role="status" hidden></p>
+      <div id="human-results" class="table-wrap" role="region" aria-label="Heads waiting for a human call" tabindex="0"></div>
+      <section class="subsection" aria-labelledby="human-recent-title">
+        <header class="section-heading"><h2 id="human-recent-title">Recent decisions</h2></header>
+        <div id="human-recent" class="table-wrap" role="region" aria-label="Recent human decisions" tabindex="0"></div>
+      </section>
     </section>
 
     <section id="history-view" aria-labelledby="history-title" hidden>

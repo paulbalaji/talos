@@ -40,6 +40,37 @@ const StateSettings = struct {
 const migration_key = "legacy_state_imported";
 const state_key = "scheduler_state";
 const pass_ttl = 7 * std.time.s_per_day;
+const decision_columns = "id,repo,pr,head,kind,decision,thread_id,status,detail,github_review_id,build,shown,at,updated_at";
+
+/// A person's call on a head in the human review queue. An approval moves
+/// from requested to pending before the watcher posts it, then to verified,
+/// refused, or unconfirmed. Every other decision is recorded locally.
+pub const HumanDecision = struct {
+    id: i64 = 0,
+    repo: []const u8,
+    pr: u32,
+    head: []const u8,
+    kind: Class,
+    decision: Choice,
+    thread_id: ?[]const u8 = null,
+    status: Status,
+    detail: ?[]const u8 = null,
+    github_review_id: ?u64 = null,
+    build: []const u8,
+    // The queue item as the dashboard showed it, as JSON.
+    shown: []const u8,
+    at: i64,
+    updated_at: i64 = 0,
+
+    pub const Class = enum { coverage, threads };
+    pub const Choice = enum { approve, hold, accept_decline, keep_open };
+    pub const Status = enum { recorded, requested, pending, verified, refused, unconfirmed };
+
+    /// Whether this decision still takes its head or thread out of the queue.
+    pub fn settles(self: HumanDecision) bool {
+        return self.status != .refused and self.status != .unconfirmed;
+    }
+};
 
 pub const PassClaim = union(enum) {
     cached: []const u8,
@@ -286,6 +317,111 @@ pub const Store = struct {
         try confirmReview(db, self.a, repo, number, head, followup_id, event, id);
         try saveState(db, state);
         try db.commit();
+    }
+
+    /// Record a decision and, for thread decisions, the state carrying it, in one
+    /// transaction. Refuses a second active decision on the same head or thread.
+    pub fn recordDecision(self: Store, decision: HumanDecision, state: ?*const State) !i64 {
+        const db = try self.connect();
+        defer db.close();
+        try db.beginWrite();
+        errdefer db.rollback();
+        const active = try db.prepare(
+            \\SELECT 1 FROM human_decision WHERE repo=? AND pr=? AND head=? AND thread_id IS ?
+            \\AND status NOT IN ('refused','unconfirmed')
+        );
+        defer active.close();
+        try active.bind(.{ decision.repo, decision.pr, decision.head, decision.thread_id });
+        if (try active.step()) return error.DecisionRecorded;
+        const insert = try db.prepare(
+            \\INSERT INTO human_decision(repo,pr,head,kind,decision,thread_id,status,detail,build,shown,at,updated_at)
+            \\VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id
+        );
+        defer insert.close();
+        try insert.bind(.{
+            decision.repo,               decision.pr,        decision.head,             @tagName(decision.kind),
+            @tagName(decision.decision), decision.thread_id, @tagName(decision.status), decision.detail,
+            decision.build,              decision.shown,     decision.at,               decision.at,
+        });
+        if (!try insert.step()) return error.DatabaseFailure;
+        const id = insert.int(0);
+        // An unfinished statement would keep COMMIT from completing.
+        try insert.reset();
+        if (state) |value| try saveState(db, value);
+        try db.commit();
+        return id;
+    }
+
+    /// Decisions made at or after `since`, oldest first.
+    pub fn decisions(self: Store, since: i64) ![]const HumanDecision {
+        return self.readDecisions("SELECT " ++ decision_columns ++ " FROM human_decision WHERE at>=? ORDER BY id LIMIT 5000", .{since});
+    }
+
+    /// Approvals the watcher still has to post or confirm.
+    pub fn dueApprovals(self: Store) ![]const HumanDecision {
+        return self.readDecisions("SELECT " ++ decision_columns ++ " FROM human_decision WHERE status IN ('requested','pending') ORDER BY id", .{});
+    }
+
+    /// Move an approval from `from` to `to`. False when another writer moved it first.
+    pub fn moveApproval(self: Store, id: i64, from: HumanDecision.Status, to: HumanDecision.Status, detail: ?[]const u8, review_id: ?u64) !bool {
+        const db = try self.connect();
+        defer db.close();
+        try db.beginWrite();
+        errdefer db.rollback();
+        try db.run("UPDATE human_decision SET status=?, detail=?, updated_at=? WHERE id=? AND status=?", .{ @tagName(to), detail, io.timestamp(), id, @tagName(from) });
+        const moved = db.changed();
+        if (moved) if (review_id) |value| try db.run("UPDATE human_decision SET github_review_id=? WHERE id=?", .{ value, id });
+        try db.commit();
+        return moved;
+    }
+
+    pub const ThreadFinding = struct { thread_id: []const u8, path: []const u8, line: u32, body: []const u8 };
+
+    /// Talos findings that started a thread on this PR.
+    pub fn threadFindings(self: Store, repo: []const u8, pr: u32) ![]const ThreadFinding {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare("SELECT thread_id, path, line, body FROM finding WHERE repo=? AND pr=? AND thread_id IS NOT NULL ORDER BY id");
+        defer rows.close();
+        try rows.bind(.{ repo, pr });
+        var list: std.ArrayList(ThreadFinding) = .empty;
+        while (try rows.step()) try list.append(self.a, .{
+            .thread_id = try self.a.dupe(u8, rows.bytes(0)),
+            .path = try self.a.dupe(u8, rows.bytes(1)),
+            .line = std.math.cast(u32, rows.int(2)) orelse 0,
+            .body = try self.a.dupe(u8, rows.bytes(3)),
+        });
+        return list.items;
+    }
+
+    fn readDecisions(self: Store, comptime sql: [:0]const u8, parameters: anytype) ![]const HumanDecision {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare(sql);
+        defer rows.close();
+        try rows.bind(parameters);
+        var list: std.ArrayList(HumanDecision) = .empty;
+        while (try rows.step()) {
+            const a = self.a;
+            // A newer binary may store values this one does not know.
+            try list.append(a, .{
+                .id = rows.int(0),
+                .repo = try a.dupe(u8, rows.bytes(1)),
+                .pr = std.math.cast(u32, rows.int(2)) orelse continue,
+                .head = try a.dupe(u8, rows.bytes(3)),
+                .kind = std.meta.stringToEnum(HumanDecision.Class, rows.bytes(4)) orelse continue,
+                .decision = std.meta.stringToEnum(HumanDecision.Choice, rows.bytes(5)) orelse continue,
+                .thread_id = if (rows.isNull(6)) null else try a.dupe(u8, rows.bytes(6)),
+                .status = std.meta.stringToEnum(HumanDecision.Status, rows.bytes(7)) orelse continue,
+                .detail = if (rows.isNull(8)) null else try a.dupe(u8, rows.bytes(8)),
+                .github_review_id = if (rows.isNull(9)) null else std.math.cast(u64, rows.int(9)),
+                .build = try a.dupe(u8, rows.bytes(10)),
+                .shown = try a.dupe(u8, rows.bytes(11)),
+                .at = rows.int(12),
+                .updated_at = rows.int(13),
+            });
+        }
+        return list.items;
     }
 
     /// Only call after taking the provider batch lock, when no prior worker

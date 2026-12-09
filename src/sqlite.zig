@@ -134,6 +134,12 @@ const additions =
     \\);
     \\CREATE INDEX IF NOT EXISTS finding_pr ON finding(repo, pr);
     \\CREATE INDEX IF NOT EXISTS finding_path ON finding(repo, path);
+    \\CREATE TABLE IF NOT EXISTS human_decision (
+    \\    id INTEGER PRIMARY KEY, repo TEXT NOT NULL COLLATE NOCASE, pr INTEGER NOT NULL, head TEXT NOT NULL,
+    \\    kind TEXT NOT NULL, decision TEXT NOT NULL, thread_id TEXT, status TEXT NOT NULL, detail TEXT,
+    \\    github_review_id INTEGER, build TEXT NOT NULL, shown TEXT NOT NULL, at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS human_decision_pr ON human_decision(repo, pr, head);
 ;
 
 fn check(code: c_int) !void {
@@ -353,7 +359,7 @@ test "added tables are created idempotently without changing the schema version"
     {
         const old = try Db.open(a, tmp.dir);
         defer old.close();
-        try old.exec("DROP TABLE finding;");
+        try old.exec("DROP TABLE finding; DROP TABLE human_decision;");
     }
     for (0..2) |_| {
         const db = try Db.open(a, tmp.dir);
@@ -361,10 +367,10 @@ test "added tables are created idempotently without changing the schema version"
         try std.testing.expectEqual(@as(i64, schema_version), try db.schemaVersion());
         // The version check a rollback binary runs still accepts the database.
         try db.ensureSchema();
-        var query = try db.prepare("SELECT count(*) FROM sqlite_master WHERE name IN ('finding','finding_pr','finding_path')");
+        var query = try db.prepare("SELECT count(*) FROM sqlite_master WHERE name IN ('finding','finding_pr','finding_path','human_decision','human_decision_pr')");
         defer query.close();
         try std.testing.expect(try query.step());
-        try std.testing.expectEqual(@as(i64, 3), query.int(0));
+        try std.testing.expectEqual(@as(i64, 5), query.int(0));
     }
     // Once the table exists, opening does not wait for another writer.
     const writer = try Db.open(a, tmp.dir);
