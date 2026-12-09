@@ -307,6 +307,11 @@ test "reviewer envelope decoding preserves strict validation downstream" {
     const cmd: io.Command = .{ .a = a, .env = &env, .cwd = ".", .dir = std.Io.Dir.cwd() };
     try std.testing.expectEqualStrings("{\"complete\":true}", try kimi.result(cmd, "{\"role\":\"assistant\",\"content\":\"{\\\"complete\\\":true}\"}\n{\"role\":\"meta\",\"type\":\"session.resume_hint\"}\n"));
     try std.testing.expectEqualStrings("{\"complete\":true}", try claude.result(cmd, "{\"is_error\":false,\"structured_output\":{\"complete\":true}}"));
+    // Prose before the answer: Talos keeps only the object or fenced block.
+    try std.testing.expectEqualStrings("{\"complete\":true}", try kimi.result(cmd, "{\"role\":\"assistant\",\"content\":\"Checked the encoding.\\n\\n{\\\"complete\\\":true}\"}\n"));
+    try std.testing.expectEqualStrings("{\"complete\":true}", try kimi.result(cmd, "{\"role\":\"assistant\",\"content\":\"Done.\\n```json\\n{\\\"complete\\\":true}\\n```\"}\n"));
+    // Prose with no object is left for strict validation to reject.
+    try std.testing.expectEqualStrings("no review here", try kimi.result(cmd, "{\"role\":\"assistant\",\"content\":\"no review here\"}\n"));
 }
 
 test "provider metadata preserves token semantics and does not interpret response text" {
