@@ -876,7 +876,8 @@ pub const ReviewRecord = struct {
     general: bool = false,
 };
 
-const CleanSourceProof = struct { key: [32]u8 };
+// Only key is read. Older binaries need providers and route to load a job, so keep writing them.
+const CleanSourceProof = struct { key: [32]u8, providers: []const Engine, route: routing.Depth };
 
 const ReviewNote = struct {
     thread: ?[]const u8 = null,
@@ -4835,7 +4836,11 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.awaiting_checks = reviewed.awaiting_checks;
     job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, baseline_gap == null);
     if (evaluated.review.event == .APPROVE and prepared.route_depth != .light) {
-        if (try cleanSourceKey(a, repo, prepared)) |key| job.last_review.?.clean_source = .{ .key = key };
+        if (try cleanSourceKey(a, repo, prepared)) |key| {
+            const providers = try a.alloc(Engine, results.len);
+            for (results, providers) |result_value, *engine| engine.* = result_value.engine;
+            job.last_review.?.clean_source = .{ .key = key, .providers = providers, .route = prepared.route_depth };
+        }
     }
     job.verdict = .{
         .head = saved.commit_id,

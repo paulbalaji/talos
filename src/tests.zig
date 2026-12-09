@@ -1285,13 +1285,16 @@ test "jobs saved while drafts waited for ready still load" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const job = try io.parse(a, core.Job, "{\"number\":42,\"head\":\"" ++ head ++ "\",\"phase\":\"complete\",\"awaiting_ready\":true," ++
+    var job = try io.parse(a, core.Job, "{\"number\":42,\"head\":\"" ++ head ++ "\",\"phase\":\"complete\",\"awaiting_ready\":true," ++
         "\"review_input\":{\"base\":{\"oid\":\"" ++ base ++ "\",\"ref\":\"main\"},\"merge_base\":\"" ++ base ++ "\",\"discussion\":[" ++ io.repeat("0,", 31) ++ "0],\"is_draft\":true}," ++
         "\"last_review\":{\"head\":\"" ++ head ++ "\",\"base\":{\"oid\":\"" ++ base ++ "\",\"ref\":\"main\"},\"merge_base\":\"" ++ base ++ "\",\"notes\":[],\"clean_source\":{\"key\":[" ++ io.repeat("0,", 31) ++ "0],\"providers\":[\"codex\"],\"route\":\"regular\"}}," ++
         "\"verdict\":{\"head\":\"" ++ head ++ "\",\"event\":\"COMMENT\",\"complete\":true,\"at\":1,\"publication\":\"local\",\"disposition\":\"draft\"}}");
     try t.expectEqual(.complete, job.phase);
     try t.expectEqual(.draft, job.verdict.?.disposition);
     try t.expect(job.last_review.?.clean_source != null);
+    // Marking it ready at the same head no longer reopens it.
+    job.observeReviewInput(.{ .base = .{ .oid = base, .ref = "main" }, .merge_base = base, .discussion = @splat(0) }, false, true);
+    try t.expectEqual(.complete, job.phase);
 }
 
 test "overflow source sections retain full diff coverage without claiming to assess threads" {
