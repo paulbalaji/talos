@@ -4,6 +4,7 @@ const core = @import("core.zig");
 const evidence_mcp = @import("evidence_mcp.zig");
 const io = @import("io.zig");
 const store = @import("store.zig");
+const sqlite = @import("sqlite.zig");
 const stack = @import("stack.zig");
 
 const t = std.testing;
@@ -72,6 +73,7 @@ const Fake = struct {
     prompt_text: []const u8 = "",
     posted_result: ?core.Payload = null,
     saved_result: ?core.Result = null,
+    saved_findings: core.FindingLog = .{},
     stack_saved_body: []const u8 = "",
 
     pub fn checkIdentity(self: *Fake) !void {
@@ -208,9 +210,10 @@ const Fake = struct {
         if (self.db) |db| try db.save(self.state.?);
     }
 
-    pub fn saveResultAndState(self: *Fake, number: u32, result: core.Result) !void {
-        if (self.db) |db| return db.saveResultAndState(repo.name, number, result, self.state.?);
+    pub fn saveResultAndState(self: *Fake, number: u32, result: core.Result, findings: core.FindingLog) !void {
+        if (self.db) |db| return db.saveResultAndState(repo.name, number, result, self.state.?, findings);
         self.saved_result = result;
+        self.saved_findings = findings;
     }
 
     pub fn confirmResultAndState(self: *Fake, number: u32, commit: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
@@ -2548,6 +2551,13 @@ test "a rereview keeps lower severity findings on unchanged code local" {
         };
         const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
         const local = case.outcome == .local;
+        const logged = fake.saved_findings.findings;
+        try t.expectEqual(@as(usize, 1), logged.len);
+        try t.expectEqualStrings(switch (case.outcome) {
+            .local => "local",
+            .inline_post => "inline",
+            .body_post => "body",
+        }, @tagName(logged[0].published));
         try t.expectEqual(local, std.mem.indexOf(u8, result.body, "1 lower-severity finding on code unchanged since the last review stayed local:\n- src/watch.rs:20.") != null);
         try t.expectEqual(@as(usize, @intFromBool(local)), result.explanation.?.coverage.unchanged_findings);
         try t.expectEqual(case.outcome == .inline_post or case.outcome == .body_post, hasBlocker(result, "new_findings"));
@@ -2802,4 +2812,97 @@ test "evidence tools off leaves repository payloads and review fingerprints as t
     const stored = try io.parse(a, core.Repo, try io.json(a, enabled));
     try t.expectEqual(core.EvidenceTools.on, stored.evidence_tools);
     try t.expectEqual(core.EvidenceTools.off, (try io.parse(a, core.Repo, try io.json(a, repo))).evidence_tools);
+}
+
+const LoggedRow = struct { head: []const u8, published: []const u8, severity: []const u8, line: i64, thread_id: ?[]const u8, outcome: ?[]const u8, outcome_at: ?i64 };
+
+fn loggedFindings(a: io.A, dir: std.Io.Dir) ![]const LoggedRow {
+    const db = try sqlite.Db.open(a, dir);
+    defer db.close();
+    var stmt = try db.prepare("SELECT head, published, severity, line, thread_id, outcome, outcome_at FROM finding ORDER BY id");
+    defer stmt.close();
+    var rows: std.ArrayList(LoggedRow) = .empty;
+    while (try stmt.step()) try rows.append(a, .{
+        .head = try a.dupe(u8, stmt.bytes(0)),
+        .published = try a.dupe(u8, stmt.bytes(1)),
+        .severity = try a.dupe(u8, stmt.bytes(2)),
+        .line = stmt.int(3),
+        .thread_id = if (stmt.isNull(4)) null else try a.dupe(u8, stmt.bytes(4)),
+        .outcome = if (stmt.isNull(5)) null else try a.dupe(u8, stmt.bytes(5)),
+        .outcome_at = if (stmt.isNull(6)) null else stmt.int(6),
+    });
+    return rows.items;
+}
+
+test "the finding log keeps a posted finding and the outcome of its thread on a later review" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir_path = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), dir_path) catch {};
+    const db = try store.Store.open(a, dir_path);
+    defer db.dir.close(io.system());
+    var entry = core.Entry{ .repo = repo };
+    try entry.queue(a, fixture_pull, null);
+    var state: store.State = .{};
+    try state.add(a, entry);
+    var fake: Fake = .{ .a = a, .db = db, .state = &state };
+    _ = (try core.run(a, &fake, repo, &state.entries[0].jobs[0], .scheduled)).?;
+    try t.expectEqual(@as(usize, 1), fake.posts);
+    const posted = fake.posted_result.?.comments;
+    try t.expectEqual(@as(usize, 1), posted.len);
+    const first = try loggedFindings(a, db.dir);
+    try t.expectEqual(@as(usize, 1), first.len);
+    try t.expectEqualStrings(head, first[0].head);
+    try t.expectEqualStrings("inline", first[0].published);
+    try t.expectEqualStrings("P2", first[0].severity);
+    try t.expectEqual(@as(i64, 20), first[0].line);
+    try t.expect(first[0].thread_id == null and first[0].outcome == null and first[0].outcome_at == null);
+
+    // The fix moved the line, so the thread is outdated, and every reviewer calls it fixed.
+    fake.target.headRefOid = changed;
+    fake.discussion = &.{.{
+        .id = "finding-thread",
+        .isResolved = false,
+        .isOutdated = true,
+        .path = "src/watch.rs",
+        .line = null,
+        .replies = &.{
+            .{ .author = .{ .login = repo.login }, .body = posted[0].body, .url = "https://github.com/example/repo/pull/42#discussion_r1" },
+            .{ .author = .{ .login = "author" }, .body = "Fixed.", .url = "https://github.com/example/repo/pull/42#discussion_r2" },
+        },
+    }};
+    fake.result =
+        \\{"complete":true,"summary":"Static review.","findings":[],"existing_open_findings":[],"non_blocking_threads":[{"id":"finding-thread","reason":"The cursor now advances one height at a time.","disposition":"fixed"}]}
+    ;
+    var rereview: core.Job = .{ .number = fixture_pull.number, .head = changed };
+    _ = (try core.run(a, &fake, repo, &rereview, .scheduled)).?;
+    const second = try loggedFindings(a, db.dir);
+    try t.expectEqual(@as(usize, 1), second.len);
+    try t.expectEqualStrings("finding-thread", second[0].thread_id.?);
+    try t.expectEqualStrings("fixed", second[0].outcome.?);
+    try t.expect(second[0].outcome_at != null);
+}
+
+test "the finding log marks a finding that stayed local as unpublished" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir_path = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), dir_path) catch {};
+    const db = try store.Store.open(a, dir_path);
+    defer db.dir.close(io.system());
+    var quiet = repo;
+    quiet.comments = false;
+    var entry = core.Entry{ .repo = quiet };
+    try entry.queue(a, fixture_pull, null);
+    var state: store.State = .{};
+    try state.add(a, entry);
+    var fake: Fake = .{ .a = a, .db = db, .state = &state };
+    _ = (try core.run(a, &fake, quiet, &state.entries[0].jobs[0], .scheduled)).?;
+    try t.expectEqual(@as(usize, 0), fake.posts);
+    const rows = try loggedFindings(a, db.dir);
+    try t.expectEqual(@as(usize, 1), rows.len);
+    try t.expectEqualStrings("local", rows[0].published);
+    try t.expectEqualStrings("P2", rows[0].severity);
 }

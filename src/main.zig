@@ -431,8 +431,8 @@ const Adapter = struct {
         try self.db.save(self.state);
     }
 
-    pub fn saveResultAndState(self: *Adapter, number: u32, candidate: core.Result) !void {
-        return self.db.saveResultAndState(self.repo.name, number, candidate, self.state);
+    pub fn saveResultAndState(self: *Adapter, number: u32, candidate: core.Result, findings: core.FindingLog) !void {
+        return self.db.saveResultAndState(self.repo.name, number, candidate, self.state, findings);
     }
 
     pub fn confirmResultAndState(self: *Adapter, number: u32, head: []const u8, followup_id: []const u8, event: core.Event, id: u64) !void {
@@ -3848,12 +3848,12 @@ test "queuing a finished head retries insufficient evidence and leaves deliberat
             .disposition = .insufficient_evidence,
         },
     };
-    try db.saveResultAndState(entries[0].repo.name, pull.number, prior, &state);
+    try db.saveResultAndState(entries[0].repo.name, pull.number, prior, &state, .{});
     try t.expectEqual(.pending, (try app.enqueuePinnedPull(&state, &entries[0], pull, null)).phase);
 
     jobs[0].phase = .complete;
     prior.commit_id = io.repeat("c", 40);
-    try db.saveResultAndState(entries[0].repo.name, pull.number, prior, &state);
+    try db.saveResultAndState(entries[0].repo.name, pull.number, prior, &state, .{});
     try t.expectEqual(.complete, (try app.enqueuePinnedPull(&state, &entries[0], pull, null)).phase);
 }
 

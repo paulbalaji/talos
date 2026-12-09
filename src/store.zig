@@ -255,7 +255,7 @@ pub const Store = struct {
         try db.commit();
     }
 
-    pub fn saveResultAndState(self: Store, repo: []const u8, number: u32, candidate: core.Result, state: *const State) !void {
+    pub fn saveResultAndState(self: Store, repo: []const u8, number: u32, candidate: core.Result, state: *const State, findings: core.FindingLog) !void {
         const db = try self.connect();
         defer db.close();
         try db.beginWrite();
@@ -264,6 +264,7 @@ pub const Store = struct {
             if (detail.publication == .pending and try isPaused(db, repo)) return error.RepoPaused;
         }
         try saveReview(db, self.a, repo, number, candidate);
+        try recordFindings(db, repo, number, findings, io.timestamp());
         try saveState(db, state);
         try db.commit();
     }
@@ -612,6 +613,30 @@ fn removeIntent(db: sqlite.Db, repo: []const u8, number: u32, head: []const u8, 
     try db.run("DELETE FROM publication_intent WHERE repo=? AND number=? AND head=? AND event=? AND review_key=?", .{ repo, number, head, @tagName(event), followup_id });
 }
 
+/// Append this review's findings, after linking Talos's earlier inline findings
+/// to their threads and recording any outcome the reviewers agreed on.
+fn recordFindings(db: sqlite.Db, repo: []const u8, number: u32, log: core.FindingLog, now: i64) !void {
+    for (log.threads) |thread| {
+        try db.run(
+            \\UPDATE finding SET thread_id=?1 WHERE id=(
+            \\    SELECT id FROM finding WHERE repo=?2 AND pr=?3 AND path=?4 AND body=?5 AND published='inline' AND thread_id IS NULL
+            \\    ORDER BY id LIMIT 1
+            \\) AND NOT EXISTS (SELECT 1 FROM finding WHERE repo=?2 AND pr=?3 AND thread_id=?1)
+        , .{ thread.id, repo, number, thread.path, thread.body });
+        const outcome = thread.outcome orelse continue;
+        try db.run(
+            "UPDATE finding SET outcome=?1, outcome_at=?2 WHERE repo=?3 AND pr=?4 AND thread_id=?5 AND outcome IS NOT ?1",
+            .{ outcome, now, repo, number, thread.id },
+        );
+    }
+    for (log.findings) |entry| {
+        try db.run(
+            \\INSERT INTO finding(repo,pr,head,path,line,severity,body,published,created_at) VALUES (?,?,?,?,?,?,?,?,?)
+            \\ON CONFLICT(repo,pr,head,path,line,body) DO NOTHING
+        , .{ repo, number, log.head, entry.path, entry.line, @tagName(entry.severity), entry.body, @tagName(entry.published), now });
+    }
+}
+
 fn recordVerdict(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []const u8, event: core.Event, detail: core.Explanation) !void {
     if (detail.at <= 0) return;
     const reviewer_gaps = try a.alloc(telemetry.ReviewerGaps, detail.coverage.reviewers.len);
@@ -796,17 +821,17 @@ test "publication intent verdict and job update commit together and surviving in
     jobs[0].phase = .uncertain;
     jobs[0].event = .APPROVE;
     try db.setPaused(repo, true);
-    try t.expectError(error.RepoPaused, db.saveResultAndState(repo, 42, candidate, &state));
+    try t.expectError(error.RepoPaused, db.saveResultAndState(repo, 42, candidate, &state, .{}));
     try t.expectError(error.NoLocalReview, db.readResult(repo, 42));
     try db.setPaused(repo, false);
     state.version = 99;
-    try t.expectError(error.UnsupportedStateVersion, db.saveResultAndState(repo, 42, candidate, &state));
+    try t.expectError(error.UnsupportedStateVersion, db.saveResultAndState(repo, 42, candidate, &state, .{}));
     try t.expectError(error.NoLocalReview, db.readResult(repo, 42));
     const before = try db.load();
     try t.expectEqual(.pending, before.entries[0].jobs[0].phase);
 
     state.version = 1;
-    try db.saveResultAndState(repo, 42, candidate, &state);
+    try db.saveResultAndState(repo, 42, candidate, &state, .{});
     const pending = try db.load();
     try t.expectEqual(.uncertain, pending.entries[0].jobs[0].phase);
     try t.expectEqual(.pending, (try db.loadResult(repo, 42)).?.explanation.?.publication);
