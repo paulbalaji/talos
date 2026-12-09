@@ -238,6 +238,7 @@ const Adapter = struct {
         var excerpts: std.ArrayList(u8) = .empty;
         var provided: std.ArrayList(core.EvidenceRequest) = .empty;
         var partial: std.ArrayList(core.EvidenceRequest) = .empty;
+        var delivered: std.ArrayList([]const u8) = .empty;
         for (supplement_result.excerpts) |provided_excerpt| {
             const excerpt = supplement_result.evidence[provided_excerpt.start_offset..provided_excerpt.end_offset];
             const encoded = try io.json(a, excerpt);
@@ -249,6 +250,9 @@ const Adapter = struct {
             }
             remaining -= encoded.len - 2;
             try excerpts.appendSlice(a, excerpt);
+            for (supplement_result.delivered) |item| {
+                if (item.end > provided_excerpt.start_offset and item.end <= provided_excerpt.end_offset) try delivered.append(a, item.path);
+            }
             if (provided_excerpt.complete) {
                 try provided.appendSlice(a, provided_excerpt.requests);
             } else {
@@ -272,6 +276,7 @@ const Adapter = struct {
             .partial = partial.items,
             .limited = limited,
             .omitted = omitted,
+            .delivered = delivered.items,
         };
     }
 
@@ -379,10 +384,10 @@ const Adapter = struct {
         return git.headFiles(cache_path, head);
     }
 
-    /// Paths the evidence tools served at this head, or none without tools.
-    pub fn servedPaths(self: *Adapter, a: io.A, pr: core.Pull) ![]const []const u8 {
+    /// Paths the evidence tools served to these sessions at this head, or none without tools.
+    pub fn servedPaths(self: *Adapter, a: io.A, pr: core.Pull, sessions: []const []const u8) ![]const []const u8 {
         if (self.repo.evidence_tools != .on) return &.{};
-        return evidence_mcp.servedPaths(a, try evidence_mcp.ledgerPath(a, self.db.path, self.repo.name, pr.number, pr.headRefOid));
+        return evidence_mcp.servedPaths(a, try evidence_mcp.ledgerPath(a, self.db.path, self.repo.name, pr.number, pr.headRefOid), sessions);
     }
 
     pub fn anchor(self: *Adapter, _: core.Pull, _: core.Snapshot, path: []const u8, line: u32) !bool {
@@ -3329,9 +3334,13 @@ test "completion fits encoded excerpts and leaves room for later small requests"
                 .{ .path = "small.zig", .start_line = null, .end_line = null, .line_contains = "keep(" },
             }, .start_offset = large.len, .end_offset = large.len + small.len },
         },
+        .delivered = &.{ .{ .path = "large.zig", .end = large.len }, .{ .path = "small.zig", .end = large.len + small.len } },
     }, 11);
     try t.expect(fitted.limited);
     try t.expectEqualStrings(small, fitted.source);
+    // Only the source of excerpts that fit is delivered.
+    try t.expectEqual(@as(usize, 1), fitted.delivered.len);
+    try t.expectEqualStrings("small.zig", fitted.delivered[0]);
     try t.expectEqual(@as(usize, 2), fitted.provided.len);
     try t.expectEqualStrings("small.zig", fitted.provided[0].path);
 
