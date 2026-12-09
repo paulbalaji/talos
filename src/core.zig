@@ -660,10 +660,13 @@ pub const Finding = struct {
         return @backingInt(self.severity) < @backingInt(other.severity);
     }
 };
+// A reviewer's assessment of an open thread. Every value except fixed means the
+// author pushed back and the reviewer accepted it.
+const Assessed = enum { fixed, rebutted, nit, deferred };
 const ThreadAssessment = struct {
     id: []const u8,
     reason: []const u8,
-    disposition: ?enum { fixed, rebutted, nit, deferred } = null,
+    disposition: ?Assessed = null,
 };
 
 pub const Review = struct {
@@ -726,6 +729,10 @@ const Coverage = struct {
     omitted_findings: usize,
     // New P2 and P3 findings on code unchanged since the previous reviewed head stay local.
     unchanged_findings: usize = 0,
+    // Findings that repeat a thread the author answered at the same line: folded
+    // into an open thread, or held against a resolved one. They stay local, and
+    // the finding log keeps them with that thread.
+    folded_into_answered: usize = 0,
     reviewers: []const ReviewerCoverage,
     unassessed_thread: ?UnassessedThread = null,
     coverage_plan: ?CoveragePlan = null,
@@ -885,6 +892,8 @@ const ReviewNote = struct {
     line: ?u32 = null,
     disposition: enum { new, open, non_blocking, deferred, resolved_on_github, unverified },
     reason: ?[]const u8 = null,
+    // The latest assessment every reviewer agreed on, carried across rounds.
+    assessed: ?Assessed = null,
 };
 
 pub const Phase = enum { pending, complete, failed, uncertain };
@@ -2086,30 +2095,46 @@ test "thread citations accept surrounding markup and distinguish adjacent IDs" {
     try std.testing.expect(!citesThread("PRRT_abc_def", "PRRT_abc"));
 }
 
-fn needsAnswerEvidence(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding) !bool {
+// A reviewer reporting a new trigger after an answer is told to cite the
+// earlier thread, by its ID or its URL.
+fn citesPrior(body: []const u8, thread: Thread) bool {
+    return citesThread(body, thread.id) or
+        (thread.replies.len != 0 and threadUrl(thread.replies[0].url) and citesThread(body, thread.replies[0].url));
+}
+
+/// The answered, resolved thread at the finding's current anchor that the
+/// finding needs fresh evidence against, if any.
+fn needsAnswerEvidence(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding) !?[]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(a);
-    var answered = false;
+    var answered: ?[]const u8 = null;
     var cited = false;
     for (threads) |thread| {
         if (!thread.isResolved or !thread.currentRightAnchor() or thread.line != finding.line or
             !eq(u8, thread.path, finding.path)) continue;
-        const root = ownThreadRoot(thread, login) orelse continue;
+        _ = ownThreadRoot(thread, login) orelse continue;
         if (Discussion.authorReply(thread, author, true) == null) continue;
-        answered = true;
-        const cites_root = threadUrl(root.url) and citesThread(finding.body, root.url);
-        cited = cited or cites_root;
+        if (answered == null) answered = thread.id;
+        const cites_prior = citesPrior(finding.body, thread);
+        cited = cited or cites_prior;
         const prior = threadFinding(thread, login) orelse {
-            if (!cites_root) return true;
+            if (!cites_prior) return thread.id;
             continue;
         };
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
-        if (repeatsOpening(prior.body, rendered.items) or repeat_review.paraphrase(prior.body, rendered.items)) return true;
+        if (repeatsOpening(prior.body, rendered.items) or repeat_review.paraphrase(prior.body, rendered.items)) return thread.id;
     }
-    return answered and !cited;
+    return if (cited) null else answered;
 }
 
-fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding) !?[]const u8 {
+// Whether the author declined the thread and every reviewer accepted it, in this
+// round or the last recorded one. Unknown counts as not declined.
+fn declinedThread(results: []const ReviewerResult, previous: ?ReviewRecord, id: []const u8) bool {
+    const assessed = agreedAssessment(results, id) orelse priorAssessment(previous, id) orelse return false;
+    return assessed != .fixed;
+}
+
+fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding, results: []const ReviewerResult, previous: ?ReviewRecord) !?[]const u8 {
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(a);
     for (threads) |thread| {
@@ -2117,18 +2142,26 @@ fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: 
         const prior = threadFinding(thread, login) orelse continue;
         if (@backingInt(finding.severity) < @backingInt(prior.severity)) continue;
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
-        if (rendered.items.len > prior.body.len and repeatsOpening(prior.body, rendered.items) and
-            (citesThread(finding.body, thread.id) or
-                (threadUrl(thread.replies[0].url) and citesThread(finding.body, thread.replies[0].url)))) return thread.id;
-        if (Discussion.authorReply(thread, author, true) != null and repeat_review.paraphrase(prior.body, rendered.items)) return thread.id;
+        const cited = citesPrior(finding.body, thread);
+        if (rendered.items.len > prior.body.len and repeatsOpening(prior.body, rendered.items) and cited) return thread.id;
+        if (Discussion.authorReply(thread, author, true) == null) continue;
+        if (repeat_review.paraphrase(prior.body, rendered.items) or
+            (!cited and declinedThread(results, previous, thread.id) and repeat_review.overlaps(prior.body, rendered.items))) return thread.id;
     }
     return null;
 }
 
-fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const Thread, results: []const ReviewerResult) ![]const ReviewerResult {
-    const author = pr.author orelse return results;
-    if (author.login.len == 0 or threads.len == 0) return results;
+const Reconciled = struct {
+    results: []const ReviewerResult,
+    // Findings taken out of publication because they repeat an answered thread.
+    folded: []const LoggedFinding = &.{},
+};
+
+fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const Thread, results: []const ReviewerResult, previous: ?ReviewRecord) !Reconciled {
+    const author = pr.author orelse return .{ .results = results };
+    if (author.login.len == 0 or threads.len == 0) return .{ .results = results };
     var reconciled: ?[]ReviewerResult = null;
+    var folded: std.ArrayList(LoggedFinding) = .empty;
     const held_gap = "A finding overlaps an answered, resolved thread at a current anchor and needs evidence the reply did not address.";
     for (results, 0..) |result, result_index| {
         var findings: std.ArrayList(Finding) = .empty;
@@ -2136,17 +2169,32 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
         var held = false;
         var changed = false;
         for (result.review.findings, 0..) |finding, index| {
-            const needs_evidence = try needsAnswerEvidence(a, threads, login, author.login, finding);
-            const open_id = if (needs_evidence) null else try repeatedOpenThread(a, threads, login, author.login, finding);
-            if (!needs_evidence and open_id == null) {
+            const held_id = try needsAnswerEvidence(a, threads, login, author.login, finding);
+            const open_id = if (held_id != null) null else try repeatedOpenThread(a, threads, login, author.login, finding, results, previous);
+            const answered_id = held_id orelse open_id orelse {
                 if (changed) try findings.append(a, finding);
                 continue;
-            }
+            };
             if (!changed) {
                 try findings.appendSlice(a, result.review.findings[0..index]);
                 changed = true;
             }
-            held = held or needs_evidence;
+            // Log the body as payload would have published it.
+            var message: std.ArrayList(u8) = .empty;
+            try message.print(a, "**{s}.** ", .{@tagName(finding.severity)});
+            try reviewProse(a, &message, finding.body);
+            const body = message.items[0..safePrefix(message.items, finding_body_limit)];
+            for (folded.items) |known| {
+                if (known.line == finding.line and eq(u8, known.path, finding.path) and eq(u8, known.body, body)) break;
+            } else try folded.append(a, .{
+                .severity = finding.severity,
+                .path = finding.path,
+                .line = finding.line,
+                .body = body,
+                .published = .local,
+                .thread_id = answered_id,
+            });
+            held = held or held_id != null;
             if (open_id) |id| {
                 if (open.items.len == 0) try open.appendSlice(a, result.review.existing_open_findings);
                 for (open.items) |known| {
@@ -2166,7 +2214,7 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
             }
         }
     }
-    return reconciled orelse results;
+    return .{ .results = reconciled orelse results, .folded = folded.items };
 }
 
 fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []const ReviewerResult, kept_local: []const FindingGroup, general: bool) !ReviewRecord {
@@ -2206,6 +2254,7 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
                 .thread = thread.id,
                 .disposition = if (resolved) .resolved_on_github else .unverified,
             };
+            note.assessed = agreedAssessment(results, thread.id) orelse priorAssessment(previous, thread.id);
             if (resolved) {
                 if (previous) |record| for (record.notes) |prior| {
                     if (prior.thread != null and eq(u8, prior.thread.?, thread.id)) {
@@ -2264,6 +2313,8 @@ pub const LoggedFinding = struct {
     body: []const u8,
     // inline: a review comment. body: a line in the review body. local: not posted.
     published: enum { @"inline", body, local },
+    // The answered thread a local finding repeats, when it was folded into one.
+    thread_id: ?[]const u8 = null,
 };
 
 /// A thread Talos started, and the outcome every reviewer agreed on.
@@ -2301,13 +2352,24 @@ fn findingLog(a: A, prepared: Prepared, results: []const ReviewerResult, logged:
 }
 
 fn agreedDisposition(results: []const ReviewerResult, id: []const u8) ?[]const u8 {
+    return if (agreedAssessment(results, id)) |assessed| @tagName(assessed) else null;
+}
+
+fn agreedAssessment(results: []const ReviewerResult, id: []const u8) ?Assessed {
     if (results.len == 0) return null;
     const first = (threadAssessment(results[0], id) orelse return null).disposition orelse return null;
     for (results[1..]) |result| {
         const other = (threadAssessment(result, id) orelse return null).disposition orelse return null;
         if (other != first) return null;
     }
-    return @tagName(first);
+    return first;
+}
+
+fn priorAssessment(previous: ?ReviewRecord, id: []const u8) ?Assessed {
+    for ((previous orelse return null).notes) |note| {
+        if (note.thread != null and eq(u8, note.thread.?, id)) return note.assessed;
+    }
+    return null;
 }
 
 fn threadUrl(url: []const u8) bool {
@@ -4793,7 +4855,8 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     if (supports_stacks) try adapter.checkStack(inherited);
     var reviewed = job.*;
     reviewed.review_input = prepared.review_input;
-    const results = try reconcileRepliedFindings(a, repo.login, latest, threads, candidates);
+    const reconciled = try reconcileRepliedFindings(a, repo.login, latest, threads, candidates, job.last_review);
+    const results = reconciled.results;
     if (results.ptr != candidates.ptr) prepared.synthesis_summary = null;
     const evaluated = try payload(a, adapter, latest, prepared, results, repo.login, try unseenNonblocking(a, adapter, latest, prepared, results));
     var result = evaluated.review;
@@ -4814,6 +4877,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     coverage.shadow_would_approve = evaluated.shadow_clean and prepared.route_depth != .light and
         (prepared.dry or (repo.approvals and !own_pr));
     coverage.approval_lost_to_nonblocking = coverage.shadow_would_approve and evaluated.nonblocking_only;
+    coverage.folded_into_answered = reconciled.folded.len;
     reviewed.event = result.event;
     const token = try marker(a, repo, reviewed);
     const enabled = !prepared.dry and if (result.event == .APPROVE)
@@ -4905,7 +4969,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.review_input = reviewed.review_input;
     job.awaiting_checks = reviewed.awaiting_checks;
     job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, baseline_gap == null);
-    const finding_log = try findingLog(a, prepared, results, evaluated.logged, permitted, repo.login);
+    const finding_log = try findingLog(a, prepared, results, try std.mem.concat(a, LoggedFinding, &.{ evaluated.logged, reconciled.folded }), permitted, repo.login);
     if (evaluated.review.event == .APPROVE and prepared.route_depth != .light) {
         if (try cleanSourceKey(a, repo, prepared)) |key| {
             const providers = try a.alloc(Engine, results.len);
@@ -4972,4 +5036,93 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     try adapter.saveResultAndState(job.number, saved, finding_log);
     committed = true;
     return saved;
+}
+
+const FoldReplayCase = struct {
+    name: []const u8,
+    // repeat: the same point as an answered thread. new: a distinct trigger.
+    // escalation: the same point at a higher severity.
+    label: []const u8,
+    finding: Finding,
+    // outcome: the agreed assessment the earlier thread carries, labelled from
+    // the author reply.
+    priors: []const struct { id: []const u8, url: []const u8, body: []const u8, outcome: Assessed },
+};
+
+const FoldOutcome = enum { post, fold, hold };
+
+fn replayFold(a: A, case: FoldReplayCase, resolved: bool, assessed: bool) !FoldOutcome {
+    const threads = try a.alloc(Thread, case.priors.len);
+    const notes = try a.alloc(ReviewNote, case.priors.len);
+    for (notes, case.priors) |*note, prior| note.* = .{ .thread = prior.id, .disposition = .non_blocking, .assessed = prior.outcome };
+    const previous: ?ReviewRecord = if (assessed) .{ .head = "earlier", .base = .{ .oid = "", .ref = "" }, .merge_base = "", .notes = notes } else null;
+    for (threads, case.priors) |*thread, prior| thread.* = .{
+        .id = prior.id,
+        .isResolved = resolved,
+        .isOutdated = false,
+        .diffSide = .RIGHT,
+        .path = case.finding.path,
+        .line = case.finding.line,
+        .replies = try a.dupe(Reply, &.{
+            .{ .author = .{ .login = "talos" }, .url = prior.url, .body = prior.body },
+            .{ .author = .{ .login = "author" }, .url = "reply", .body = "Not changed." },
+        }),
+    };
+    const pr: Pull = .{ .number = 1, .headRefOid = "head", .isDraft = false, .author = .{ .login = "author" } };
+    const reconciled = try reconcileRepliedFindings(a, "talos", pr, threads, &.{.{
+        .engine = .codex,
+        .review = .{ .complete = true, .summary = "", .findings = &.{case.finding}, .existing_open_findings = &.{} },
+    }}, previous);
+    if (reconciled.results[0].review.findings.len != 0) return .post;
+    try std.testing.expectEqual(@as(usize, 1), reconciled.folded.len);
+    try std.testing.expect(reconciled.folded[0].published == .local);
+    const thread_id = reconciled.folded[0].thread_id.?;
+    for (case.priors) |prior| {
+        if (eq(u8, prior.id, thread_id)) break;
+    } else return error.TestUnexpectedResult;
+    return if (resolved) .hold else .fold;
+}
+
+// Offline replay of every later Talos finding on hyperlane-monorepo that sat
+// on the same path and line as an earlier Talos thread the author had already
+// answered, Nov 21 to Dec 8 2026, with hand labels. Built by the Big Brain
+// slice 1a fixture script. Author replies are placeholders.
+test "answered fold replay folds labelled repeats into declined threads and posts distinct triggers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = try std.json.parseFromSliceLeaky([]const FoldReplayCase, a, @embedFile("testdata/answered_fold.json"), .{});
+    var repeats: usize = 0;
+    var distinct: usize = 0;
+    var unassessed_folds: usize = 0;
+    for (cases) |case| {
+        const open = try replayFold(a, case, false, true);
+        const resolved = try replayFold(a, case, true, true);
+        // Without an agreed decline only the strict paraphrase test can fold.
+        const unassessed = try replayFold(a, case, false, false);
+        errdefer std.debug.print("{s} ({s}): open {t}, resolved {t}, unassessed {t}\n", .{ case.name, case.label, open, resolved, unassessed });
+        if (unassessed == .fold) {
+            try std.testing.expectEqualStrings("repeat", case.label);
+            unassessed_folds += 1;
+        }
+        if (eq(u8, case.label, "repeat")) {
+            repeats += 1;
+            try std.testing.expectEqual(FoldOutcome.fold, open);
+            try std.testing.expectEqual(FoldOutcome.hold, resolved);
+        } else if (eq(u8, case.label, "new")) {
+            distinct += 1;
+            try std.testing.expectEqual(FoldOutcome.post, open);
+            // A resolved thread still needs a citation before a new trigger posts.
+            const cites = for (case.priors) |prior| {
+                if (citesThread(case.finding.body, prior.id)) break true;
+            } else false;
+            try std.testing.expectEqual(if (cites) FoldOutcome.post else FoldOutcome.hold, resolved);
+        } else {
+            try std.testing.expectEqualStrings("escalation", case.label);
+            try std.testing.expectEqual(FoldOutcome.post, open);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 17), repeats);
+    try std.testing.expectEqual(@as(usize, 4), distinct);
+    try std.testing.expectEqual(@as(usize, 2), unassessed_folds);
 }

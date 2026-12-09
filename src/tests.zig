@@ -1637,15 +1637,37 @@ test "replied review paraphrases stay on their original threads across heads" {
     try t.expect(std.mem.startsWith(u8, fake.posted_result.?.body, "Existing findings remain open."));
     try t.expect(std.mem.indexOf(u8, fake.posted_result.?.body, deployments) == null);
 
-    var distinct = findings[0];
-    distinct.body = "If either core deployment succeeds while the other is pending, setup captures suite snapshots too early and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before taking snapshots.";
-    response.findings = &.{ findings[0], distinct };
-    fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
-    job = .{ .number = fixture_pull.number, .head = head };
-    _ = try core.run(a, &fake, configured, &job, .scheduled);
-    try t.expectEqual(@as(usize, 1), fake.posted_result.?.comments.len);
-    try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, distinct.body) != null);
-    try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, deployments) == null);
+    // Once reviewers agree the author's decline stands, a new trigger that reads
+    // like the answered point posts only when it cites the earlier thread.
+    // Uncited, it folds into that thread and stays local. After a fix it posts,
+    // since it may be a regression.
+    var reworded = findings[0];
+    reworded.body = "If either core deployment succeeds while the other is pending, setup captures suite snapshots too early and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before taking snapshots.";
+    var distinct = reworded;
+    distinct.body = "Unlike deploy-thread, if either core deployment succeeds while the other is pending, setup captures suite snapshots too early and the other deployment can keep changing chain state during teardown. Wait for both deployments to settle before taking snapshots.";
+    var unrelated = findings[0];
+    unrelated.body = "The hook logs the funded deployer key in plain text, so CI artifacts expose it. Redact the key before logging.";
+    const Disposition = @typeInfo(@typeInfo(@TypeOf(response.non_blocking_threads)).optional.child).pointer.child;
+    for ([_]core.Finding{ reworded, distinct, unrelated, reworded }, [_]usize{ 0, 1, 1, 1 }, [_]bool{ false, false, false, true }) |candidate, posted, fixed| {
+        response.findings = &.{ findings[0], candidate };
+        response.non_blocking_threads = &[_]Disposition{.{ .id = "deploy-thread", .reason = "The hook matches the other suites.", .disposition = if (fixed) .fixed else .rebutted }};
+        fake = .{ .a = a, .all_anchors = true, .previous_reviews = previous, .discussion = threads, .result = try io.json(a, response) };
+        job = .{ .number = fixture_pull.number, .head = head };
+        const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
+        try t.expectEqual(@as(usize, 2 - posted), result.explanation.?.coverage.folded_into_answered);
+        try t.expectEqual(posted, result.comments.len);
+        var folded: usize = 0;
+        for (fake.saved_findings.findings) |logged| {
+            const thread_id = logged.thread_id orelse continue;
+            try t.expect(logged.published == .local);
+            try t.expectEqualStrings("deploy-thread", thread_id);
+            folded += 1;
+        }
+        try t.expectEqual(@as(usize, 2 - posted), folded);
+        if (posted == 0) continue;
+        try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, candidate.body) != null);
+        try t.expect(std.mem.indexOf(u8, fake.posted_result.?.comments[0].body, deployments) == null);
+    }
 }
 
 test "rereview holds the answered 10158 repeat at its current anchor and links the reply" {
@@ -2905,4 +2927,19 @@ test "the finding log marks a finding that stayed local as unpublished" {
     try t.expectEqual(@as(usize, 1), rows.len);
     try t.expectEqualStrings("local", rows[0].published);
     try t.expectEqualStrings("P2", rows[0].severity);
+
+    // A finding folded into an answered thread keeps that thread.
+    const saved = try std.json.parseFromSliceLeaky(core.Result, a, try db.readResult(quiet.name, fixture_pull.number), .{ .ignore_unknown_fields = true });
+    try db.saveResultAndState(quiet.name, fixture_pull.number, saved, &state, .{ .head = "folded", .findings = &.{.{
+        .severity = .P3,
+        .path = "a.zig",
+        .line = 1,
+        .body = "**P3.** Repeat.",
+        .published = .local,
+        .thread_id = "answered-thread",
+    }} });
+    const folded = try loggedFindings(a, db.dir);
+    try t.expectEqual(@as(usize, 2), folded.len);
+    try t.expectEqualStrings("local", folded[1].published);
+    try t.expectEqualStrings("answered-thread", folded[1].thread_id.?);
 }

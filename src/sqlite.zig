@@ -294,6 +294,10 @@ pub const Statement = struct {
                 try check(self.api.sqlite3_bind_blob(self.raw, index, value.bytes.ptr, @intCast(value.bytes.len), null));
             } else switch (@typeInfo(@TypeOf(value))) {
                 .null => try check(self.api.sqlite3_bind_null(self.raw, index)),
+                .optional => if (value) |bytes_value| {
+                    const text: []const u8 = bytes_value;
+                    try check(self.api.sqlite3_bind_text(self.raw, index, text.ptr, @intCast(text.len), null));
+                } else try check(self.api.sqlite3_bind_null(self.raw, index)),
                 .int, .comptime_int => try check(self.api.sqlite3_bind_int64(self.raw, index, @intCast(value))),
                 .pointer => {
                     const bytes_value: []const u8 = value;
