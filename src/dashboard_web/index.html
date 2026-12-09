@@ -116,11 +116,16 @@
         <p id="human-summary" class="heading-meta">Loading held reviews…</p>
       </header>
       <p id="human-message" class="notice" role="status" hidden></p>
-      <div id="human-results" class="table-wrap" role="region" aria-label="Heads waiting for a human call" tabindex="0"></div>
-      <section class="subsection" aria-labelledby="human-recent-title">
-        <header class="section-heading"><h2 id="human-recent-title">Recent decisions</h2></header>
-        <div id="human-recent" class="table-wrap" role="region" aria-label="Recent human decisions" tabindex="0"></div>
-      </section>
+      <div class="human-layout">
+        <div id="human-list" class="human-list" role="region" aria-label="Heads waiting for a human call" tabindex="0"></div>
+        <div class="human-side">
+          <div id="human-detail" class="panel human-detail" role="region" aria-label="Selected head" tabindex="0"></div>
+          <section class="human-recent" aria-labelledby="human-recent-title">
+            <header class="section-heading"><h2 id="human-recent-title">Recent decisions</h2></header>
+            <div id="human-recent" class="table-wrap" role="region" aria-label="Recent human decisions" tabindex="0"></div>
+          </section>
+        </div>
+      </div>
     </section>
 
     <section id="history-view" aria-labelledby="history-title" hidden>

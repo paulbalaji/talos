@@ -62,7 +62,23 @@ pub const Item = struct {
     threads: []const Thread,
     // Why the last approval for this head did not post.
     approval_issue: ?[]const u8 = null,
+    // Ready for a human call: the shadow gate is clean or no reviewer gap
+    // blocks. Defaults keep decisions saved by older builds parseable.
+    ready: bool = false,
+    blocking_gaps: usize = 0,
 };
+
+/// Ready heads first, newest first. Then the rest, fewest blocking gaps first.
+fn queueOrder(_: void, left: Item, right: Item) bool {
+    if (left.ready != right.ready) return left.ready;
+    if (!left.ready and left.blocking_gaps != right.blocking_gaps) return left.blocking_gaps < right.blocking_gaps;
+    if (left.at != right.at) return left.at > right.at;
+    return switch (std.mem.order(u8, left.repo, right.repo)) {
+        .lt => true,
+        .gt => false,
+        .eq => left.number < right.number,
+    };
+}
 
 /// Which queue a saved Talos verdict belongs in, if any. Talos must have held
 /// locally only on coverage, or only on open threads with or without coverage.
@@ -163,11 +179,7 @@ pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
             }
         }
     }
-    std.mem.sort(Item, items.items, {}, struct {
-        fn newer(_: void, left: Item, right: Item) bool {
-            return left.at > right.at;
-        }
-    }.newer);
+    std.mem.sort(Item, items.items, {}, queueOrder);
     const shown = @min(decisions.len, 20);
     const recent = try a.alloc(Recent, shown);
     for (recent, 0..) |*row, index| {
@@ -218,6 +230,7 @@ fn itemFor(a: A, db: store.Store, entry: core.Entry, pull: core.Seen, decisions:
     }
     const detail = verdict.detail;
     const gaps = try a.alloc(Gap, detail.coverage.reviewers.len);
+    var blocking_gaps: usize = 0;
     for (gaps, detail.coverage.reviewers) |*gap, reviewer| {
         var blocking: std.ArrayList([]const u8) = .empty;
         for (reviewer.gaps) |text| {
@@ -225,6 +238,7 @@ fn itemFor(a: A, db: store.Store, entry: core.Entry, pull: core.Seen, decisions:
                 if (std.mem.eql(u8, text, nonblocking)) break;
             } else try blocking.append(a, text);
         }
+        blocking_gaps += blocking.items.len;
         gap.* = .{ .engine = reviewer.engine, .complete = reviewer.complete, .blocking = blocking.items, .nonblocking = reviewer.nonblocking_gaps };
     }
     return .{
@@ -249,6 +263,8 @@ fn itemFor(a: A, db: store.Store, entry: core.Entry, pull: core.Seen, decisions:
         .evidence_omitted = detail.coverage.evidence_omitted,
         .threads = threads,
         .approval_issue = approval_issue,
+        .ready = detail.coverage.shadow_clean or blocking_gaps == 0,
+        .blocking_gaps = blocking_gaps,
     };
 }
 
@@ -711,6 +727,69 @@ test "the queue holds coverage-only and thread-only heads from someone else" {
     try t.expect(thread_items[0].threads[0].reply == null);
     _ = try threads.decide(.accept_decline, "PRRT_open", .recorded);
     try t.expectEqual(@as(usize, 0), (try threads.items()).len);
+}
+
+fn queued(repo: []const u8, number: u32, at: i64, ready: bool, blocking_gaps: usize) Item {
+    return .{
+        .repo = repo,
+        .number = number,
+        .title = "",
+        .head = test_head,
+        .author = "author",
+        .draft = false,
+        .class = .coverage,
+        .at = at,
+        .approvals = true,
+        .blockers = &.{},
+        .causes = &.{},
+        .coverage_reasons = &.{},
+        .gaps = &.{},
+        .material_complete = false,
+        .shadow_clean = false,
+        .shadow_would_approve = false,
+        .nonblocking_unseen = 0,
+        .coverage_plan = null,
+        .evidence_omitted = .{},
+        .threads = &.{},
+        .ready = ready,
+        .blocking_gaps = blocking_gaps,
+    };
+}
+
+test "ready heads lead the queue newest first, then the rest by fewest blocking gaps" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture = try Fixture.init(a, &.{.limited_coverage}, "author");
+    defer fixture.deinit();
+    const held = (try fixture.items())[0];
+    try t.expect(!held.ready);
+    try t.expectEqual(@as(usize, 1), held.blocking_gaps);
+
+    // Only non-blocking gaps, or a clean shadow gate, make a head ready.
+    var minor = heldOn(&.{.limited_coverage});
+    minor.coverage.reviewers = &.{.{ .engine = .codex, .complete = false, .gaps = &.{"Docs not shown."}, .nonblocking_gaps = &.{"Docs not shown."} }};
+    var clean = heldOn(&.{.limited_coverage});
+    clean.coverage.shadow_clean = true;
+    for ([_]core.Explanation{ minor, clean }, [_]usize{ 0, 1 }) |detail, blocking| {
+        try fixture.db.saveResultAndState(test_repo.name, 42, .{ .commit_id = test_head, .event = .COMMENT, .body = "", .comments = &.{}, .explanation = detail }, &fixture.state, .{});
+        const item = (try fixture.items())[0];
+        try t.expect(item.ready);
+        try t.expectEqual(blocking, item.blocking_gaps);
+    }
+
+    var items = [_]Item{
+        queued("example/repo", 1, 10, false, 3),
+        queued("example/repo", 2, 30, true, 0),
+        queued("example/repo", 3, 20, false, 1),
+        queued("example/repo", 4, 40, true, 2),
+        queued("example/repo", 5, 50, false, 1),
+        queued("example/other", 6, 20, false, 1),
+    };
+    std.mem.sort(Item, &items, {}, queueOrder);
+    var order: [items.len]u32 = undefined;
+    for (items, &order) |item, *number| number.* = item.number;
+    try t.expectEqualSlices(u32, &.{ 4, 2, 5, 6, 3, 1 }, &order);
 }
 
 test "accepting a decline records the assessment the next review folds against" {
