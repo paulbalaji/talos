@@ -122,6 +122,20 @@ const schema =
     \\PRAGMA user_version=1;
 ;
 
+// Tables added after version 1. Open creates them without changing
+// user_version, so a rollback binary still opens the database and ignores them.
+// Values are plain text, so an older reader never meets an unknown enum.
+const additions =
+    \\CREATE TABLE IF NOT EXISTS finding (
+    \\    id INTEGER PRIMARY KEY, repo TEXT NOT NULL COLLATE NOCASE, pr INTEGER NOT NULL, head TEXT NOT NULL,
+    \\    path TEXT NOT NULL, line INTEGER NOT NULL, severity TEXT NOT NULL, body TEXT NOT NULL,
+    \\    published TEXT NOT NULL, thread_id TEXT, outcome TEXT, created_at INTEGER NOT NULL, outcome_at INTEGER,
+    \\    UNIQUE (repo, pr, head, path, line, body)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS finding_pr ON finding(repo, pr);
+    \\CREATE INDEX IF NOT EXISTS finding_path ON finding(repo, path);
+;
+
 fn check(code: c_int) !void {
     switch (code & 0xff) {
         c.SQLITE_OK => {},
@@ -169,6 +183,7 @@ pub const Db = struct {
             try check(api.sqlite3_db_config(db.raw, c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, @as(c_int, 1), @as(?*c_int, null)));
         try db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;");
         try db.ensureSchema();
+        try db.exec(additions);
         return db;
     }
 
@@ -325,6 +340,37 @@ pub const Statement = struct {
         return if (ptr) |value| value[0..@intCast(self.api.sqlite3_column_bytes(self.raw, column))] else "";
     }
 };
+
+test "added tables are created idempotently without changing the schema version" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    // A database written by a binary that predates the finding log.
+    {
+        const old = try Db.open(a, tmp.dir);
+        defer old.close();
+        try old.exec("DROP TABLE finding;");
+    }
+    for (0..2) |_| {
+        const db = try Db.open(a, tmp.dir);
+        defer db.close();
+        try std.testing.expectEqual(@as(i64, schema_version), try db.schemaVersion());
+        // The version check a rollback binary runs still accepts the database.
+        try db.ensureSchema();
+        var query = try db.prepare("SELECT count(*) FROM sqlite_master WHERE name IN ('finding','finding_pr','finding_path')");
+        defer query.close();
+        try std.testing.expect(try query.step());
+        try std.testing.expectEqual(@as(i64, 3), query.int(0));
+    }
+    // Once the table exists, opening does not wait for another writer.
+    const writer = try Db.open(a, tmp.dir);
+    defer writer.close();
+    try writer.beginWrite();
+    defer writer.rollback();
+    try writer.setSetting("busy", "1");
+    const reader = try Db.open(a, tmp.dir);
+    reader.close();
+}
 
 test "failed transactions do not expose partial state to another connection" {
     var tmp = std.testing.tmpDir(.{});

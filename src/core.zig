@@ -2251,6 +2251,65 @@ fn recordReview(a: A, prepared: Prepared, previous: ?ReviewRecord, results: []co
     };
 }
 
+// GitHub truncates thread replies at this size, so a logged body still equals
+// its thread root when Talos reads the thread back.
+const finding_body_limit = 2400;
+
+/// A row of the finding log. Values are stored as text, so an older binary
+/// never has to parse them.
+pub const LoggedFinding = struct {
+    severity: Severity,
+    path: []const u8,
+    line: u32,
+    body: []const u8,
+    // inline: a review comment. body: a line in the review body. local: not posted.
+    published: enum { @"inline", body, local },
+};
+
+/// A thread Talos started, and the outcome every reviewer agreed on.
+pub const ThreadOutcome = struct {
+    id: []const u8,
+    path: []const u8,
+    body: []const u8,
+    outcome: ?[]const u8,
+};
+
+pub const FindingLog = struct {
+    head: []const u8 = "",
+    findings: []const LoggedFinding = &.{},
+    threads: []const ThreadOutcome = &.{},
+};
+
+fn findingLog(a: A, prepared: Prepared, results: []const ReviewerResult, logged: []const LoggedFinding, permitted: bool, login: []const u8) !FindingLog {
+    const findings = try a.dupe(LoggedFinding, logged);
+    if (!permitted) for (findings) |*entry| {
+        entry.published = .local;
+    };
+    var threads: std.ArrayList(ThreadOutcome) = .empty;
+    for (prepared.threads) |thread| {
+        const root = ownThreadRoot(thread, login) orelse continue;
+        const suffix = " [reply truncated]";
+        const body = if (root.truncated and std.mem.endsWith(u8, root.body, suffix)) root.body[0 .. root.body.len - suffix.len] else root.body;
+        try threads.append(a, .{
+            .id = thread.id,
+            .path = thread.path,
+            .body = body[0..safePrefix(body, finding_body_limit)],
+            .outcome = agreedDisposition(results, thread.id),
+        });
+    }
+    return .{ .head = prepared.pr.headRefOid, .findings = findings, .threads = threads.items };
+}
+
+fn agreedDisposition(results: []const ReviewerResult, id: []const u8) ?[]const u8 {
+    if (results.len == 0) return null;
+    const first = (threadAssessment(results[0], id) orelse return null).disposition orelse return null;
+    for (results[1..]) |result| {
+        const other = (threadAssessment(result, id) orelse return null).disposition orelse return null;
+        if (other != first) return null;
+    }
+    return @tagName(first);
+}
+
 fn threadUrl(url: []const u8) bool {
     return std.mem.startsWith(u8, url, "https://github.com/") and std.mem.indexOfAny(u8, url, " \n\r\t<>()") == null;
 }
@@ -2407,6 +2466,8 @@ const EvaluatedReview = struct {
     has_new_findings: bool,
     has_findings: bool,
     kept_local: []const FindingGroup = &.{},
+    // Every finding this review produced, except repeats of an open thread.
+    logged: []const LoggedFinding = &.{},
     blockers: std.EnumSet(ApprovalBlocker),
     coverage: Coverage,
     // The shadow material gate would approve before route and repository policy.
@@ -2596,6 +2657,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var repeated: usize = 0;
     var unchanged: std.ArrayList(u8) = .empty;
     var kept_local: std.ArrayList(FindingGroup) = .empty;
+    var logged: std.ArrayList(LoggedFinding) = .empty;
     for (groups, anchors, local_groups) |group, anchored, local| {
         std.mem.sort(Note, group.notes.items, {}, Note.higherPriority);
         var message: std.ArrayList(u8) = .empty;
@@ -2613,6 +2675,13 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
                 eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break true;
         } else false;
+        if (!repeats) try logged.append(a, .{
+            .severity = group.notes.items[0].severity,
+            .path = group.path,
+            .line = group.line,
+            .body = message.items[0..safePrefix(message.items, finding_body_limit)],
+            .published = if (local) .local else if (anchored) .@"inline" else .body,
+        });
         if (repeats) {
             repeated += 1;
         } else if (local) {
@@ -2758,6 +2827,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         .has_new_findings = unanchored.len != 0 or comments.len != 0,
         .has_findings = groups.len != unchanged_count or open_findings.len != 0,
         .kept_local = kept_local.items,
+        .logged = logged.items,
         .blockers = blockers,
         .coverage = .{
             .complete = complete,
@@ -4835,6 +4905,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.review_input = reviewed.review_input;
     job.awaiting_checks = reviewed.awaiting_checks;
     job.last_review = try recordReview(a, prepared, job.last_review, results, evaluated.kept_local, baseline_gap == null);
+    const finding_log = try findingLog(a, prepared, results, evaluated.logged, permitted, repo.login);
     if (evaluated.review.event == .APPROVE and prepared.route_depth != .light) {
         if (try cleanSourceKey(a, repo, prepared)) |key| {
             const providers = try a.alloc(Engine, results.len);
@@ -4882,7 +4953,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
             }
             job.expected_inline = anchors;
         }
-        try adapter.saveResultAndState(job.number, saved);
+        try adapter.saveResultAndState(job.number, saved, finding_log);
         committed = true;
         const id = try adapter.post(pr.number, public);
         job.receipt = id;
@@ -4898,7 +4969,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
     job.outcome = "saved local review";
     job.phase = .complete;
     job.last_failure = null;
-    try adapter.saveResultAndState(job.number, saved);
+    try adapter.saveResultAndState(job.number, saved, finding_log);
     committed = true;
     return saved;
 }
