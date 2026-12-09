@@ -631,9 +631,9 @@ fn recordFindings(db: sqlite.Db, repo: []const u8, number: u32, log: core.Findin
     }
     for (log.findings) |entry| {
         try db.run(
-            \\INSERT INTO finding(repo,pr,head,path,line,severity,body,published,created_at) VALUES (?,?,?,?,?,?,?,?,?)
+            \\INSERT INTO finding(repo,pr,head,path,line,severity,body,published,thread_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)
             \\ON CONFLICT(repo,pr,head,path,line,body) DO NOTHING
-        , .{ repo, number, log.head, entry.path, entry.line, @tagName(entry.severity), entry.body, @tagName(entry.published), now });
+        , .{ repo, number, log.head, entry.path, entry.line, @tagName(entry.severity), entry.body, @tagName(entry.published), entry.thread_id, now });
     }
 }
 

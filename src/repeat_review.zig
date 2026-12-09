@@ -103,3 +103,60 @@ pub fn paraphrase(left: []const u8, right: []const u8) bool {
     for (second, 0..) |word, index| second_unique += @intFromBool(!contains(second[0..index], word));
     return shared >= 12 and shared * 3 >= first_unique + second_unique;
 }
+
+const max_content_words = 256;
+const filler = [_][]const u8{
+    "about", "after", "also",  "because", "been", "before", "could", "does",  "each",   "even",
+    "from",  "have",  "into",  "more",    "only", "other",  "over",  "same",  "should", "still",
+    "than",  "that",  "their", "them",    "then", "there",  "these", "they",  "this",   "those",
+    "under", "until", "were",  "what",    "when", "where",  "which", "while", "with",   "without",
+    "would",
+};
+
+fn contentWords(body: []const u8, buffer: *[max_content_words][]const u8) ?[]const []const u8 {
+    var count: usize = 0;
+    var start: ?usize = null;
+    for (0..body.len + 1) |index| {
+        const byte: u8 = if (index < body.len) body[index] else ' ';
+        if (std.ascii.isAlphanumeric(byte) or byte == '_') {
+            if (start == null) start = index;
+            continue;
+        }
+        const from = start orelse continue;
+        start = null;
+        const word = body[from..index];
+        if (word.len < 4 or std.ascii.isDigit(word[0]) or contains(buffer[0..count], word)) continue;
+        for (filler) |common| {
+            if (std.ascii.eqlIgnoreCase(word, common)) break;
+        } else {
+            if (count == buffer.len) return null;
+            buffer[count] = word;
+            count += 1;
+        }
+    }
+    return buffer[0..count];
+}
+
+// Same-anchor overlap with a finding the author already answered. Rewordings of
+// a declined point keep most of its content words. A different trigger at the
+// same line shares far fewer. Callers let a citation of the earlier thread
+// override this, since a reviewer reporting a new trigger is told to cite it.
+pub fn overlaps(earlier: []const u8, later: []const u8) bool {
+    var earlier_buffer: [max_content_words][]const u8 = undefined;
+    var later_buffer: [max_content_words][]const u8 = undefined;
+    const first = contentWords(earlier, &earlier_buffer) orelse return false;
+    const second = contentWords(later, &later_buffer) orelse return false;
+    var shared: usize = 0;
+    for (first) |word| shared += @intFromBool(contains(second, word));
+    // At least 6 shared words, and 40% of the shorter finding's words.
+    return shared >= 6 and shared * 5 >= @min(first.len, second.len) * 2;
+}
+
+test "overlap separates a reworded answered finding from another trigger at the line" {
+    const earlier = "If a fetch completes after its timeout and its continuation runs before the delayed timer callback, the transport returns the response even after the attempt limit or request deadline has elapsed. Check the monotonic clock before returning a successful response and route expired attempts through the existing timeout handling.";
+    const reworded = "If event-loop work delays the response continuation past the 60s deadline and it runs before the timeout callback, this branch returns success. Check `deps.now()` before returning a result so an expired request surfaces a timeout.";
+    const different = "If a restricted timelock rejects the planned sender, execution stops before any inner call, but the checklist tells the operator to identify an inner call failure.";
+    try std.testing.expect(overlaps(earlier, reworded));
+    try std.testing.expect(!overlaps(earlier, different));
+    try std.testing.expect(!overlaps("Retry the fetch.", "Retry the fetch."));
+}
