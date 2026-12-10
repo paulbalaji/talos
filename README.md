@@ -51,6 +51,7 @@ talos scan                            # Refresh discovery for enabled repositori
 | Show provider starts and cooldowns | `talos usage` |
 | Read review and token metrics as JSON | `talos metrics --days 30` |
 | Open the local dashboard | `talos dashboard` |
+| Load replay would-approves for shadow checks | `talos shadow-candidates import FILE` |
 | Keep the dashboard available on macOS | `talos dashboard install` |
 | Set a provider’s starts per UTC day | `talos usage codex 40` |
 | Show or set the review budget per 15-second admission window | `talos queue-budget` or `talos queue-budget 3` |
@@ -71,6 +72,8 @@ History distinguishes published reviews, local results that need attention, deci
 
 Human review lists open heads that someone else authored where Talos held only on limited coverage, or only on open review threads. Heads that are shadow clean or have no blocking reviewer gaps are listed first as Ready, newest first. The rest follow, fewest blocking gaps first. Approve posts a GitHub approval as the configured account. The watcher posts it after it checks again that the head, checks, and discussion are unchanged, and the review says a person approved after a Talos hold. Hold and the thread choices stay local. Talos saves every decision with what the page showed. Accepting a decline also records the assessment for the next review of that thread. Queue approvals are not counted as Talos verdicts.
 
+Shadow checks, a second tab on the same page, list every head where the shadow gate would have approved: live verdicts, newest per head, including the configured account's own PRs, and replay candidates you import. Mark each one Right to approve or Wrong to approve, with an optional note on what Talos missed. A later call on the same item replaces the earlier one. The tab counts checks toward the 30 the gate needs before it goes live. Checks stay local and nothing is posted. See [Check shadow approvals](#check-shadow-approvals) for the import format.
+
 Hover over a progress bar, a saved verdict, or a day on the usage chart for a breakdown. The same details are available with keyboard focus, and the arrow keys move between chart days.
 
 Paste a GitHub PR or stack link to queue it. If the PR belongs to a GitHub stack, Talos offers a separate action to queue all open members. Pick any combination of Performance, Reliability, Security, and Simplicity. Select General on its own for a broad review, or leave the focuses clear for automatic depth. All-model review can be enabled independently. The dashboard uses the same queue and publication policy as the CLI.
@@ -84,6 +87,28 @@ The dashboard binds to loopback. Browser queue writes require a matching local o
 Talos keeps local attempt and verdict metadata indefinitely in SQLite. Attempt records include repository, PR, head, stage, reviewer, model, elapsed time, outcome, and provider-reported tokens when available. The dashboard gives totals by PR and review, and shows advisor model usage separately when the CLI attributes it. Cached input and reasoning tokens are parts of the corresponding input and output totals. The recorded-token share shows how much of the selected range can support token totals. CLI versions with no reported usage still contribute attempt counts. Previously saved verdicts appear in history, and token history begins when the telemetry-enabled watcher starts recording.
 
 The Usage view defaults to 30 days and offers up to 365 days. `talos metrics --days` accepts up to 3,650 days. Queries cap the number of records they read and flag partial totals. Use `talos metrics --days 30 --offset 90` for a 30-day window ending 90 UTC days ago.
+
+### Check shadow approvals
+
+`talos shadow-candidates import FILE` loads replay would-approves into the local database. The file is a JSON array of objects. A candidate with the same `repo`, `number`, `head` and `build` replaces the stored one. Every field except `note` is required, unknown or repeated fields are rejected, and one invalid candidate rejects the whole file.
+
+| Field | Type |
+| --- | --- |
+| `repo` | `OWNER/REPO` |
+| `number` | PR number |
+| `head` | 40-character lowercase commit sha of the PR head |
+| `title`, `author` | non-empty strings |
+| `url` | exactly `https://github.com/OWNER/REPO/pull/NUMBER` |
+| `build` | 40-character lowercase Talos commit sha that produced the verdict |
+| `event` | `COMMENT` or `APPROVE` |
+| `blockers` | approval blockers from the saved verdict, such as `limited_coverage` or `own_pr` |
+| `causes` | insufficient-evidence causes, such as `reviewer_incomplete` |
+| `shadow_material_complete`, `shadow_clean` | booleans |
+| `shadow_would_approve`, `own_pr_would_approve` | booleans, at least one true |
+| `gaps` | `[{"engine": "codex", "blocking": [text], "nonblocking": [text]}]` |
+| `findings` | `[{"severity": "P3", "path": "src/a.zig", "line": 12, "body": text}]` |
+| `delivery` | `[{"path": "src/a.zig", "state": "whole"}]`, state `whole`, `partial` or `unseen` |
+| `note` | optional string |
 
 ### Focus a review
 

@@ -115,8 +115,12 @@
         <h1 id="human-title">Human review</h1>
         <p id="human-summary" class="heading-meta">Loading held reviews…</p>
       </header>
+      <div class="human-tabs" role="tablist" aria-label="Human review lists">
+        <button type="button" class="human-tab" role="tab" id="human-tab-held" data-human-tab="held" aria-controls="human-held" aria-selected="true">Held heads</button>
+        <button type="button" class="human-tab" role="tab" id="human-tab-shadow" data-human-tab="shadow" aria-controls="shadow-checks" aria-selected="false" title="Mark each would-approve right or wrong before the shadow gate goes live.">Shadow checks</button>
+      </div>
       <p id="human-message" class="notice" role="status" hidden></p>
-      <div class="human-layout">
+      <div id="human-held" class="human-layout" role="tabpanel" aria-labelledby="human-tab-held">
         <div id="human-list" class="human-list" role="region" aria-label="Heads waiting for a human call" tabindex="0"></div>
         <div class="human-side">
           <div id="human-detail" class="panel human-detail" role="region" aria-label="Selected head" tabindex="0"></div>
@@ -124,6 +128,12 @@
             <header class="section-heading"><h2 id="human-recent-title">Recent decisions</h2></header>
             <div id="human-recent" class="table-wrap" role="region" aria-label="Recent human decisions" tabindex="0"></div>
           </section>
+        </div>
+      </div>
+      <div id="shadow-checks" class="human-layout" role="tabpanel" aria-labelledby="human-tab-shadow" hidden>
+        <div id="shadow-list" class="human-list" role="region" aria-label="Would-approves to check" tabindex="0"></div>
+        <div class="human-side">
+          <div id="shadow-detail" class="panel human-detail" role="region" aria-label="Selected would-approve" tabindex="0"></div>
         </div>
       </div>
     </section>
