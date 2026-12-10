@@ -8,7 +8,7 @@ const store = @import("store.zig");
 const A = io.A;
 const HumanDecision = store.HumanDecision;
 const Class = HumanDecision.Class;
-const Blocker = @typeInfo(@FieldType(core.Explanation, "blockers")).pointer.child;
+pub const Blocker = @typeInfo(@FieldType(core.Explanation, "blockers")).pointer.child;
 const Note = @typeInfo(@FieldType(core.ReviewRecord, "notes")).pointer.child;
 const eqi = std.ascii.eqlIgnoreCase;
 
@@ -232,14 +232,9 @@ fn itemFor(a: A, db: store.Store, entry: core.Entry, pull: core.Seen, decisions:
     const gaps = try a.alloc(Gap, detail.coverage.reviewers.len);
     var blocking_gaps: usize = 0;
     for (gaps, detail.coverage.reviewers) |*gap, reviewer| {
-        var blocking: std.ArrayList([]const u8) = .empty;
-        for (reviewer.gaps) |text| {
-            for (reviewer.nonblocking_gaps) |nonblocking| {
-                if (std.mem.eql(u8, text, nonblocking)) break;
-            } else try blocking.append(a, text);
-        }
-        blocking_gaps += blocking.items.len;
-        gap.* = .{ .engine = reviewer.engine, .complete = reviewer.complete, .blocking = blocking.items, .nonblocking = reviewer.nonblocking_gaps };
+        const blocking = try blockingGaps(a, reviewer.gaps, reviewer.nonblocking_gaps);
+        blocking_gaps += blocking.len;
+        gap.* = .{ .engine = reviewer.engine, .complete = reviewer.complete, .blocking = blocking, .nonblocking = reviewer.nonblocking_gaps };
     }
     return .{
         .repo = entry.repo.name,
@@ -266,6 +261,17 @@ fn itemFor(a: A, db: store.Store, entry: core.Entry, pull: core.Seen, decisions:
         .ready = detail.coverage.shadow_clean or blocking_gaps == 0,
         .blocking_gaps = blocking_gaps,
     };
+}
+
+/// The gaps a reviewer listed that it did not call non-blocking.
+pub fn blockingGaps(a: A, gaps: []const []const u8, nonblocking: []const []const u8) ![]const []const u8 {
+    var blocking: std.ArrayList([]const u8) = .empty;
+    for (gaps) |text| {
+        for (nonblocking) |minor| {
+            if (std.mem.eql(u8, text, minor)) break;
+        } else try blocking.append(a, text);
+    }
+    return blocking.items;
 }
 
 /// Unresolved threads the last review left open or could not agree on.

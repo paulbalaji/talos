@@ -62,6 +62,15 @@ let humanOrder = [];
 let humanNeedsOpen = false;
 // Threads read live from GitHub, by repo, PR and head.
 const humanThreads = new Map();
+// Human review shows held heads or shadow checks.
+let humanTab = "held";
+let shadowSnapshot = null;
+let shadowSending = null;
+let shadowSelected = null;
+let shadowOrder = [];
+let shadowCheckedOpen = false;
+// Draft notes by item, kept across refreshes.
+const shadowNotes = new Map();
 let stateUnavailable = false;
 let queueRenderVersion = 0;
 let stateRequest = null;
@@ -906,14 +915,17 @@ function selectHuman(key, reveal = false) {
 
 function moveHumanSelection(event) {
   if ((event.key !== "ArrowDown" && event.key !== "ArrowUp") || hasClickModifier(event)) return;
-  const rows = [...byId("human-list").querySelectorAll("[data-human-key]")].filter((row) => !row.closest("details:not([open])"));
+  const shadow = humanTab === "shadow";
+  const container = byId(shadow ? "shadow-list" : "human-list");
+  const rows = [...container.querySelectorAll("[data-human-key]")].filter((row) => !row.closest("details:not([open])"));
   if (!rows.length) return;
   event.preventDefault();
-  const current = rows.findIndex((row) => row.dataset.humanKey === humanSelected);
+  const current = rows.findIndex((row) => row.dataset.humanKey === (shadow ? shadowSelected : humanSelected));
   const step = event.key === "ArrowDown" ? 1 : -1;
   const next = rows[current < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, current + step))];
-  selectHuman(next.dataset.humanKey);
-  const row = [...byId("human-list").querySelectorAll("[data-human-key]")].find((node) => node.dataset.humanKey === humanSelected);
+  (shadow ? selectShadow : selectHuman)(next.dataset.humanKey);
+  const selected = shadow ? shadowSelected : humanSelected;
+  const row = [...container.querySelectorAll("[data-human-key]")].find((node) => node.dataset.humanKey === selected);
   row?.focus({ preventScroll: true });
   row?.scrollIntoView({ block: "nearest" });
 }
@@ -1031,7 +1043,7 @@ function humanGaps(item) {
   return humanSection("Reviewer gaps", ...engines.map((gap) => {
     const engine = element("div", "human-engine");
     const name = element("h4", null, humanize(gap.engine));
-    name.append(element("span", "minor", gap.complete ? " · complete" : " · incomplete"));
+    if (gap.complete !== undefined) name.append(element("span", "minor", gap.complete ? " · complete" : " · incomplete"));
     engine.append(name);
     if (list(gap.blocking).length) engine.append(...gapList("Blocking", gap.blocking, "warning"));
     if (list(gap.nonblocking).length) engine.append(...gapList("Non-blocking", gap.nonblocking, ""));
@@ -1146,7 +1158,257 @@ async function loadHumanThreads(item) {
   renderHuman();
 }
 
+function shadowKey(item) {
+  const pull = item.candidate;
+  return `${item.source}:${keyOf(pull.repo, pull.number)}@${pull.head}:${pull.build}`;
+}
+
+// Keep the selection across refreshes, like the held list.
+function shadowSelection(items) {
+  const keys = items.map(shadowKey);
+  if (!keys.includes(shadowSelected)) {
+    const index = Math.max(0, shadowOrder.indexOf(shadowSelected));
+    shadowSelected = keys[Math.min(index, keys.length - 1)] ?? null;
+    if (items[keys.indexOf(shadowSelected)]?.check) shadowCheckedOpen = true;
+  }
+  shadowOrder = keys;
+  return items.find((item) => shadowKey(item) === shadowSelected) || null;
+}
+
+function selectShadow(key, reveal = false) {
+  const item = list(shadowSnapshot?.items).find((candidate) => shadowKey(candidate) === key);
+  if (!item) return;
+  if (key !== shadowSelected) {
+    shadowSelected = key;
+    if (item.check) shadowCheckedOpen = true;
+    renderHuman();
+  }
+  if (reveal && narrowLayout.matches) byId("shadow-detail").scrollIntoView({ block: "start" });
+}
+
+function shadowVerdict(check) {
+  return check.right ? chip("Right", "good") : chip("Wrong", "error");
+}
+
+function shadowSource(item) {
+  return item.source === "live" ? "Live" : "Replay";
+}
+
+function shadowBuild(item) {
+  return item.candidate.build ? item.candidate.build.slice(0, 12) : "Not recorded for live verdicts";
+}
+
+function shadowRow(item) {
+  const key = shadowKey(item);
+  const pull = item.candidate;
+  const row = element("button", "human-row");
+  row.type = "button";
+  row.dataset.humanKey = key;
+  row.dataset.reviewKey = key;
+  if (key === shadowSelected) row.setAttribute("aria-current", "true");
+  const heading = element("span", "human-row-title");
+  heading.append(element("span", "review-number", `#${pull.number}`), element("span", "review-title", pull.title));
+  const meta = element("span", "human-row-meta");
+  const repo = element("span", "review-repo", pull.repo.split("/")[1] || pull.repo);
+  repo.title = pull.repo;
+  meta.append(repo, chip(shadowSource(item), "", `Build ${shadowBuild(item)}`));
+  if (pull.own_pr_would_approve) meta.append(chip("Own PR", "", "Talos posts as this account, so it can only check these."));
+  if (item.check) meta.append(shadowVerdict(item.check));
+  row.append(heading, meta);
+  row.addEventListener("click", () => selectShadow(key, true));
+  const entry = element("li");
+  entry.append(row);
+  return entry;
+}
+
+function shadowList(items, empty) {
+  if (!items.length) return element("p", "empty", empty);
+  const open = items.filter((item) => !item.check);
+  const done = items.filter((item) => item.check);
+  const wrap = element("div");
+  wrap.append(element("h2", "human-group-title", `To check · ${count(open.length)}`));
+  if (open.length) {
+    const rows = element("ul", "human-rows");
+    rows.append(...open.map(shadowRow));
+    wrap.append(rows);
+  } else {
+    wrap.append(element("p", "human-group-empty", "Every listed would-approve is checked."));
+  }
+  if (done.length) {
+    const group = element("details", "human-group");
+    group.open = shadowCheckedOpen;
+    group.addEventListener("toggle", () => { shadowCheckedOpen = group.open; });
+    const rows = element("ul", "human-rows");
+    rows.append(...done.map(shadowRow));
+    group.append(element("summary", "human-group-title", `Checked · ${count(done.length)}`), rows);
+    wrap.append(group);
+  }
+  return wrap;
+}
+
+async function recordShadowCheck(item, verdict) {
+  if (shadowSending) return;
+  const key = shadowKey(item);
+  const pull = item.candidate;
+  const items = list(shadowSnapshot?.items);
+  // After a first check, move on to the next item still to check.
+  const after = items.slice(items.findIndex((candidate) => shadowKey(candidate) === key) + 1);
+  const next = item.check ? null : [...after, ...items].find((candidate) => !candidate.check && shadowKey(candidate) !== key);
+  const text = (shadowNotes.get(key) || "").trim();
+  shadowSending = key;
+  renderHuman();
+  try {
+    const result = await request("/api/shadow-check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Talos-Request": "1" },
+      body: JSON.stringify({
+        repo: pull.repo, number: pull.number, head: pull.head, source: item.source,
+        ...(item.source === "replay" ? { build: pull.build } : {}), verdict, ...(text ? { note: text } : {}),
+      }),
+    });
+    note(byId("human-message"), `#${pull.number}: ${result.message}`);
+    shadowNotes.delete(key);
+    if (next) shadowSelected = shadowKey(next);
+    shadowSending = null;
+    if (view === "human") await refreshState();
+  } catch (error) {
+    note(byId("human-message"), `#${pull.number}: ${error.message}`, "error");
+  } finally {
+    shadowSending = null;
+    renderHuman();
+  }
+}
+
+function shadowActions(item) {
+  const key = shadowKey(item);
+  const cell = element("div", "human-decision");
+  if (item.check) {
+    const done = element("span", "phase-note");
+    done.append(shadowVerdict(item.check), ` ${phrase([date(item.check.at), item.check.note])}`);
+    cell.append(done);
+  }
+  const actions = element("div", "human-actions");
+  for (const [verdict, label, primary] of [["right", "Right to approve", true], ["wrong", "Wrong to approve", false]]) {
+    const button = element("button", `button ${primary ? "button-primary" : "button-secondary"}`, label);
+    button.type = "button";
+    button.disabled = shadowSending !== null;
+    button.title = item.check ? "Replaces the earlier check. Nothing is posted to GitHub." : "Recorded locally. Nothing is posted to GitHub.";
+    button.addEventListener("click", () => recordShadowCheck(item, verdict));
+    actions.append(button);
+  }
+  const field = element("input", "shadow-note");
+  field.type = "text";
+  field.maxLength = 500;
+  field.placeholder = "What Talos missed (optional)";
+  field.setAttribute("aria-label", "Note on this would-approve");
+  field.value = shadowNotes.get(key) ?? "";
+  field.disabled = shadowSending !== null;
+  field.addEventListener("input", () => shadowNotes.set(key, field.value));
+  cell.append(actions, field);
+  return cell;
+}
+
+function shadowFacts(item) {
+  const pull = item.candidate;
+  return humanSection("Would approve", facts([
+    ["Source", item.source === "live" ? "Live verdict" : "Replay on the build below"],
+    ["Build", shadowBuild(item)],
+    ["Gate", phrase([pull.shadow_would_approve && "Shadow", pull.own_pr_would_approve && "Own PR"])],
+    ["Event", humanize(pull.event)],
+    ["Blockers", list(pull.blockers).map(humanize).join(", ")],
+    ["Causes", list(pull.causes).map(humanize).join(", ")],
+    ["Material evidence", pull.shadow_material_complete ? "Complete" : "Incomplete"],
+    ["Shadow clean", pull.shadow_clean ? "Yes" : "No"],
+    ["Saved", item.at ? date(item.at) : ""],
+    ["Import note", pull.note || ""],
+  ]));
+}
+
+function shadowFindings(item) {
+  const findings = list(item.candidate.findings);
+  if (!findings.length) return humanSection("Findings posted", element("p", "minor", "None."));
+  const rows = element("ul", "human-threads");
+  for (const finding of findings) {
+    const row = element("li");
+    row.append(element("span", "phase-text", phrase([finding.severity, `${finding.path}:${finding.line}`])),
+      element("span", "phase-note", finding.body));
+    rows.append(row);
+  }
+  return humanSection(`Findings posted · ${count(findings.length)}`, rows);
+}
+
+function shadowDelivery(item) {
+  const files = list(item.candidate.delivery);
+  if (!files.length) {
+    return humanSection("Per-file delivery", element("p", "minor", item.source === "live" ? "Not recorded for live verdicts." : "None listed."));
+  }
+  const tones = { whole: "good", partial: "warning", unseen: "error" };
+  const rows = element("ul", "human-threads");
+  for (const file of files) {
+    const line = element("span", "human-row-meta");
+    line.append(chip(humanize(file.state), tones[file.state] || ""), element("span", "phase-text", file.path));
+    const row = element("li");
+    row.append(line);
+    rows.append(row);
+  }
+  return humanSection(`Per-file delivery · ${count(files.length)}`, rows);
+}
+
+function shadowDetail(item) {
+  const pull = item.candidate;
+  const pane = element("div", "human-pane");
+  const title = element("h2");
+  title.append(element("span", "review-number", `#${pull.number}`), element("span", null, pull.title));
+  const meta = element("div", "detail-meta");
+  meta.append(element("span", null, pull.repo), commitLink({ repo: pull.repo, number: pull.number, head: pull.head }));
+  if (pull.author) meta.append(element("span", null, `by ${pull.author}`));
+  meta.append(chip(shadowSource(item)));
+  if (item.source === "live") {
+    const review = element("button", "review-link", "Talos review");
+    review.type = "button";
+    review.addEventListener("click", () => openReview(pull.repo, pull.number, pull.head, item.at));
+    meta.append(review);
+  }
+  meta.append(gitHubLink(pull.repo, pull.number) || "");
+  const gaps = item.gaps_stored ? humanGaps(pull) :
+    humanSection("Reviewer gaps", element("p", "minor", "The saved result no longer holds this verdict's gap text."));
+  pane.append(title, meta, shadowActions(item), shadowFacts(item), gaps, shadowFindings(item), shadowDelivery(item));
+  return pane;
+}
+
+function renderShadow() {
+  const items = list(shadowSnapshot?.items);
+  const tally = shadowSnapshot;
+  byId("human-summary").textContent = tally ?
+    `${count(tally.checked)} of ${count(tally.goal)} checked (${count(tally.right)} right, ${count(tally.wrong)} wrong)` : "Loading would-approves…";
+  const empty = tally ? "No would-approves to check. Import replay candidates with talos shadow-candidates import." :
+    stateUnavailable ? "Shadow checks unavailable. Retrying…" : "Loading would-approves…";
+  const selected = shadowSelection(items);
+  update("shadow-list", items.length ? [items, shadowSelected, shadowCheckedOpen] : [empty], () => {
+    replace(byId("shadow-list"), shadowList(items, empty));
+  });
+  update("shadow-detail", selected ? [selected, shadowSending] : null, () => {
+    const pane = byId("shadow-detail");
+    const moved = pane.dataset.shown !== (shadowSelected ?? "");
+    pane.dataset.shown = shadowSelected ?? "";
+    replace(pane, selected ? shadowDetail(selected) : element("p", "empty", "Nothing selected."));
+    if (moved) pane.scrollTop = 0;
+  });
+}
+
+function selectHumanTab(tab) {
+  if (tab === humanTab) return;
+  humanTab = tab;
+  note(byId("human-message"), "");
+  renderHuman();
+  if (view === "human") refreshState();
+}
+
 function renderHuman() {
+  for (const tab of document.querySelectorAll("[data-human-tab]")) tab.setAttribute("aria-selected", String(tab.dataset.humanTab === humanTab));
+  byId("human-held").hidden = humanTab !== "held";
+  byId("shadow-checks").hidden = humanTab !== "shadow";
+  if (humanTab === "shadow") return renderShadow();
   const items = list(humanSnapshot?.items);
   const recent = list(humanSnapshot?.recent);
   const ready = items.filter((item) => item.ready).length;
@@ -1933,14 +2195,19 @@ async function queueReview(event) {
   }
 }
 
+function stateScope() {
+  return view === "human" ? `human:${humanTab}` : view;
+}
+
 function refreshState() {
-  if (stateRequest?.view === view) return stateRequest.promise;
-  const flight = { view, promise: null };
+  if (stateRequest?.scope === stateScope()) return stateRequest.promise;
+  const flight = { scope: stateScope(), promise: null };
   stateRequest = flight;
   syncRefreshIndicator();
-  const path = view === "queue" ? "/api/state" : view === "human" ? "/api/human-queue" : `/api/${view}`;
+  const humanPath = humanTab === "shadow" ? "/api/shadow-checks" : "/api/human-queue";
+  const path = view === "queue" ? "/api/state" : view === "human" ? humanPath : `/api/${view}`;
   flight.promise = request(path).then((data) => {
-    if (stateRequest !== flight || view !== flight.view) return;
+    if (stateRequest !== flight || stateScope() !== flight.scope) return;
     stateUnavailable = false;
     setConnection(true);
     if (view === "queue") {
@@ -1949,7 +2216,8 @@ function refreshState() {
       renderQueue({ animate });
       renderRepos();
     } else if (view === "human") {
-      humanSnapshot = data;
+      if (humanTab === "shadow") shadowSnapshot = data;
+      else humanSnapshot = data;
       renderHuman();
     } else if (view === "history") {
       historySnapshot = list(data.rows);
@@ -1960,9 +2228,10 @@ function refreshState() {
       renderFollowups();
     }
   }).catch(() => {
-    if (stateRequest !== flight || view !== flight.view) return;
+    if (stateRequest !== flight || stateScope() !== flight.scope) return;
     stateUnavailable = true;
-    const saved = view === "queue" ? snapshot : view === "human" ? humanSnapshot : view === "history" ? historySnapshot : followupsSnapshot;
+    const human = humanTab === "shadow" ? shadowSnapshot : humanSnapshot;
+    const saved = view === "queue" ? snapshot : view === "human" ? human : view === "history" ? historySnapshot : followupsSnapshot;
     setConnection(false, saved ? "Connection lost. Showing the last saved dashboard state." : "Talos could not be reached. Retrying shortly.");
     if (view === "queue" && !saved) renderQueue();
     if (view === "human" && !saved) renderHuman();
@@ -2057,6 +2326,8 @@ byId("history-search").addEventListener("input", renderHistory);
 byId("history-filter").addEventListener("change", renderHistory);
 byId("metrics-range").addEventListener("change", refreshMetrics);
 byId("human-list").addEventListener("keydown", moveHumanSelection);
+byId("shadow-list").addEventListener("keydown", moveHumanSelection);
+for (const tab of document.querySelectorAll("[data-human-tab]")) tab.addEventListener("click", () => selectHumanTab(tab.dataset.humanTab));
 // The stacked layout scrolls the page, so arrows keep scrolling there.
 document.addEventListener("keydown", (event) => {
   if (view === "human" && event.target === document.body && !narrowLayout.matches) moveHumanSelection(event);

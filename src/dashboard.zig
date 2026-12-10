@@ -8,7 +8,7 @@ const eq = std.ascii.eqlIgnoreCase;
 pub const default_port: u16 = 8749;
 
 pub const Request = struct {
-    route: enum { state, history, followups, metrics, review, queue, queue_target, human_queue, human_threads, human_decision },
+    route: enum { state, history, followups, metrics, review, queue, queue_target, human_queue, human_threads, human_decision, shadow_checks, shadow_check },
     query: []const u8,
     body: []const u8,
 };
@@ -129,6 +129,8 @@ const destinations = std.StaticStringMap(Destination).initComptime(.{
     .{ "/api/human-queue", Destination{ .api = .human_queue } },
     .{ "/api/human-threads", Destination{ .api = .human_threads } },
     .{ "/api/human-decision", Destination{ .api = .human_decision } },
+    .{ "/api/shadow-checks", Destination{ .api = .shadow_checks } },
+    .{ "/api/shadow-check", Destination{ .api = .shadow_check } },
 });
 
 const Parsed = struct {
@@ -200,7 +202,7 @@ fn parseHead(raw: []const u8, hosts: Hosts) HeadError!Parsed {
         if (fetch_site) |site| if (!eq(site, "same-origin") and !eq(site, "none")) return error.ForeignOrigin;
         // Writes need a same-origin browser request: a foreign page cannot set
         // the custom header or JSON type without a preflight this server refuses.
-        if (destination.api == .queue or destination.api == .human_decision) {
+        if (destination.api == .queue or destination.api == .human_decision or destination.api == .shadow_check) {
             if (head.method != .POST) return error.MethodNotAllowed;
             if (origin == null or !eq(marker orelse "", "1")) return error.ForeignOrigin;
             if (query.len != 0 or length == 0) return error.InvalidRequest;
@@ -389,24 +391,28 @@ test "dashboard rejects external hosts and cross-origin queue writes" {
     try t.expectError(error.MethodNotAllowed, parseHead("GET /api/queue HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts));
 }
 
-test "human decisions need the same guarded same-origin JSON POST as queue writes" {
+test "human decisions and shadow checks need the same guarded same-origin JSON POST as queue writes" {
     const t = std.testing;
-    const request = "POST /api/human-decision HTTP/1.1\r\n";
     const length = "Content-Length: 90\r\n";
-    const accepted = try parseHead(request ++ queue_headers ++ length ++ "\r\n", test_hosts);
-    try t.expectEqual(.human_decision, accepted.destination.api);
-    try t.expectEqual(@as(usize, 90), accepted.body_len);
     const json = "Content-Type: application/json\r\n";
     const marker = "X-Talos-Request: 1\r\n";
-    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://evil.test\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
-    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://localhost:8749\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
-    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ marker ++ json ++ length ++ "\r\n", test_hosts));
-    try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://127.0.0.1:8749\r\n" ++ json ++ length ++ "\r\n", test_hosts));
-    try t.expectError(error.ForeignOrigin, parseHead(request ++ queue_headers ++ "Sec-Fetch-Site: cross-site\r\n" ++ length ++ "\r\n", test_hosts));
-    try t.expectError(error.InvalidHost, parseHead(request ++ "Host: evil.test:8749\r\nOrigin: http://evil.test:8749\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
-    try t.expectError(error.UnsupportedMediaType, parseHead(request ++ headers ++ "Origin: http://127.0.0.1:8749\r\n" ++ marker ++ "Content-Type: text/plain\r\n" ++ length ++ "\r\n", test_hosts));
-    try t.expectError(error.BodyTooLarge, parseHead(request ++ queue_headers ++ "Content-Length: 4097\r\n\r\n", test_hosts));
-    try t.expectError(error.MethodNotAllowed, parseHead("GET /api/human-decision HTTP/1.1\r\n" ++ queue_headers ++ "\r\n", test_hosts));
+    inline for (.{ .{ "/api/human-decision", .human_decision }, .{ "/api/shadow-check", .shadow_check } }) |write| {
+        const path = write[0];
+        const request = "POST " ++ path ++ " HTTP/1.1\r\n";
+        const accepted = try parseHead(request ++ queue_headers ++ length ++ "\r\n", test_hosts);
+        try t.expectEqual(write[1], accepted.destination.api);
+        try t.expectEqual(@as(usize, 90), accepted.body_len);
+        try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://evil.test\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+        try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://localhost:8749\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+        try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+        try t.expectError(error.ForeignOrigin, parseHead(request ++ headers ++ "Origin: http://127.0.0.1:8749\r\n" ++ json ++ length ++ "\r\n", test_hosts));
+        try t.expectError(error.ForeignOrigin, parseHead(request ++ queue_headers ++ "Sec-Fetch-Site: cross-site\r\n" ++ length ++ "\r\n", test_hosts));
+        try t.expectError(error.InvalidHost, parseHead(request ++ "Host: evil.test:8749\r\nOrigin: http://evil.test:8749\r\n" ++ marker ++ json ++ length ++ "\r\n", test_hosts));
+        try t.expectError(error.UnsupportedMediaType, parseHead(request ++ headers ++ "Origin: http://127.0.0.1:8749\r\n" ++ marker ++ "Content-Type: text/plain\r\n" ++ length ++ "\r\n", test_hosts));
+        try t.expectError(error.BodyTooLarge, parseHead(request ++ queue_headers ++ "Content-Length: 4097\r\n\r\n", test_hosts));
+        try t.expectError(error.MethodNotAllowed, parseHead("GET " ++ path ++ " HTTP/1.1\r\n" ++ queue_headers ++ "\r\n", test_hosts));
+    }
+    try t.expectEqual(.shadow_checks, (try parseHead("GET /api/shadow-checks HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts)).destination.api);
     try t.expectEqual(.human_queue, (try parseHead("GET /api/human-queue HTTP/1.1\r\n" ++ headers ++ "\r\n", test_hosts)).destination.api);
     // Reading threads spends a GitHub call, so it needs the dashboard's header.
     const threads = "GET /api/human-threads?repo=owner%2Frepo&number=4 HTTP/1.1\r\n";

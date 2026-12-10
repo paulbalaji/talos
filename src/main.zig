@@ -26,6 +26,7 @@ const dashboard = @import("dashboard.zig");
 const dashboard_data = @import("dashboard_data.zig");
 const evidence_mcp = @import("evidence_mcp.zig");
 const review_queue = @import("review_queue.zig");
+const shadow_check = @import("shadow_check.zig");
 
 const eq = io.eq;
 const A = io.A;
@@ -51,6 +52,7 @@ const usage =
     \\talos [--home DIR] run-once [OWNER/REPO [PR [--mode MODE ...] [--prompt TEXT]]]
     \\talos [--home DIR] audit OWNER/REPO MERGED_PR
     \\talos [--home DIR] ignore|unignore OWNER/REPO PR
+    \\talos [--home DIR] shadow-candidates import FILE
     \\talos [--home DIR] forks OWNER/REPO [allow|ignore]
     \\talos [--home DIR] pause|resume OWNER/REPO
     \\talos [--home DIR] install|remove [--label dev.talos.NAME]
@@ -2649,6 +2651,8 @@ const Main = struct {
                 error.ChecksNotPassing => .{ .status = .conflict, .message = "Checks have not all passed." },
                 error.NoChecks => .{ .status = .conflict, .message = "No checks reported yet." },
                 error.NoAuthorReply => .{ .status = .conflict, .message = "This thread has no open author reply to decide on." },
+                error.BadShadowCheckRequest => .{ .status = .bad_request, .message = "Pick a listed item and mark it right or wrong. Notes are limited to 500 characters." },
+                error.NotAShadowCandidate => .{ .status = .conflict, .message = "This item is no longer listed." },
                 else => return err,
             };
             return .{ .status = failure.status, .body = try io.json(a, .{ .@"error" = failure.message }) };
@@ -2705,6 +2709,15 @@ const Main = struct {
             .human_decision => {
                 if (request.query.len != 0) return error.InvalidDashboardQuery;
                 return self.dashboardDecision(request.body, now);
+            },
+            .shadow_checks => {
+                if (request.query.len != 0) return error.InvalidDashboardQuery;
+                return io.json(self.a, try shadow_check.snapshot(self.a, self.db, now));
+            },
+            .shadow_check => {
+                if (request.query.len != 0) return error.InvalidDashboardQuery;
+                _ = try shadow_check.record(self.a, self.db, try shadow_check.Request.parse(self.a, request.body), now);
+                return io.json(self.a, .{ .message = "Check recorded. Nothing was posted." });
             },
         }
     }
@@ -2898,6 +2911,16 @@ const Main = struct {
         if (eq(u8, cmd, "queue-budget") and params.len == 0) {
             const state = try self.db.load();
             return self.showQueueBudget(state.queue_budget);
+        }
+        if (eq(u8, cmd, "shadow-candidates")) {
+            if (params.len != 2 or !eq(u8, params[0], "import")) return error.Usage;
+            switch (try shadow_check.importFile(self.a, self.db, params[1], io.timestamp())) {
+                .candidates => |list| return self.out("Imported {d} shadow candidates.\n", .{list.len}),
+                .invalid => |reason| {
+                    try io.print(std.Io.File.stderr(), "Nothing imported. {s}\n", .{reason});
+                    return error.InvalidShadowCandidates;
+                },
+            }
         }
         if (eq(u8, cmd, "pause") or eq(u8, cmd, "resume")) {
             if (params.len != 1) return error.Usage;
@@ -3217,6 +3240,7 @@ test {
     _ = @import("dashboard_data.zig");
     _ = @import("evidence_mcp.zig");
     _ = @import("review_queue.zig");
+    _ = @import("shadow_check.zig");
     _ = @import("tests.zig");
 }
 
@@ -4183,4 +4207,59 @@ test "a worker admitted before an ignore cannot finish or post its review" {
 
     worker.adapter.entry = &entries[0];
     try t.expectError(error.IgnoredPullRequest, worker.adapter.post(42, undefined));
+}
+
+test "shadow candidates import from the CLI and shadow checks never reach GitHub" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), path) catch {};
+    var db = try store.Store.open(a, path);
+    defer db.dir.close(io.system());
+    try db.dir.createDir(io.system(), "bin", .default_dir);
+    var bin = try db.dir.openDir(io.system(), "bin", .{});
+    defer bin.close(io.system());
+    // Any GitHub or Git call leaves a mark.
+    const mark = try std.fs.path.join(a, &.{ path, "called" });
+    for ([_][]const u8{ "gh", "git" }) |name| try writeExecutable(bin, name, try io.fmt(a, "#!/bin/sh\necho \"$@\" >> '{s}'\nexit 1\n", .{mark}));
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", try bin.realPathFileAlloc(io.system(), ".", a));
+    const output = try db.dir.createFile(io.system(), "output", .{});
+    defer output.close(io.system());
+    const app: Main = .{ .a = a, .db = db, .env = &env, .home = path, .scratch = path, .scratch_dir = db.dir, .output = output };
+
+    const head = io.repeat("a", 40);
+    const build = io.repeat("1", 40);
+    const candidate =
+        \\[{"repo":"example/repo","number":42,"head":"
+    ++ head ++
+        \\","title":"Retry the cursor","author":"author","url":"https://github.com/example/repo/pull/42","build":"
+    ++ build ++
+        \\","event":"COMMENT","blockers":["approvals_disabled"],"causes":[],"shadow_material_complete":true,"shadow_clean":true,
+        \\"shadow_would_approve":true,"own_pr_would_approve":false,"gaps":[],"findings":[],"delivery":[]}]
+    ;
+    try io.write(db.dir, "candidates.json", candidate);
+    const file = try std.fs.path.join(a, &.{ path, "candidates.json" });
+    try app.dispatch(&.{ "shadow-candidates", "import", file });
+    try io.write(db.dir, "broken.json", "[{\"repo\":\"example/repo\"}]");
+    try t.expectError(error.InvalidShadowCandidates, app.dispatch(&.{ "shadow-candidates", "import", try std.fs.path.join(a, &.{ path, "broken.json" }) }));
+    try t.expectError(error.Usage, app.dispatch(&.{ "shadow-candidates", "export", file }));
+
+    const Listed = struct { checked: usize, items: []const struct { source: shadow_check.Source, candidate: struct { title: []const u8 } } };
+    var listed = try io.parse(a, Listed, try app.dashboardRequest(.{ .route = .shadow_checks, .query = "", .body = "" }));
+    try t.expectEqual(@as(usize, 1), listed.items.len);
+    try t.expectEqualStrings("Retry the cursor", listed.items[0].candidate.title);
+    for ([_][]const u8{ "right", "wrong" }) |verdict| {
+        const body = try io.json(a, .{ .repo = "example/repo", .number = 42, .head = head, .source = "replay", .build = build, .verdict = verdict, .note = "checked the caller" });
+        _ = try app.dashboardRequest(.{ .route = .shadow_check, .query = "", .body = body });
+    }
+    listed = try io.parse(a, Listed, try app.dashboardRequest(.{ .route = .shadow_checks, .query = "", .body = "" }));
+    try t.expectEqual(@as(usize, 1), listed.checked);
+
+    try t.expectError(error.FileNotFound, db.dir.access(io.system(), "called", .{}));
+    try t.expectEqual(@as(usize, 0), (try db.dueApprovals()).len);
+    try t.expectEqual(@as(usize, 0), (try db.decisions(0)).len);
+    for (try db.shadowChecks()) |row| try t.expectEqualStrings("checked the caller", row.note.?);
 }

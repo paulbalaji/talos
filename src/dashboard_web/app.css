@@ -432,6 +432,19 @@ input[type="checkbox"] { margin: 0; width: 1rem; height: 1rem; accent-color: var
 }
 .chip[data-tone="good"] { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--soft-line)); }
 .chip[data-tone="warning"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--soft-line)); }
+.chip[data-tone="error"] { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--soft-line)); }
+.human-tabs { display: flex; flex-shrink: 0; gap: .2rem; margin-bottom: .6rem; border-bottom: 1px solid var(--line); }
+.human-tab {
+  padding: .3rem .7rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  font-size: var(--text-size);
+  cursor: pointer;
+}
+.human-tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.shadow-note { width: 100%; }
 .human-detail { min-width: 0; }
 .human-pane h2 { display: flex; align-items: baseline; gap: .55rem; overflow-wrap: anywhere; }
 .human-pane > .detail-meta { align-items: baseline; margin-top: .35rem; }
@@ -844,7 +857,7 @@ dialog::backdrop { background: #06080ac9; }
   .human-layout { flex: 1; min-height: 0; align-items: stretch; }
   .human-side { min-height: 0; grid-template-rows: minmax(0, 1fr) auto; }
   .human-recent { display: flex; flex-direction: column; min-height: 0; max-height: 14rem; }
-  #queue-results, #history-results, #followup-results, #human-list, #human-detail, #human-recent, #stacks, #repositories, #metrics-results {
+  #queue-results, #history-results, #followup-results, #human-list, #human-detail, #human-recent, #shadow-list, #shadow-detail, #stacks, #repositories, #metrics-results {
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;

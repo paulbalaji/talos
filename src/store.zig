@@ -72,6 +72,26 @@ pub const HumanDecision = struct {
     }
 };
 
+/// A person's call on whether a shadow would-approve was right. Stored as a
+/// `human_decision` row of kind `shadow_check`, which queue reads skip. Never
+/// posted.
+pub const ShadowCheck = struct {
+    id: i64 = 0,
+    repo: []const u8,
+    pr: u32,
+    head: []const u8,
+    right: bool,
+    // What Talos missed, in the person's words.
+    note: ?[]const u8 = null,
+    build: []const u8,
+    // The shadow check item as the dashboard showed it, as JSON.
+    shown: []const u8,
+    at: i64,
+};
+
+/// An imported replay candidate, keyed by repo, PR, head and build.
+pub const ShadowCandidate = struct { repo: []const u8, pr: u32, head: []const u8, build: []const u8, payload: []const u8 };
+
 pub const PassClaim = union(enum) {
     cached: []const u8,
     claimed: [16]u8,
@@ -328,7 +348,7 @@ pub const Store = struct {
         errdefer db.rollback();
         const active = try db.prepare(
             \\SELECT 1 FROM human_decision WHERE repo=? AND pr=? AND head=? AND thread_id IS ?
-            \\AND status NOT IN ('refused','unconfirmed')
+            \\AND status NOT IN ('refused','unconfirmed') AND kind!='shadow_check'
         );
         defer active.close();
         try active.bind(.{ decision.repo, decision.pr, decision.head, decision.thread_id });
@@ -373,6 +393,101 @@ pub const Store = struct {
         if (moved) if (review_id) |value| try db.run("UPDATE human_decision SET github_review_id=? WHERE id=?", .{ value, id });
         try db.commit();
         return moved;
+    }
+
+    /// Record a shadow check. A later check on the same item replaces this one.
+    pub fn recordShadowCheck(self: Store, check: ShadowCheck) !void {
+        const db = try self.connect();
+        defer db.close();
+        try db.run(
+            \\INSERT INTO human_decision(repo,pr,head,kind,decision,status,detail,build,shown,at,updated_at)
+            \\VALUES (?,?,?,'shadow_check',?,'recorded',?,?,?,?,?)
+        , .{ check.repo, check.pr, check.head, if (check.right) "right" else "wrong", check.note, check.build, check.shown, check.at, check.at });
+    }
+
+    /// Every shadow check, oldest first.
+    pub fn shadowChecks(self: Store) ![]const ShadowCheck {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare("SELECT id,repo,pr,head,decision,detail,build,shown,at FROM human_decision WHERE kind='shadow_check' ORDER BY id");
+        defer rows.close();
+        var list: std.ArrayList(ShadowCheck) = .empty;
+        const a = self.a;
+        while (try rows.step()) {
+            const decision = rows.bytes(4);
+            if (!io.eq(u8, decision, "right") and !io.eq(u8, decision, "wrong")) continue;
+            try list.append(a, .{
+                .id = rows.int(0),
+                .repo = try a.dupe(u8, rows.bytes(1)),
+                .pr = std.math.cast(u32, rows.int(2)) orelse continue,
+                .head = try a.dupe(u8, rows.bytes(3)),
+                .right = io.eq(u8, decision, "right"),
+                .note = if (rows.isNull(5)) null else try a.dupe(u8, rows.bytes(5)),
+                .build = try a.dupe(u8, rows.bytes(6)),
+                .shown = try a.dupe(u8, rows.bytes(7)),
+                .at = rows.int(8),
+            });
+        }
+        return list.items;
+    }
+
+    /// Insert or replace candidates by (repo, PR, head, build), all or none.
+    pub fn importShadowCandidates(self: Store, candidates: []const ShadowCandidate, now: i64) !void {
+        const db = try self.connect();
+        defer db.close();
+        try db.beginWrite();
+        errdefer db.rollback();
+        const upsert = try db.prepare(
+            \\INSERT INTO shadow_candidate(repo,pr,head,build,payload,imported_at) VALUES (?,?,?,?,?,?)
+            \\ON CONFLICT(repo,pr,head,build) DO UPDATE SET payload=excluded.payload, imported_at=excluded.imported_at
+        );
+        defer upsert.close();
+        for (candidates) |candidate| try upsert.run(.{ candidate.repo, candidate.pr, candidate.head, candidate.build, candidate.payload, now });
+        try db.commit();
+    }
+
+    /// Imported candidate payloads, newest import first.
+    pub fn shadowCandidates(self: Store) ![]const []const u8 {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare("SELECT payload FROM shadow_candidate ORDER BY imported_at DESC, repo, pr, head, build");
+        defer rows.close();
+        var list: std.ArrayList([]const u8) = .empty;
+        while (try rows.step()) try list.append(self.a, try self.a.dupe(u8, rows.bytes(0)));
+        return list.items;
+    }
+
+    /// Verdicts on which the shadow gate would have approved, newest first.
+    pub fn wouldApproveVerdicts(self: Store) ![]const telemetry.Verdict {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare(
+            \\SELECT payload FROM review_verdict WHERE json_extract(payload,'$.shadow_would_approve')=1
+            \\OR json_extract(payload,'$.own_pr_would_approve')=1 ORDER BY at DESC, rowid DESC
+        );
+        defer rows.close();
+        var list: std.ArrayList(telemetry.Verdict) = .empty;
+        while (try rows.step()) try list.append(self.a, io.parse(self.a, telemetry.Verdict, rows.bytes(0)) catch continue);
+        return list.items;
+    }
+
+    pub const PostedFinding = struct { severity: @FieldType(core.LoggedFinding, "severity"), path: []const u8, line: u32, body: []const u8 };
+
+    /// Findings Talos posted on this head, inline or in the review body.
+    pub fn postedFindings(self: Store, repo: []const u8, pr: u32, head: []const u8) ![]const PostedFinding {
+        const db = try self.connect();
+        defer db.close();
+        const rows = try db.prepare("SELECT severity, path, line, body FROM finding WHERE repo=? AND pr=? AND head=? AND published!='local' ORDER BY id");
+        defer rows.close();
+        try rows.bind(.{ repo, pr, head });
+        var list: std.ArrayList(PostedFinding) = .empty;
+        while (try rows.step()) try list.append(self.a, .{
+            .severity = std.meta.stringToEnum(@FieldType(PostedFinding, "severity"), rows.bytes(0)) orelse continue,
+            .path = try self.a.dupe(u8, rows.bytes(1)),
+            .line = std.math.cast(u32, rows.int(2)) orelse 0,
+            .body = try self.a.dupe(u8, rows.bytes(3)),
+        });
+        return list.items;
     }
 
     pub const ThreadFinding = struct { thread_id: []const u8, path: []const u8, line: u32, body: []const u8 };
