@@ -2579,7 +2579,7 @@ pub fn reviewProse(a: A, body: *std.ArrayList(u8), prose: []const u8, threads: [
             const span = line[index + 1 .. end];
             if (citedThread(span, 0, threads)) |cited| {
                 if (cited.len == span.len) {
-                    try appendThreadReference(a, body, cited.thread, cited.thread.replies[0].url);
+                    try appendCitation(a, body, cited.thread);
                     index = end + 1;
                     continue;
                 }
@@ -2587,7 +2587,7 @@ pub fn reviewProse(a: A, body: *std.ArrayList(u8), prose: []const u8, threads: [
             try body.appendSlice(a, line[index .. end + 1]);
             index = end + 1;
         } else if (citedThread(line, index, threads)) |cited| {
-            try appendThreadReference(a, body, cited.thread, cited.thread.replies[0].url);
+            try appendCitation(a, body, cited.thread);
             index += cited.len;
         } else if (bareUrl(line, index) != 0) {
             const len = bareUrl(line, index);
@@ -2606,7 +2606,7 @@ test "review prose keeps code spans and links cited threads" {
     const a = arena.allocator();
     const url = "https://github.com/example/repo/pull/42#discussion_r12";
     const threads = [_]Thread{.{ .id = "PRRT_kw_Qzn", .isResolved = false, .isOutdated = false, .path = "routes/nexus-config.yaml", .line = 7, .replies = &.{.{ .author = null, .body = "", .url = url }} }};
-    const link = "[nexus-config.yaml:7](" ++ url ++ ")";
+    const link = "[nexus-config.yaml](" ++ url ++ ")";
     const cases = [_]struct { prose: []const u8, want: []const u8 }{
         // The reported comment: a cited thread ID and a code span with spaces.
         .{
@@ -2624,10 +2624,17 @@ test "review prose keeps code spans and links cited threads" {
         .{ .prose = "Not https://x.com/@ops/a_b", .want = "Not https://x.com/&#64;ops/a\\_b" },
         .{ .prose = "Keep — this `a — b`", .want = "Keep, this `a — b`" },
     };
+    var moved = threads;
+    moved[0].line = null;
+    moved[0].isOutdated = true;
     for (cases) |case| {
         var body: std.ArrayList(u8) = .empty;
         try reviewProse(a, &body, case.prose, &threads);
         try std.testing.expectEqualStrings(case.want, body.items);
+        // A cited thread that moves or goes outdated renders the same link.
+        var later: std.ArrayList(u8) = .empty;
+        try reviewProse(a, &later, case.prose, &moved);
+        try std.testing.expectEqualStrings(body.items, later.items);
     }
     // Without a usable URL a thread ID stays plain escaped text.
     var body: std.ArrayList(u8) = .empty;
@@ -2695,7 +2702,35 @@ test "bodies posted with the old escaping render as Talos renders them now" {
     try std.testing.expectEqualStrings(plain.items, try currentRendering(a, plain.items, &threads));
 }
 
+test "a reworded repeat of an answered thread posted with the old escaping still folds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prose = "If `retry_count` exceeds the configured maximum limit, the worker loop silently drops pending messages without logging anything useful. Clamp `retry_count` before scheduling another delivery attempt.";
+    var old: std.ArrayList(u8) = .empty;
+    try old.appendSlice(a, "**P2.** ");
+    try escape(a, &old, prose);
+    const thread: Thread = .{ .id = "PRRT_a", .isResolved = false, .isOutdated = false, .diffSide = .RIGHT, .path = "w.rs", .line = 3, .replies = &.{
+        .{ .author = .{ .login = "talos" }, .url = "https://github.com/example/repo/pull/1#discussion_r1", .body = old.items },
+        .{ .author = .{ .login = "author" }, .url = "reply", .body = "Not changed." },
+    } };
+    const pr: Pull = .{ .number = 1, .headRefOid = "head", .isDraft = false, .author = .{ .login = "author" } };
+    const finding: Finding = .{ .severity = .P2, .path = "w.rs", .line = 3, .body = "If `retry_count` exceeds the configured maximum limit, the worker loop silently drops every pending message without logging anything useful. Clamp `retry_count` before scheduling another delivery attempt." };
+    const results: []const ReviewerResult = &.{.{ .engine = .codex, .review = .{ .complete = true, .summary = "", .findings = &.{finding}, .existing_open_findings = &.{} } }};
+    const reconciled = try reconcileRepliedFindings(a, "talos", pr, &.{thread}, results, null);
+    try std.testing.expectEqual(@as(usize, 0), reconciled.results[0].review.findings.len);
+    try std.testing.expectEqual(@as(usize, 1), reconciled.folded.len);
+}
+
 const Citation = struct { thread: Thread, len: usize };
+
+// A citation links the file name only. Its line moves with later pushes, and a
+// posted body must keep matching a fresh render of the same prose.
+fn appendCitation(a: A, body: *std.ArrayList(u8), thread: Thread) !void {
+    try body.append(a, '[');
+    try escape(a, body, std.fs.path.basename(thread.path));
+    try body.print(a, "]({s})", .{thread.replies[0].url});
+}
 
 /// The thread whose ID or first comment URL starts at `start` as a whole citation.
 fn citedThread(text: []const u8, start: usize, threads: []const Thread) ?Citation {
