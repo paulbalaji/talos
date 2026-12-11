@@ -2065,7 +2065,7 @@ const Main = struct {
                 }
                 return self.finishReviews(state, work, outcome.review_results orelse outcome.progress.results) catch |err| {
                     if (report.diff_sections != 0 and work.job.phase == .pending) {
-                        if (err == error.ThreadsChanged or err == error.TargetChanged or retryableReviewRead(err)) {
+                        if (err == error.ThreadsChanged or err == error.TargetChanged or core.transientGitHubRead(err)) {
                             try self.keepSectionReview(state, work, outcome.progress, report.diff_sections);
                             if (err == error.ThreadsChanged) return;
                         }
@@ -2102,7 +2102,7 @@ const Main = struct {
         }
         _ = core.finish(self.a, &work.adapter, work.adapter.repo, work.job, work.prepared, reviews) catch |err| {
             // An uncertain publication may only be reconciled by its receipt.
-            if (retryableReviewRead(err) and work.job.phase == .pending) try self.keepAnalysis(state, work, reviews);
+            if (core.transientGitHubRead(err) and work.job.phase == .pending) try self.keepAnalysis(state, work, reviews);
             return err;
         };
     }
@@ -2129,21 +2129,8 @@ const Main = struct {
         work.job.analysis = try core.SavedAnalysis.save(self.a, work.adapter.repo, work.prepared, reviews);
     }
 
-    fn retryableReviewRead(err: anyerror) bool {
-        return switch (err) {
-            error.GitHubRateLimited,
-            error.GitHubIdentityFailed,
-            error.GitHubPullFailed,
-            error.GitHubReviewsFailed,
-            error.GitHubStackFailed,
-            error.GitHubThreadsFailed,
-            => true,
-            else => false,
-        };
-    }
-
     fn jobFailed(self: Main, state: *store.State, entry: *core.Entry, job: *core.Job, err: anyerror) !void {
-        if (!retryableReviewRead(err)) job.analysis = null;
+        if (!core.transientGitHubRead(err)) job.analysis = null;
         if (err == error.StackChanged or err == error.GitHubStackChanged) entry.next_scan = 0;
         const now = io.timestamp();
         state.queue_budget.noteFailure(now, err);

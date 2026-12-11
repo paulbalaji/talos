@@ -1328,11 +1328,28 @@ pub fn recordFailure(entry: *Entry, a: A, job: *Job, now: i64, err: anyerror) !v
     // before spending another attempt against the old target.
     if (err == error.TargetChanged) entry.next_scan = 0;
     job.attempts += 1;
+    // GitHub reads fail for as long as the Mac sits in DarkWake without a
+    // network, or GitHub is down. Keep retrying at the longest backoff rather
+    // than failing the job, and with it every stacked child, for good.
+    if (transientGitHubRead(err)) job.attempts = @min(job.attempts, max_attempts - 1);
     job.next = now + delay(job.attempts);
     if (job.phase == .pending and job.attempts >= max_attempts) job.phase = .failed;
     const code = @errorName(err);
     job.last_failure = .{ .at = now, .code = code };
     try entry.problem(a, now, job.number, code);
+}
+
+pub fn transientGitHubRead(err: anyerror) bool {
+    return switch (err) {
+        error.GitHubRateLimited,
+        error.GitHubIdentityFailed,
+        error.GitHubPullFailed,
+        error.GitHubReviewsFailed,
+        error.GitHubStackFailed,
+        error.GitHubThreadsFailed,
+        => true,
+        else => false,
+    };
 }
 
 pub fn delay(attempts: u8) i64 {
@@ -4688,6 +4705,20 @@ test "a stale review target makes repository discovery due before retry" {
     try recordFailure(&entry, arena.allocator(), &job, 430, error.TargetChanged);
     try t.expectEqual(@as(i64, 0), entry.next_scan);
     try t.expectEqual(@as(i64, 490), job.next);
+}
+
+test "a GitHub outage keeps a review retrying instead of failing it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var entry: Entry = .{ .repo = .{ .name = "example/review", .login = "reviewer" } };
+    var job: Job = .{ .number = 42, .head = io.repeat("a", 40) };
+    for (0..20) |i| try recordFailure(&entry, arena.allocator(), &job, @intCast(i), if (i % 2 == 0) error.GitHubReviewsFailed else error.GitHubIdentityFailed);
+    try t.expectEqual(Phase.pending, job.phase);
+    try t.expect(job.schedulable());
+    try t.expectEqual(@as(i64, 19 + delay(max_attempts - 1)), job.next);
+    try recordFailure(&entry, arena.allocator(), &job, 30, error.InvalidReview);
+    try t.expectEqual(Phase.failed, job.phase);
 }
 
 pub fn appendDiscussionUpdate(a: A, prepared: *Prepared, repo: Repo, prior: []const ReviewerResult) !bool {

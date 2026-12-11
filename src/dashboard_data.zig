@@ -395,10 +395,15 @@ test "queue diagnostics belong to the exact failed job" {
     const legacy = try io.parse(a, core.Job, "{\"number\":7,\"head\":\"" ++ head ++ "\",\"attempts\":1,\"next\":1020}");
     try t.expectEqual(@as(?[]const u8, null), (try buildJobRow(a, entry, legacy, null, &.{}, availability)).last_error);
 
-    for (0..5) |_| try core.recordFailure(&entry, a, &jobs[0], 990, error.GitHubThreadsFailed);
+    for (0..10) |_| try core.recordFailure(&entry, a, &jobs[0], 990, error.GitHubThreadsFailed);
+    const outage = (try jobRow(a, entry, 7, &.{}, availability, null)).?;
+    try t.expectEqualStrings("pending", outage.phase);
+    try t.expectEqual(@as(?JobWait, .retry), outage.wait);
+
+    try core.recordFailure(&entry, a, &jobs[0], 990, error.InvalidReview);
     const terminal = (try jobRow(a, entry, 7, &.{}, availability, null)).?;
     try t.expectEqualStrings("failed", terminal.phase);
-    try t.expectEqualStrings("GitHubThreadsFailed", terminal.last_error.?);
+    try t.expectEqualStrings("InvalidReview", terminal.last_error.?);
 
     seen[0].head = replacement;
     const superseded = (try jobRow(a, entry, 7, &.{}, availability, null)).?;
