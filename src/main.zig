@@ -1083,7 +1083,7 @@ const FollowupService = struct {
         const head = (try self.remote(job)) orelse return error.FollowupPushUnconfirmed;
         if (!eq(u8, head, job.head.?)) return error.FollowupTargetChanged;
         var body: std.ArrayList(u8) = .empty;
-        try core.reviewProse(a, &body, job.summary);
+        try core.reviewProse(a, &body, job.summary, &.{});
         try body.print(a, "\n\nFollowup to <{s}>.\n\n{s}", .{ try job.source.url(a), try followup.marker(a, job.source) });
         try self.client.createFollowup(try job.source.branch(a), job.base, job.title, body.items);
     }

@@ -727,6 +727,25 @@ test "coverage-only rereviews and findings already on an open thread stay local"
     try t.expectEqual(@as(usize, 0), fake.posts);
 }
 
+test "a finding already posted with the old escaping stays on its open thread" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Talos used to escape backticks and underscores inside code spans.
+    var fake: Fake = .{ .a = a, .result =
+        \\{"complete":true,"summary":"Static review.","findings":[{"severity":"P2","path":"src/watch.rs","line":20,"body":"The `next_height` cursor skips a height."}],"existing_open_findings":[],"non_blocking_threads":[]}
+    };
+    var existing = open_nit;
+    existing.diffSide = .RIGHT;
+    existing.replies = &.{.{ .author = null, .body = "**P2.** The \\`next\\_height\\` cursor skips a height.", .url = "existing" }};
+    fake.discussion = &.{existing};
+    var job: core.Job = .{ .number = 42, .head = head, .followup = true };
+    const quiet = (try core.run(a, &fake, repo, &job, .scheduled)).?;
+    try t.expectEqual(@as(usize, 0), quiet.comments.len);
+    try t.expectEqual(.open_findings, quiet.explanation.?.blockers[0]);
+    try t.expectEqual(@as(usize, 0), fake.posts);
+}
+
 test "dropping optional image patch excerpts does not veto a covered approval" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
