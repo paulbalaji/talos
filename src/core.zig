@@ -2166,12 +2166,13 @@ fn needsAnswerEvidence(a: A, threads: []const Thread, login: []const u8, author:
         if (answered == null) answered = thread.id;
         const cites_prior = citesPrior(finding.body, thread);
         cited = cited or cites_prior;
-        const prior = threadFinding(thread, login) orelse {
+        const found = threadFinding(thread, login) orelse {
             if (!cites_prior) return thread.id;
             continue;
         };
+        const prior = try currentRendering(a, found.body, threads);
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body, threads);
-        if (repeatsOpening(prior.body, rendered.items) or repeat_review.paraphrase(prior.body, rendered.items)) return thread.id;
+        if (repeatsOpening(prior, rendered.items) or repeat_review.paraphrase(prior, rendered.items)) return thread.id;
     }
     return if (cited) null else answered;
 }
@@ -2188,14 +2189,15 @@ fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: 
     defer rendered.deinit(a);
     for (threads) |thread| {
         if (thread.isResolved or thread.line != finding.line or !eq(u8, thread.path, finding.path)) continue;
-        const prior = threadFinding(thread, login) orelse continue;
-        if (@backingInt(finding.severity) < @backingInt(prior.severity)) continue;
+        const found = threadFinding(thread, login) orelse continue;
+        if (@backingInt(finding.severity) < @backingInt(found.severity)) continue;
+        const prior = try currentRendering(a, found.body, threads);
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body, threads);
         const cited = citesPrior(finding.body, thread);
-        if (rendered.items.len > prior.body.len and repeatsOpening(prior.body, rendered.items) and cited) return thread.id;
+        if (rendered.items.len > prior.len and repeatsOpening(prior, rendered.items) and cited) return thread.id;
         if (Discussion.authorReply(thread, author, true) == null) continue;
-        if (repeat_review.paraphrase(prior.body, rendered.items) or
-            (!cited and declinedThread(results, previous, thread) and repeat_review.overlaps(prior.body, rendered.items))) return thread.id;
+        if (repeat_review.paraphrase(prior, rendered.items) or
+            (!cited and declinedThread(results, previous, thread) and repeat_review.overlaps(prior, rendered.items))) return thread.id;
     }
     return null;
 }
@@ -2635,6 +2637,64 @@ test "review prose keeps code spans and links cited threads" {
     try std.testing.expectEqualStrings("PRRT\\_kw\\_Qzn", body.items);
 }
 
+/// A body Talos posted as it renders today. Before code spans and thread links,
+/// Talos escaped every backtick, bracket, backslash and ampersand, so a body
+/// with a bare backtick or bracket is already current. An older one is decoded
+/// back to prose and rendered again, so repeat checks compare like with like.
+fn currentRendering(a: A, posted: []const u8, threads: []const Thread) ![]const u8 {
+    const entities = [_]struct { []const u8, u8 }{ .{ "&lt;", '<' }, .{ "&gt;", '>' }, .{ "&#64;", '@' }, .{ "&amp;", '&' } };
+    var body: std.ArrayList(u8) = .empty;
+    var paragraphs = std.mem.splitSequence(u8, posted, "\n\n");
+    while (paragraphs.next()) |paragraph| {
+        if (body.items.len != 0) try body.appendSlice(a, "\n\n");
+        const lead: usize = if (paragraph.len > 8 and std.mem.startsWith(u8, paragraph, "**P") and
+            std.mem.startsWith(u8, paragraph[5..], "** ")) 8 else 0;
+        try body.appendSlice(a, paragraph[0..lead]);
+        var prose: std.ArrayList(u8) = .empty;
+        var index = lead;
+        next: while (index < paragraph.len) : (index += 1) {
+            const byte = paragraph[index];
+            if (byte == '`' or byte == '[') return posted;
+            if (byte == '\\' and index + 1 < paragraph.len) {
+                index += 1;
+                try prose.append(a, paragraph[index]);
+                continue;
+            }
+            if (byte == '&') for (entities) |entity| {
+                if (!std.mem.startsWith(u8, paragraph[index..], entity[0])) continue;
+                try prose.append(a, entity[1]);
+                index += entity[0].len - 1;
+                continue :next;
+            };
+            try prose.append(a, byte);
+        }
+        try reviewProse(a, &body, prose.items, threads);
+    }
+    return body.items;
+}
+
+test "bodies posted with the old escaping render as Talos renders them now" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = "https://github.com/example/repo/pull/42#discussion_r12";
+    const threads = [_]Thread{.{ .id = "PRRT_kw_Qzn", .isResolved = false, .isOutdated = false, .path = "f.yaml", .line = 7, .replies = &.{.{ .author = null, .body = "", .url = url }} }};
+    const prose = "If `Vec<u8>` holds `a\\*b` or @ops & co, PRRT_kw_Qzn misses it. See " ++ url ++ "?x=1&y=2. Check a_b.";
+    // The old renderer escaped every byte below, so the decoded prose renders as new.
+    const old = "**P2.** If \\`Vec&lt;u8&gt;\\` holds \\`a\\\\\\*b\\` or &#64;ops &amp; co, PRRT\\_kw\\_Qzn misses it. See https://github.com/example/repo/pull/42#discussion\\_r12?x=1&amp;y=2. Check a\\_b.";
+    var new: std.ArrayList(u8) = .empty;
+    try new.appendSlice(a, "**P2.** ");
+    try reviewProse(a, &new, prose, &threads);
+    try new.appendSlice(a, "\n\n**P3.** ");
+    try reviewProse(a, &new, "Plain a_b.", &threads);
+    try std.testing.expectEqualStrings(new.items, try currentRendering(a, old ++ "\n\n**P3.** Plain a\\_b.", &threads));
+    // A current body is returned as it is, including one with no code or links.
+    try std.testing.expectEqualStrings(new.items, try currentRendering(a, new.items, &threads));
+    var plain: std.ArrayList(u8) = .empty;
+    try reviewProse(a, &plain, "Plain @ops a_b & <b> https://x.com/a_b?c=1&d=2.", &threads);
+    try std.testing.expectEqualStrings(plain.items, try currentRendering(a, plain.items, &threads));
+}
+
 const Citation = struct { thread: Thread, len: usize };
 
 /// The thread whose ID or first comment URL starts at `start` as a whole citation.
@@ -2792,7 +2852,7 @@ fn renderObservations(a: A, results: []const ReviewerResult, threads: []const Th
             try reviewProse(a, &rendered, note, threads);
             for (threads) |thread| {
                 const prior = threadFinding(thread, login) orelse continue;
-                if (eq(u8, prior.body, rendered.items)) continue :next_note;
+                if (eq(u8, try currentRendering(a, prior.body, threads), rendered.items)) continue :next_note;
             }
             for (results) |source| {
                 for (source.review.findings) |finding| {
@@ -2809,18 +2869,18 @@ fn renderObservations(a: A, results: []const ReviewerResult, threads: []const Th
     return body.items;
 }
 
-fn hasObservation(body: []const u8, bullet: []const u8) bool {
+fn hasObservation(a: A, body: []const u8, bullet: []const u8, threads: []const Thread) !bool {
     const heading = observations_heading ++ "\n";
     const start = std.mem.indexOf(u8, body, heading) orelse return false;
     var lines = std.mem.splitScalar(u8, body[start + heading.len ..], '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "- ")) break;
-        if (eq(u8, line, bullet)) return true;
+        if (eq(u8, try currentRendering(a, line[2..], threads), bullet[2..])) return true;
     }
     return false;
 }
 
-fn unpublishedObservations(a: A, observations: []const u8, reviews: []const Prior, login: []const u8) ![]const u8 {
+fn unpublishedObservations(a: A, observations: []const u8, reviews: []const Prior, login: []const u8, threads: []const Thread) ![]const u8 {
     if (observations.len == 0) return "";
     var lines = std.mem.splitScalar(u8, observations, '\n');
     _ = lines.next();
@@ -2830,7 +2890,7 @@ fn unpublishedObservations(a: A, observations: []const u8, reviews: []const Prio
             const user = review.user orelse continue;
             const text = review.body orelse continue;
             if (!eq(u8, review.state, "PENDING") and std.ascii.eqlIgnoreCase(user.login, login) and
-                std.mem.indexOf(u8, text, "<!-- talos:review:") != null and hasObservation(text, bullet)) continue :bullets;
+                std.mem.indexOf(u8, text, "<!-- talos:review:") != null and try hasObservation(a, text, bullet, threads)) continue :bullets;
         }
         if (body.items.len == 0) try body.appendSlice(a, observations_heading);
         try body.append(a, '\n');
@@ -2969,7 +3029,8 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         }
         const repeats = anchored and for (threads) |thread| {
             if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
-                eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break true;
+                eq(u8, thread.path, group.path) and thread.replies.len != 0 and
+                eq(u8, try currentRendering(a, thread.replies[0].body, threads), message.items)) break true;
         } else false;
         if (!repeats) try logged.append(a, .{
             .severity = group.notes.items[0].severity,
@@ -5184,7 +5245,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         permitted = if (result.event == .APPROVE) approval == null else warning or (wants_post and !repeated_body);
         if (permitted) {
             acknowledgement = try replyAcknowledgement(a, latest, threads, existing, repo.login);
-            public_observations = try unpublishedObservations(a, evaluated.observations, existing, repo.login);
+            public_observations = try unpublishedObservations(a, evaluated.observations, existing, repo.login, threads);
         }
         if (!permitted and result.event == .APPROVE and approval != null) duplicate = .already_published;
         if (!permitted and repeated_body) duplicate = .repeated_finding;
