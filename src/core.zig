@@ -2170,7 +2170,7 @@ fn needsAnswerEvidence(a: A, threads: []const Thread, login: []const u8, author:
             if (!cites_prior) return thread.id;
             continue;
         };
-        if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
+        if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body, threads);
         if (repeatsOpening(prior.body, rendered.items) or repeat_review.paraphrase(prior.body, rendered.items)) return thread.id;
     }
     return if (cited) null else answered;
@@ -2190,7 +2190,7 @@ fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: 
         if (thread.isResolved or thread.line != finding.line or !eq(u8, thread.path, finding.path)) continue;
         const prior = threadFinding(thread, login) orelse continue;
         if (@backingInt(finding.severity) < @backingInt(prior.severity)) continue;
-        if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body);
+        if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body, threads);
         const cited = citesPrior(finding.body, thread);
         if (rendered.items.len > prior.body.len and repeatsOpening(prior.body, rendered.items) and cited) return thread.id;
         if (Discussion.authorReply(thread, author, true) == null) continue;
@@ -2231,7 +2231,7 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
             // Log the body as payload would have published it.
             var message: std.ArrayList(u8) = .empty;
             try message.print(a, "**{s}.** ", .{@tagName(finding.severity)});
-            try reviewProse(a, &message, finding.body);
+            try reviewProse(a, &message, finding.body, threads);
             const body = message.items[0..safePrefix(message.items, finding_body_limit)];
             for (folded.items) |known| {
                 if (known.line == finding.line and eq(u8, known.path, finding.path) and eq(u8, known.body, body)) break;
@@ -2545,20 +2545,122 @@ fn escape(a: A, list: *std.ArrayList(u8), text: []const u8) !void {
     };
 }
 
-pub fn reviewProse(a: A, body: *std.ArrayList(u8), prose: []const u8) !void {
+/// Renders reviewer prose as Markdown: words rejoined on single spaces, spaced
+/// dashes dropped, and Markdown and mentions escaped. Code spans stay verbatim,
+/// and threads cited by ID or URL become links.
+pub fn reviewProse(a: A, body: *std.ArrayList(u8), prose: []const u8, threads: []const Thread) !void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
     var words = std.mem.tokenizeAny(u8, prose, " \t\r\n");
-    var first = true;
     var code = false;
     while (words.next()) |word| {
         if (!code and (eq(u8, word, "—") or eq(u8, word, "–"))) {
-            if (!first) try body.append(a, ',');
+            if (text.items.len != 0) try text.append(a, ',');
             continue;
         }
-        if (!first and word[0] != ',') try body.append(a, ' ');
-        try escape(a, body, word);
+        if (text.items.len != 0 and word[0] != ',') try text.append(a, ' ');
+        try text.appendSlice(a, word);
         if (std.mem.count(u8, word, "`") % 2 != 0) code = !code;
-        first = false;
     }
+    const line = text.items;
+    var index: usize = 0;
+    while (index < line.len) {
+        if (line[index] == '`') {
+            // Inside a code span GitHub renders bytes literally, so an escape
+            // would show its backslash. An unmatched backtick stays escaped.
+            const end = std.mem.indexOfScalarPos(u8, line, index + 1, '`') orelse index + 1;
+            if (end == index + 1) {
+                try body.appendSlice(a, "\\`");
+                index += 1;
+                continue;
+            }
+            const span = line[index + 1 .. end];
+            if (citedThread(span, 0, threads)) |cited| {
+                if (cited.len == span.len) {
+                    try appendThreadReference(a, body, cited.thread, cited.thread.replies[0].url);
+                    index = end + 1;
+                    continue;
+                }
+            }
+            try body.appendSlice(a, line[index .. end + 1]);
+            index = end + 1;
+        } else if (citedThread(line, index, threads)) |cited| {
+            try appendThreadReference(a, body, cited.thread, cited.thread.replies[0].url);
+            index += cited.len;
+        } else if (bareUrl(line, index) != 0) {
+            const len = bareUrl(line, index);
+            try body.appendSlice(a, line[index..][0..len]);
+            index += len;
+        } else {
+            try escape(a, body, line[index..][0..1]);
+            index += 1;
+        }
+    }
+}
+
+test "review prose keeps code spans and links cited threads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = "https://github.com/example/repo/pull/42#discussion_r12";
+    const threads = [_]Thread{.{ .id = "PRRT_kw_Qzn", .isResolved = false, .isOutdated = false, .path = "routes/nexus-config.yaml", .line = 7, .replies = &.{.{ .author = null, .body = "", .url = url }} }};
+    const link = "[nexus-config.yaml:7](" ++ url ++ ")";
+    const cases = [_]struct { prose: []const u8, want: []const u8 }{
+        // The reported comment: a cited thread ID and a code span with spaces.
+        .{
+            .prose = "PRRT_kw_Qzn addresses Nexus visibility, but `getWarpRoutes({ symbol: 'USDC', label: 'aevo' })` also returns staging.",
+            .want = link ++ " addresses Nexus visibility, but `getWarpRoutes({ symbol: 'USDC', label: 'aevo' })` also returns staging.",
+        },
+        .{ .prose = "Reopens " ++ url ++ ", and `PRRT_kw_Qzn` too.", .want = "Reopens " ++ link ++ ", and " ++ link ++ " too." },
+        // A longer ID is a different thread, and code that only mentions an ID stays code.
+        .{ .prose = "PRRT_kw_Qzn_2 and `x = PRRT_kw_Qzn`", .want = "PRRT\\_kw\\_Qzn\\_2 and `x = PRRT_kw_Qzn`" },
+        // Outside code, Markdown, HTML and mentions stay escaped; inside, bytes are literal.
+        .{ .prose = "@ops *bold* <b> [x](y) `@ops <b> a_b`", .want = "&#64;ops \\*bold\\* &lt;b&gt; \\[x\\](y) `@ops <b> a_b`" },
+        .{ .prose = "An odd ` backtick and a_b", .want = "An odd \\` backtick and a\\_b" },
+        .{ .prose = "Two `` empty", .want = "Two \\`\\` empty" },
+        .{ .prose = "See https://docs.example.com/a_b?c=1. Then @x.", .want = "See https://docs.example.com/a_b?c=1. Then &#64;x." },
+        .{ .prose = "Not https://x.com/@ops/a_b", .want = "Not https://x.com/&#64;ops/a\\_b" },
+        .{ .prose = "Keep — this `a — b`", .want = "Keep, this `a — b`" },
+    };
+    for (cases) |case| {
+        var body: std.ArrayList(u8) = .empty;
+        try reviewProse(a, &body, case.prose, &threads);
+        try std.testing.expectEqualStrings(case.want, body.items);
+    }
+    // Without a usable URL a thread ID stays plain escaped text.
+    var body: std.ArrayList(u8) = .empty;
+    var unlinked = threads;
+    unlinked[0].replies = &.{.{ .author = null, .body = "", .url = "" }};
+    try reviewProse(a, &body, "PRRT_kw_Qzn", &unlinked);
+    try std.testing.expectEqualStrings("PRRT\\_kw\\_Qzn", body.items);
+}
+
+const Citation = struct { thread: Thread, len: usize };
+
+/// The thread whose ID or first comment URL starts at `start` as a whole citation.
+fn citedThread(text: []const u8, start: usize, threads: []const Thread) ?Citation {
+    if (start != 0 and !citationBoundary(text[start - 1])) return null;
+    for (threads) |thread| {
+        if (thread.replies.len == 0 or !threadUrl(thread.replies[0].url)) continue;
+        for ([2][]const u8{ thread.id, thread.replies[0].url }) |reference| {
+            if (reference.len == 0 or !std.mem.startsWith(u8, text[start..], reference)) continue;
+            const end = start + reference.len;
+            if (end == text.len or citationBoundary(text[end])) return .{ .thread = thread, .len = reference.len };
+        }
+    }
+    return null;
+}
+
+/// The length of a plain https URL starting at `start`, or 0. Escaping inside a
+/// URL breaks GitHub's autolink, so its bytes pass through unless they could
+/// mention someone or open Markdown or HTML.
+fn bareUrl(text: []const u8, start: usize) usize {
+    if (start != 0 and !citationBoundary(text[start - 1])) return 0;
+    if (!std.mem.startsWith(u8, text[start..], "https://")) return 0;
+    var end = start + "https://".len;
+    while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or
+        std.mem.indexOfScalar(u8, "-._~:/?#%=+,;!'()$", text[end]) != null)) end += 1;
+    return end - start;
 }
 
 fn usefulSummary(summary: []const u8) bool {
@@ -2687,7 +2789,7 @@ fn renderObservations(a: A, results: []const ReviewerResult, threads: []const Th
             if (includesCoverageGap(notes[0..count], note)) continue;
             var rendered: std.ArrayList(u8) = .empty;
             defer rendered.deinit(a);
-            try reviewProse(a, &rendered, note);
+            try reviewProse(a, &rendered, note, threads);
             for (threads) |thread| {
                 const prior = threadFinding(thread, login) orelse continue;
                 if (eq(u8, prior.body, rendered.items)) continue :next_note;
@@ -2838,7 +2940,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     const summary = prepared.synthesis_summary orelse if (results.len == 1) results[0].review.summary else "";
     if (groups.len == 0 and open_findings.len == 0 and gap_count == 0 and summary.len <= 300 and usefulSummary(summary)) {
         try body.appendSlice(a, "\n\n");
-        try reviewProse(a, &body, summary);
+        try reviewProse(a, &body, summary, threads);
     }
 
     // Leave room for decision details and for the publication receipt.
@@ -2859,7 +2961,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
             const before = message.items.len;
             if (before != 0) try message.appendSlice(a, "\n\n");
             try message.print(a, "**{s}.** ", .{@tagName(note.severity)});
-            try reviewProse(a, &message, note.body);
+            try reviewProse(a, &message, note.body, threads);
             if (message.items.len > body_limit) {
                 message.shrinkRetainingCapacity(before);
                 omitted += 1;
@@ -2943,7 +3045,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         for (snap.coverage_reasons) |reason| try body.print(a, "\n- {s}", .{reason});
         for (named_gaps[0..gap_count]) |gap| {
             try body.appendSlice(a, "\n- ");
-            try reviewProse(a, &body, gap);
+            try reviewProse(a, &body, gap, threads);
         }
         if (prepared.additional_evidence_limited) try body.appendSlice(a, "\n- Some requested evidence was unavailable or exceeded the review budget");
         if (truncated_open_threads != 0) try body.appendSlice(a, "\n- Some open review thread replies were truncated");
@@ -2988,7 +3090,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
                 try body.appendSlice(a, "\n- ");
                 try appendThreadReference(a, &body, thread, if (thread.replies.len == 0) "" else thread.replies[0].url);
                 try body.appendSlice(a, ". ");
-                try reviewProse(a, &body, assessmentReason(results[0], thread.id) orelse "A P3 finding does not block approval.");
+                try reviewProse(a, &body, assessmentReason(results[0], thread.id) orelse "A P3 finding does not block approval.", threads);
                 shown += 1;
             }
         }
@@ -3004,7 +3106,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
     var requested_summary: std.ArrayList(u8) = .empty;
     if (options.publish_prompted and comments.len == 0 and unanchored.len == 0) {
         if (summary.len <= 300 and usefulSummary(summary)) {
-            try reviewProse(a, &requested_summary, summary);
+            try reviewProse(a, &requested_summary, summary, threads);
         } else {
             const status = if (!complete)
                 "Coverage was limited for the requested review."
