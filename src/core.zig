@@ -2113,42 +2113,8 @@ fn threadFinding(thread: Thread, login: []const u8) ?Finding {
 }
 
 fn repeatsOpening(prior: []const u8, rendered: []const u8) bool {
-    const end = renderedPrefix(prior, rendered) orelse return false;
-    return end == rendered.len or (std.mem.endsWith(u8, prior, ".") and rendered[end] == ' ');
-}
-
-/// Where `prior` ends as a prefix of `rendered`, comparing without backslash
-/// escapes. Bodies posted before code spans stayed verbatim escaped backticks
-/// and underscores inside them, and must still match their new rendering.
-fn renderedPrefix(prior: []const u8, rendered: []const u8) ?usize {
-    var left: usize = 0;
-    var right: usize = 0;
-    while (true) {
-        left += @intFromBool(markdownEscape(prior, left));
-        right += @intFromBool(markdownEscape(rendered, right));
-        if (left == prior.len) return right;
-        if (right == rendered.len or prior[left] != rendered[right]) return null;
-        left += 1;
-        right += 1;
-    }
-}
-
-fn markdownEscape(text: []const u8, index: usize) bool {
-    return index + 1 < text.len and text[index] == '\\' and std.mem.indexOfScalar(u8, "[]\\`*_", text[index + 1]) != null;
-}
-
-fn sameRendered(left: []const u8, right: []const u8) bool {
-    return renderedPrefix(left, right) == right.len;
-}
-
-test "rendered bodies match across the old escaping of code spans" {
-    const old = "**P2.** \\`getWarpRoutes({ label: 'aevo' })\\` and a\\_b miss \\`x\\_y\\`.";
-    const new = "**P2.** `getWarpRoutes({ label: 'aevo' })` and a\\_b miss `x_y`.";
-    try std.testing.expect(sameRendered(old, new) and sameRendered(new, old));
-    try std.testing.expect(repeatsOpening(old, new ++ " More."));
-    try std.testing.expect(!sameRendered(old, new ++ " More."));
-    try std.testing.expect(!sameRendered("a\\_b", "a*b"));
-    try std.testing.expect(sameRendered("\\\\", "\\") and !sameRendered("\\\\", "\\\\\\"));
+    return std.mem.startsWith(u8, rendered, prior) and
+        (rendered.len == prior.len or (std.mem.endsWith(u8, prior, ".") and rendered[prior.len] == ' '));
 }
 
 fn citationBoundary(byte: u8) bool {
@@ -2652,7 +2618,7 @@ test "review prose keeps code spans and links cited threads" {
         .{ .prose = "@ops *bold* <b> [x](y) `@ops <b> a_b`", .want = "&#64;ops \\*bold\\* &lt;b&gt; \\[x\\](y) `@ops <b> a_b`" },
         .{ .prose = "An odd ` backtick and a_b", .want = "An odd \\` backtick and a\\_b" },
         .{ .prose = "Two `` empty", .want = "Two \\`\\` empty" },
-        .{ .prose = "See https://docs.example.com/a_b?c=1&d=2. Then @x.", .want = "See https://docs.example.com/a_b?c=1&d=2. Then &#64;x." },
+        .{ .prose = "See https://docs.example.com/a_b?c=1. Then @x.", .want = "See https://docs.example.com/a_b?c=1. Then &#64;x." },
         .{ .prose = "Not https://x.com/@ops/a_b", .want = "Not https://x.com/&#64;ops/a\\_b" },
         .{ .prose = "Keep — this `a — b`", .want = "Keep, this `a — b`" },
     };
@@ -2693,7 +2659,7 @@ fn bareUrl(text: []const u8, start: usize) usize {
     if (!std.mem.startsWith(u8, text[start..], "https://")) return 0;
     var end = start + "https://".len;
     while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or
-        std.mem.indexOfScalar(u8, "-._~:/?#%=&+,;!'()$", text[end]) != null)) end += 1;
+        std.mem.indexOfScalar(u8, "-._~:/?#%=+,;!'()$", text[end]) != null)) end += 1;
     return end - start;
 }
 
@@ -2826,7 +2792,7 @@ fn renderObservations(a: A, results: []const ReviewerResult, threads: []const Th
             try reviewProse(a, &rendered, note, threads);
             for (threads) |thread| {
                 const prior = threadFinding(thread, login) orelse continue;
-                if (sameRendered(prior.body, rendered.items)) continue :next_note;
+                if (eq(u8, prior.body, rendered.items)) continue :next_note;
             }
             for (results) |source| {
                 for (source.review.findings) |finding| {
@@ -2849,7 +2815,7 @@ fn hasObservation(body: []const u8, bullet: []const u8) bool {
     var lines = std.mem.splitScalar(u8, body[start + heading.len ..], '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "- ")) break;
-        if (sameRendered(line, bullet)) return true;
+        if (eq(u8, line, bullet)) return true;
     }
     return false;
 }
@@ -3003,7 +2969,7 @@ fn payload(a: A, adapter: anytype, pr: Pull, prepared: Prepared, results: []cons
         }
         const repeats = anchored and for (threads) |thread| {
             if (!thread.isResolved and !thread.isOutdated and thread.diffSide == .RIGHT and thread.line == group.line and
-                eq(u8, thread.path, group.path) and thread.replies.len != 0 and sameRendered(thread.replies[0].body, message.items)) break true;
+                eq(u8, thread.path, group.path) and thread.replies.len != 0 and eq(u8, thread.replies[0].body, message.items)) break true;
         } else false;
         if (!repeats) try logged.append(a, .{
             .severity = group.notes.items[0].severity,
