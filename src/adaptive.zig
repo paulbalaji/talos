@@ -60,7 +60,7 @@ fn unavailable(err: anyerror) bool {
 
 fn providerFailed(err: anyerror) bool {
     return switch (err) {
-        error.CodexFailed, error.ClaudeFailed, error.KimiFailed, error.ReviewerTimedOut => true,
+        error.CodexFailed, error.ClaudeFailed, error.KimiFailed, error.ReviewerInterruptedBySleep, error.ReviewerTimedOut => true,
         else => false,
     };
 }

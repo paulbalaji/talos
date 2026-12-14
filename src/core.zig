@@ -1328,10 +1328,9 @@ pub fn recordFailure(entry: *Entry, a: A, job: *Job, now: i64, err: anyerror) !v
     // before spending another attempt against the old target.
     if (err == error.TargetChanged) entry.next_scan = 0;
     job.attempts += 1;
-    // GitHub reads fail for as long as the Mac sits in DarkWake without a
-    // network, or GitHub is down. Keep retrying at the longest backoff rather
-    // than failing the job, and with it every stacked child, for good.
-    if (transientGitHubRead(err)) job.attempts = @min(job.attempts, max_attempts - 1);
+    // A Mac in DarkWake can spend hours without a network. Keep retrying
+    // interrupted reads and connections without stranding the whole stack.
+    if (transientGitHubRead(err) or err == error.ReviewerInterruptedBySleep) job.attempts = @min(job.attempts, max_attempts - 1);
     job.next = now + delay(job.attempts);
     if (job.phase == .pending and job.attempts >= max_attempts) job.phase = .failed;
     const code = @errorName(err);
@@ -1341,6 +1340,7 @@ pub fn recordFailure(entry: *Entry, a: A, job: *Job, now: i64, err: anyerror) !v
 
 pub fn transientGitHubRead(err: anyerror) bool {
     return switch (err) {
+        error.GitFetchFailed,
         error.GitHubRateLimited,
         error.GitHubIdentityFailed,
         error.GitHubPullFailed,
@@ -1539,12 +1539,40 @@ fn rereviewScope(a: A, adapter: anytype, pr: Pull, job: Job, merge_base: []const
     if (!record.general or !options.general() or options.all_models) return null;
     if (!eq(u8, record.base.ref, pr.baseRefName) or !eq(u8, record.merge_base, merge_base)) return null;
     if (eq(u8, record.head, pr.headRefOid)) {
-        return if (job.manual_rerun) null else .{ .since = record.head, .changed = &.{} };
+        return if (job.manual_rerun) null else .{ .since = pr.headRefOid, .changed = &.{} };
     }
     if (!@hasDecl(std.meta.Child(@TypeOf(adapter)), "changedLines")) return null;
     const patch = try adapter.changedLines(pr, record.head) orelse return null;
     const changed = try review_sections.changedSpans(a, patch) orelse return null;
-    return .{ .since = record.head, .changed = changed };
+    // The worker outlives the scheduler cycle that owns the previous job.
+    return .{ .since = try a.dupe(u8, record.head), .changed = changed };
+}
+
+test "rereview scope survives release of the scheduler's previous job" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fake = struct {
+        pub fn changedLines(_: *@This(), _: Pull, _: []const u8) !?[]const u8 {
+            return "";
+        }
+    };
+    var adapter: Fake = .{};
+    const pr: Pull = .{ .number = 7, .headRefOid = io.repeat("a", 40), .baseRefOid = io.repeat("b", 40), .baseRefName = "main", .isDraft = false };
+    for ([_][]const u8{ pr.headRefOid, io.repeat("c", 40) }) |previous| {
+        const head = try a.dupe(u8, previous);
+        const job: Job = .{ .number = pr.number, .head = pr.headRefOid, .last_review = .{
+            .head = head,
+            .base = .fromPull(pr),
+            .merge_base = pr.baseRefOid,
+            .notes = &.{},
+            .general = true,
+        } };
+        const scope = (try rereviewScope(a, &adapter, pr, job, pr.baseRefOid, .{})).?;
+        @memset(head, 'x');
+        try t.expectEqualStrings(previous, scope.since);
+    }
 }
 
 // Each new head gets a full rereview, and reviewers can raise fresh nits on
@@ -4905,16 +4933,20 @@ test "a stale review target makes repository discovery due before retry" {
     try t.expectEqual(@as(i64, 490), job.next);
 }
 
-test "a GitHub outage keeps a review retrying instead of failing it" {
+test "network outages keep a review retrying instead of failing it" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var entry: Entry = .{ .repo = .{ .name = "example/review", .login = "reviewer" } };
     var job: Job = .{ .number = 42, .head = io.repeat("a", 40) };
-    for (0..20) |i| try recordFailure(&entry, arena.allocator(), &job, @intCast(i), if (i % 2 == 0) error.GitHubReviewsFailed else error.GitHubIdentityFailed);
+    const outages = [_]anyerror{ error.GitHubReviewsFailed, error.GitHubIdentityFailed, error.GitFetchFailed, error.ReviewerInterruptedBySleep };
+    for (0..20) |i| try recordFailure(&entry, arena.allocator(), &job, @intCast(i), outages[i % outages.len]);
     try t.expectEqual(Phase.pending, job.phase);
     try t.expect(job.schedulable());
     try t.expectEqual(@as(i64, 19 + delay(max_attempts - 1)), job.next);
+    var provider_error = job;
+    try recordFailure(&entry, arena.allocator(), &provider_error, 30, error.KimiFailed);
+    try t.expectEqual(Phase.failed, provider_error.phase);
     try recordFailure(&entry, arena.allocator(), &job, 30, error.InvalidReview);
     try t.expectEqual(Phase.failed, job.phase);
 }

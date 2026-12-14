@@ -286,10 +286,12 @@ pub const Runner = struct {
                 cmd.failure_stdout = .{ .context = &failed, .observe = FailedOutput.capture };
             }
         }
-        const output = cmd.run(invocation.args, invocation.stdin, self.profile.timeout_seconds) catch |err| return switch (err) {
-            error.SubprocessTimeout => error.ReviewerTimedOut,
-            error.CodexRateLimited, error.ClaudeRateLimited, error.KimiRateLimited => err,
-            else => reviewer.failure,
+        const started = io.Timer.clock.now(io.system());
+        const boot = std.Io.Clock.boot.now(io.system());
+        const output = cmd.run(invocation.args, invocation.stdin, self.profile.timeout_seconds) catch |err| {
+            const elapsed = boot.untilNow(io.system(), .boot).nanoseconds;
+            const awake = started.untilNow(io.system(), io.Timer.clock).nanoseconds;
+            return commandFailure(engine, err, elapsed, awake);
         };
         if (report) |capture| capture.* = reviewer.report(cmd.a, output);
         // The gate's rewrite is what a scheduled pass stores.
@@ -298,6 +300,27 @@ pub const Runner = struct {
         return session.finish(self.cmd, reviewer.endedNormally(self.cmd.a, output), raw);
     }
 };
+
+fn commandFailure(comptime engine: core.Engine, err: anyerror, elapsed: i96, awake: i96) anyerror {
+    return switch (err) {
+        error.SubprocessTimeout => error.ReviewerTimedOut,
+        error.CodexRateLimited, error.ClaudeRateLimited, error.KimiRateLimited => err,
+        // A dropped connection across sleep can surface as a generic nonzero
+        // exit. Allow a second of clock skew before treating it as interrupted.
+        error.SubprocessFailed => if (elapsed - awake > std.time.ns_per_s) error.ReviewerInterruptedBySleep else adapter(engine).failure,
+        else => adapter(engine).failure,
+    };
+}
+
+test "sleep only changes how an unsuccessful reviewer exit is retried" {
+    const t = std.testing;
+    const second: i96 = std.time.ns_per_s;
+    try t.expectEqual(error.ReviewerInterruptedBySleep, commandFailure(.kimi, error.SubprocessFailed, 11185 * second, 193 * second));
+    try t.expectEqual(error.KimiFailed, commandFailure(.kimi, error.SubprocessFailed, 193 * second + 1, 193 * second));
+    try t.expectEqual(error.ReviewerTimedOut, commandFailure(.codex, error.SubprocessTimeout, 3600 * second, 900 * second));
+    try t.expectEqual(error.ClaudeRateLimited, commandFailure(.claude, error.ClaudeRateLimited, 3600 * second, second));
+    try t.expectEqual(error.KimiFailed, commandFailure(.kimi, error.SpawnFailed, 3600 * second, second));
+}
 
 test "reviewer envelope decoding preserves strict validation downstream" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -352,7 +352,7 @@ The machine budget defaults to 15 reviewer starts per scheduling window for new 
 
 A recognized GitHub rate limit holds scans and review jobs. A recognized reviewer rate limit holds jobs that use that reviewer. Talos saves these cooldowns across restarts and backs off from 60 seconds up to 16 minutes. During a GitHub cooldown it can hold up to 15 finished analyses for reuse. Reuse requires the same review inputs and fresh checks before publishing.
 
-Job retries back off from 30 seconds, with six attempts per head. Use `queue` to retry. If a POST may have reached GitHub, Talos retries the receipt lookup and leaves the head `uncertain` until it can confirm the result. Run one publisher per repo because GitHub has no cross-machine idempotency key for reviews.
+Job retries start at 30 seconds. Talos keeps retrying GitHub reads and Git fetches, backing off to eight minutes. It does the same when a reviewer exits with a generic error after the Mac slept during its run. Other errors can stop a job at six attempts per head. Use `queue` to retry a failed job. If a POST may have reached GitHub, Talos retries the receipt lookup and leaves the head `uncertain` until it can confirm the result. Run one publisher per repo because GitHub has no cross-machine idempotency key for reviews.
 
 ### Git cache
 
