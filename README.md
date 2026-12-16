@@ -284,6 +284,8 @@ Use `--model MODEL` for the first reviewer, or repeat `--reviewer-model ENGINE=M
 
 Use `--reviewer-effort ENGINE=LEVEL` to change effort. Use `default` to leave effort to the CLI. Codex and Claude accept `low`, `medium`, `high`, `xhigh`, and `max`. Kimi accepts `low`, `high`, and `max`. The chosen model must support the requested settings.
 
+With `--evidence-tools on`, full reviews on the default Codex model use `codex debug models --bundled` to expose the Talos tools directly. This requires a CLI that bundles the model and supports direct tools (tested with 0.178.0). Talos rejects reported `exec` calls. Custom models use their own tool settings and must support calling Talos without an `exec` wrapper.
+
 Talos requests standard serving speed in Codex and disables Claude's fast mode. It selects regular Kimi models and rejects model IDs named as premium speed variants. Use standard-speed routes when defining custom model aliases. [Codex speed](https://learn.chatgpt.com/docs/agent-configuration/speed) · [Claude fast mode](https://code.claude.com/docs/en/fast-mode) · [Kimi models](https://www.kimi.com/code/docs/en/kimi-code/models.html)
 
 Fable receives the review context when Claude consults it. It requires Fable access and can use usage credits. Set `--claude-advisor off` on a repo to disable it. If your Kimi plan lacks K3.1 Pro, select an available model with `--reviewer-model kimi=MODEL`. [Claude advisor](https://code.claude.com/docs/en/advisor) · [Kimi models](https://www.kimi.com/code/docs/en/kimi-code/models.html)
