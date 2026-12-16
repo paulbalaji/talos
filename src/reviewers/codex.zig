@@ -83,6 +83,10 @@ pub fn toolResult(cmd: io.Command, output: []const u8) ![]const u8 {
                 io.eq(u8, item.type, "todo_list") or io.eq(u8, item.type, "error")) continue;
             if (io.eq(u8, item.type, "mcp_tool_call") and io.eq(u8, item.server orelse "", evidence.server_name) and
                 talosTool(item.tool orelse "")) continue;
+            // Codex 0.178 reports exec separately from the MCP calls it wraps.
+            // Distinguish it in attempt telemetry without logging the payload.
+            if (io.eq(u8, item.type, "tool_call") and io.eq(u8, item.tool orelse "", "exec"))
+                return error.UnexpectedReviewerExec;
             return error.UnexpectedReviewerTool;
         }
         for ([_][]const u8{ "thread.started", "turn.started", "turn.completed", "turn.failed", "error" }) |known| {

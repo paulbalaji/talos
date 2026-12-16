@@ -670,11 +670,15 @@ test "tool reviewers may only call Talos tools" {
     ;
     try t.expectEqualStrings("{\"complete\":true}", try codex.toolResult(cmd, codex_ok));
     try t.expect(codex.endedNormally(a, codex_ok));
+    try t.expectError(error.UnexpectedReviewerExec, codex.toolResult(cmd,
+        \\{"type":"item.started","item":{"type":"tool_call","tool":"exec"}}
+    ));
     try t.expect(!codex.endedNormally(a, "{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"error\":{}}\n"));
     try t.expect(!codex.endedNormally(a, "{\"type\":\"turn.started\"}\n"));
     for ([_][]const u8{
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\"}}",
+        "{\"type\":\"item.started\",\"item\":{\"type\":\"tool_call\",\"tool\":\"grep\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"other\",\"tool\":\"grep\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"talos\",\"tool\":\"write_file\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"web_search\"}}",
