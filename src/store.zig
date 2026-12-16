@@ -457,8 +457,14 @@ pub const Store = struct {
         return list.items;
     }
 
-    /// Verdicts on which the shadow gate would have approved, newest first.
-    pub fn wouldApproveVerdicts(self: Store) ![]const telemetry.Verdict {
+    pub const ShadowReview = struct {
+        verdict: telemetry.Verdict,
+        saved: ?core.Result,
+        findings: []const PostedFinding,
+    };
+
+    /// Keep the verdict cursor open so all evidence comes from the same SQLite snapshot.
+    pub fn shadowReviews(self: Store) ![]const ShadowReview {
         const db = try self.connect();
         defer db.close();
         const rows = try db.prepare(
@@ -466,17 +472,27 @@ pub const Store = struct {
             \\OR json_extract(payload,'$.own_pr_would_approve')=1 ORDER BY at DESC, rowid DESC
         );
         defer rows.close();
-        var list: std.ArrayList(telemetry.Verdict) = .empty;
-        while (try rows.step()) try list.append(self.a, io.parse(self.a, telemetry.Verdict, rows.bytes(0)) catch continue);
+        var list: std.ArrayList(ShadowReview) = .empty;
+        next: while (try rows.step()) {
+            const verdict = io.parse(self.a, telemetry.Verdict, rows.bytes(0)) catch continue;
+            // Keep the newest would-approve per head, even after a later hold.
+            for (list.items) |item| {
+                const prior = item.verdict;
+                if (prior.pr == verdict.pr and std.ascii.eqlIgnoreCase(prior.repo, verdict.repo) and io.eq(u8, prior.head, verdict.head)) continue :next;
+            }
+            try list.append(self.a, .{
+                .verdict = verdict,
+                .saved = try readResultRow(db, self.a, verdict.repo, verdict.pr),
+                .findings = try self.postedFindings(db, verdict.repo, verdict.pr, verdict.head),
+            });
+        }
         return list.items;
     }
 
     pub const PostedFinding = struct { severity: @FieldType(core.LoggedFinding, "severity"), path: []const u8, line: u32, body: []const u8 };
 
     /// Findings Talos posted on this head, inline or in the review body.
-    pub fn postedFindings(self: Store, repo: []const u8, pr: u32, head: []const u8) ![]const PostedFinding {
-        const db = try self.connect();
-        defer db.close();
+    fn postedFindings(self: Store, db: sqlite.Db, repo: []const u8, pr: u32, head: []const u8) ![]const PostedFinding {
         const rows = try db.prepare("SELECT severity, path, line, body FROM finding WHERE repo=? AND pr=? AND head=? AND published!='local' ORDER BY id");
         defer rows.close();
         try rows.bind(.{ repo, pr, head });
@@ -496,7 +512,7 @@ pub const Store = struct {
     pub fn threadFindings(self: Store, repo: []const u8, pr: u32) ![]const ThreadFinding {
         const db = try self.connect();
         defer db.close();
-        const rows = try db.prepare("SELECT thread_id, path, line, body FROM finding WHERE repo=? AND pr=? AND thread_id IS NOT NULL ORDER BY id");
+        const rows = try db.prepare("SELECT thread_id, path, line, body FROM finding WHERE repo=? AND pr=? AND published='inline' AND thread_id IS NOT NULL ORDER BY id");
         defer rows.close();
         try rows.bind(.{ repo, pr });
         var list: std.ArrayList(ThreadFinding) = .empty;
@@ -876,7 +892,7 @@ fn recordFindings(db: sqlite.Db, repo: []const u8, number: u32, log: core.Findin
         , .{ thread.id, repo, number, thread.path, thread.body });
         const outcome = thread.outcome orelse continue;
         try db.run(
-            "UPDATE finding SET outcome=?1, outcome_at=?2 WHERE repo=?3 AND pr=?4 AND thread_id=?5 AND outcome IS NOT ?1",
+            "UPDATE finding SET outcome=?1, outcome_at=?2 WHERE repo=?3 AND pr=?4 AND thread_id=?5 AND published='inline' AND outcome IS NOT ?1",
             .{ outcome, now, repo, number, thread.id },
         );
     }
@@ -906,6 +922,7 @@ fn recordVerdict(db: sqlite.Db, a: A, repo: []const u8, number: u32, head: []con
         .complete = detail.coverage.complete,
         .insufficient_causes = detail.coverage.insufficient_causes,
         .evidence_omitted = detail.coverage.evidence_omitted,
+        .folds = detail.coverage.folds,
         .shadow_material_complete = detail.coverage.material_complete,
         .shadow_clean = detail.coverage.shadow_clean,
         .shadow_would_approve = detail.coverage.shadow_would_approve,
@@ -926,6 +943,38 @@ fn confirmExplanation(explanation: *?core.Explanation, followup_id: []const u8, 
     detail.disposition = .posted;
     detail.github_review_id = id;
     return true;
+}
+
+test "only the posted thread root appears in the queue and receives the outcome" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
+    var store = try Store.open(a, root);
+    defer store.dir.close(io.system());
+    const db = try store.connect();
+    defer db.close();
+    const repo = "example/repo";
+    try recordFindings(db, repo, 42, .{ .head = "first", .findings = &.{
+        .{ .severity = .P2, .path = "src/watch.rs", .line = 20, .body = "Posted", .published = .@"inline" },
+    } }, 1);
+    var thread: core.ThreadOutcome = .{ .id = "PRRT_open", .path = "src/watch.rs", .body = "Posted", .outcome = null };
+    try recordFindings(db, repo, 42, .{ .head = "second", .threads = &.{thread}, .findings = &.{
+        .{ .severity = .P2, .path = "src/watch.rs", .line = 21, .body = "Folded", .published = .local, .thread_id = thread.id },
+    } }, 2);
+    thread.outcome = "fixed";
+    try recordFindings(db, repo, 42, .{ .threads = &.{thread} }, 3);
+    const roots = try store.threadFindings(repo, 42);
+    try t.expectEqual(@as(usize, 1), roots.len);
+    try t.expectEqualStrings("Posted", roots[0].body);
+    const rows = try db.prepare("SELECT outcome FROM finding ORDER BY id");
+    defer rows.close();
+    try t.expect(try rows.step());
+    try t.expectEqualStrings("fixed", rows.bytes(0));
+    try t.expect(try rows.step());
+    try t.expect(rows.isNull(0));
 }
 
 test "results preserve legacy reads and bound same-head history by review identity" {
@@ -1070,6 +1119,7 @@ test "publication intent verdict and job update commit together and surviving in
             .publication = .pending,
         },
     };
+    candidate.explanation.?.coverage.folds = .{ .declined_overlap = 1 };
     jobs[0].phase = .uncertain;
     jobs[0].event = .APPROVE;
     try db.setPaused(repo, true);
@@ -1116,6 +1166,7 @@ test "publication intent verdict and job update commit together and surviving in
     try t.expectEqual(@as(usize, 1), verdicts.len);
     try t.expectEqual(.verified, verdicts[0].publication);
     try t.expectEqualStrings("Title at original review", verdicts[0].title);
+    try t.expectEqual(@as(usize, 1), verdicts[0].folds.?.declined_overlap);
     try t.expectEqual(@as(?u64, 123), verdicts[0].github_review_id);
     try t.expectEqual(.posted, verdicts[0].disposition);
 }

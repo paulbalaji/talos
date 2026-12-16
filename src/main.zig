@@ -2639,7 +2639,7 @@ const Main = struct {
                 error.NoChecks => .{ .status = .conflict, .message = "No checks reported yet." },
                 error.NoAuthorReply => .{ .status = .conflict, .message = "This thread has no open author reply to decide on." },
                 error.BadShadowCheckRequest => .{ .status = .bad_request, .message = "Pick a listed item and mark it right or wrong. Notes are limited to 500 characters." },
-                error.NotAShadowCandidate => .{ .status = .conflict, .message = "This item is no longer listed." },
+                error.NotAShadowCandidate => .{ .status = .conflict, .message = "This item changed or is no longer listed. Refresh before checking it." },
                 else => return err,
             };
             return .{ .status = failure.status, .body = try io.json(a, .{ .@"error" = failure.message }) };
@@ -4234,12 +4234,12 @@ test "shadow candidates import from the CLI and shadow checks never reach GitHub
     try t.expectError(error.InvalidShadowCandidates, app.dispatch(&.{ "shadow-candidates", "import", try std.fs.path.join(a, &.{ path, "broken.json" }) }));
     try t.expectError(error.Usage, app.dispatch(&.{ "shadow-candidates", "export", file }));
 
-    const Listed = struct { checked: usize, items: []const struct { source: shadow_check.Source, candidate: struct { title: []const u8 } } };
+    const Listed = struct { checked: usize, items: []const struct { evidence: []const u8, candidate: struct { title: []const u8 } } };
     var listed = try io.parse(a, Listed, try app.dashboardRequest(.{ .route = .shadow_checks, .query = "", .body = "" }));
     try t.expectEqual(@as(usize, 1), listed.items.len);
     try t.expectEqualStrings("Retry the cursor", listed.items[0].candidate.title);
     for ([_][]const u8{ "right", "wrong" }) |verdict| {
-        const body = try io.json(a, .{ .repo = "example/repo", .number = 42, .head = head, .source = "replay", .build = build, .verdict = verdict, .note = "checked the caller" });
+        const body = try io.json(a, .{ .evidence = listed.items[0].evidence, .verdict = verdict, .note = "checked the caller" });
         _ = try app.dashboardRequest(.{ .route = .shadow_check, .query = "", .body = body });
     }
     listed = try io.parse(a, Listed, try app.dashboardRequest(.{ .route = .shadow_checks, .query = "", .body = "" }));

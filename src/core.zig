@@ -740,6 +740,12 @@ pub const CoveragePlan = struct {
     open_human_threads: usize,
     missing_changed_files: usize,
 };
+pub const FoldCounts = struct {
+    open_repeat: usize = 0,
+    declined_overlap: usize = 0,
+    resolved_hold: usize = 0,
+};
+
 const Coverage = struct {
     complete: bool,
     snapshot_limited: bool,
@@ -755,6 +761,8 @@ const Coverage = struct {
     // into an open thread, or held against a resolved one. They stay local, and
     // the finding log keeps them with that thread.
     folded_into_answered: usize = 0,
+    // Older saved reviews only recorded the combined total.
+    folds: ?FoldCounts = null,
     reviewers: []const ReviewerCoverage,
     unassessed_thread: ?UnassessedThread = null,
     coverage_plan: ?CoveragePlan = null,
@@ -2212,7 +2220,9 @@ fn declinedThread(results: []const ReviewerResult, previous: ?ReviewRecord, thre
     return assessed != .fixed;
 }
 
-fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding, results: []const ReviewerResult, previous: ?ReviewRecord) !?[]const u8 {
+const OpenRepeat = struct { id: []const u8, declined_overlap: bool = false };
+
+fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: []const u8, finding: Finding, results: []const ReviewerResult, previous: ?ReviewRecord) !?OpenRepeat {
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(a);
     for (threads) |thread| {
@@ -2222,10 +2232,11 @@ fn repeatedOpenThread(a: A, threads: []const Thread, login: []const u8, author: 
         const prior = try currentRendering(a, found.body, threads);
         if (rendered.items.len == 0) try reviewProse(a, &rendered, finding.body, threads);
         const cited = citesPrior(finding.body, thread);
-        if (rendered.items.len > prior.len and repeatsOpening(prior, rendered.items) and cited) return thread.id;
+        if (rendered.items.len > prior.len and repeatsOpening(prior, rendered.items) and cited) return .{ .id = thread.id };
         if (Discussion.authorReply(thread, author, true) == null) continue;
-        if (repeat_review.paraphrase(prior, rendered.items) or
-            (!cited and declinedThread(results, previous, thread) and repeat_review.overlaps(prior, rendered.items))) return thread.id;
+        if (repeat_review.paraphrase(prior, rendered.items)) return .{ .id = thread.id };
+        if (!cited and declinedThread(results, previous, thread) and repeat_review.overlaps(prior, rendered.items))
+            return .{ .id = thread.id, .declined_overlap = true };
     }
     return null;
 }
@@ -2234,6 +2245,7 @@ const Reconciled = struct {
     results: []const ReviewerResult,
     // Findings taken out of publication because they repeat an answered thread.
     folded: []const LoggedFinding = &.{},
+    counts: FoldCounts = .{},
 };
 
 fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const Thread, results: []const ReviewerResult, previous: ?ReviewRecord) !Reconciled {
@@ -2241,6 +2253,7 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
     if (author.login.len == 0 or threads.len == 0) return .{ .results = results };
     var reconciled: ?[]ReviewerResult = null;
     var folded: std.ArrayList(LoggedFinding) = .empty;
+    var counts: FoldCounts = .{};
     const held_gap = "A finding overlaps an answered, resolved thread at a current anchor and needs evidence the reply did not address.";
     for (results, 0..) |result, result_index| {
         var findings: std.ArrayList(Finding) = .empty;
@@ -2249,8 +2262,8 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
         var changed = false;
         for (result.review.findings, 0..) |finding, index| {
             const held_id = try needsAnswerEvidence(a, threads, login, author.login, finding);
-            const open_id = if (held_id != null) null else try repeatedOpenThread(a, threads, login, author.login, finding, results, previous);
-            const answered_id = held_id orelse open_id orelse {
+            const repeat = if (held_id != null) null else try repeatedOpenThread(a, threads, login, author.login, finding, results, previous);
+            const answered_id = held_id orelse if (repeat) |match| match.id else {
                 if (changed) try findings.append(a, finding);
                 continue;
             };
@@ -2265,16 +2278,24 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
             const body = message.items[0..safePrefix(message.items, finding_body_limit)];
             for (folded.items) |known| {
                 if (known.line == finding.line and eq(u8, known.path, finding.path) and eq(u8, known.body, body)) break;
-            } else try folded.append(a, .{
-                .severity = finding.severity,
-                .path = finding.path,
-                .line = finding.line,
-                .body = body,
-                .published = .local,
-                .thread_id = answered_id,
-            });
+            } else {
+                if (held_id != null) {
+                    counts.resolved_hold += 1;
+                } else if (repeat.?.declined_overlap) {
+                    counts.declined_overlap += 1;
+                } else counts.open_repeat += 1;
+                try folded.append(a, .{
+                    .severity = finding.severity,
+                    .path = finding.path,
+                    .line = finding.line,
+                    .body = body,
+                    .published = .local,
+                    .thread_id = answered_id,
+                });
+            }
             held = held or held_id != null;
-            if (open_id) |id| {
+            if (repeat) |match| {
+                const id = match.id;
                 if (open.items.len == 0) try open.appendSlice(a, result.review.existing_open_findings);
                 for (open.items) |known| {
                     if (eq(u8, known, id)) break;
@@ -2293,7 +2314,7 @@ fn reconcileRepliedFindings(a: A, login: []const u8, pr: Pull, threads: []const 
             }
         }
     }
-    return .{ .results = reconciled orelse results, .folded = folded.items };
+    return .{ .results = reconciled orelse results, .folded = folded.items, .counts = counts };
 }
 
 // assessors: the results before findings were folded into answered threads,
@@ -5285,6 +5306,7 @@ pub fn finish(a: A, adapter: anytype, repo: Repo, job: *Job, input: Prepared, ca
         !prepared.dry and repo.approvals and own_pr and latest.author != null;
     coverage.approval_lost_to_nonblocking = coverage.shadow_would_approve and evaluated.nonblocking_only;
     coverage.folded_into_answered = reconciled.folded.len;
+    coverage.folds = reconciled.counts;
     reviewed.event = result.event;
     const token = try marker(a, repo, reviewed);
     const enabled = !prepared.dry and if (result.event == .APPROVE)
@@ -5544,6 +5566,9 @@ fn replayFold(a: A, case: FoldReplayCase, resolved: bool, arm: FoldArm) !FoldOut
     for (case.priors) |prior| {
         if (eq(u8, prior.id, thread_id)) break;
     } else return error.TestUnexpectedResult;
+    const counts = reconciled.counts;
+    try std.testing.expectEqual(@as(usize, 1), counts.open_repeat + counts.declined_overlap + counts.resolved_hold);
+    try std.testing.expectEqual(@as(usize, @intFromBool(resolved)), counts.resolved_hold);
     return if (resolved) .hold else .fold;
 }
 

@@ -7,7 +7,6 @@ const std = @import("std");
 const core = @import("core.zig");
 const io = @import("io.zig");
 const store = @import("store.zig");
-const telemetry = @import("telemetry.zig");
 const review_queue = @import("review_queue.zig");
 const A = io.A;
 const eqi = std.ascii.eqlIgnoreCase;
@@ -20,7 +19,6 @@ const max_note_bytes = 2000;
 
 pub const Source = enum { live, replay };
 pub const Gap = struct { engine: core.Engine, blocking: []const []const u8, nonblocking: []const []const u8 };
-pub const Finding = struct { severity: @FieldType(core.LoggedFinding, "severity"), path: []const u8, line: u32, body: []const u8 };
 pub const Delivery = struct { path: []const u8, state: enum { whole, partial, unseen } };
 
 /// One would-approve, in the shape `talos shadow-candidates import` reads.
@@ -43,7 +41,7 @@ pub const Candidate = struct {
     shadow_would_approve: bool,
     own_pr_would_approve: bool,
     gaps: []const Gap,
-    findings: []const Finding,
+    findings: []const store.Store.PostedFinding,
     delivery: []const Delivery,
     note: ?[]const u8 = null,
 };
@@ -59,6 +57,19 @@ pub const Item = struct {
     gaps_stored: bool = true,
     candidate: Candidate,
     check: ?Check = null,
+    evidence: []const u8 = "",
+
+    // Title changes and missing author lookups do not change a verdict.
+    fn fingerprint(self: Item, a: A) ![]const u8 {
+        var candidate = self.candidate;
+        candidate.title = "";
+        candidate.author = "";
+        const bytes = try io.json(a, .{ .source = self.source, .at = self.at, .gaps_stored = self.gaps_stored, .candidate = candidate });
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        return io.fmt(a, "{x}", .{&digest});
+    }
 };
 
 pub const Snapshot = struct { at: i64, goal: usize, checked: usize, right: usize, wrong: usize, items: []const Item };
@@ -150,16 +161,16 @@ pub fn importFile(a: A, db: store.Store, path: []const u8, now: i64) !Parsed {
     return parsed;
 }
 
-const Shown = struct { source: Source, candidate: struct { build: []const u8 } };
-const Counted = struct { key: Key, check: Check };
+const Counted = struct { key: Key, evidence: []const u8, check: Check };
 
 /// The latest check per item, from every shadow check ever recorded.
 fn latestChecks(a: A, db: store.Store) ![]const Counted {
     var latest: std.ArrayList(Counted) = .empty;
     for (try db.shadowChecks()) |row| {
-        const shown = std.json.parseFromSliceLeaky(Shown, a, row.shown, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+        const shown = io.parse(a, Item, row.shown) catch continue;
         const next: Counted = .{
-            .key = .{ .source = shown.source, .repo = row.repo, .number = row.pr, .head = row.head, .build = shown.candidate.build },
+            .key = Key.of(shown.source, shown.candidate),
+            .evidence = try shown.fingerprint(a),
             .check = .{ .right = row.right, .note = row.note, .at = row.at },
         };
         for (latest.items) |*seen| {
@@ -182,16 +193,11 @@ fn savedExplanation(saved: core.Result, head: []const u8, at: i64) ?core.Explana
     return null;
 }
 
-/// The newest would-approve verdict per head, whatever later verdicts on the
-/// same head said: each one is a call the gate would have made.
-fn liveItems(a: A, db: store.Store, state: store.State, verdicts: []const telemetry.Verdict) ![]const Item {
+fn liveItems(a: A, state: store.State, reviews: []const store.Store.ShadowReview) ![]const Item {
     var items: std.ArrayList(Item) = .empty;
-    for (verdicts) |verdict| {
-        const listed = for (items.items) |item| {
-            if (item.candidate.number == verdict.pr and eqi(item.candidate.repo, verdict.repo) and std.mem.eql(u8, item.candidate.head, verdict.head)) break true;
-        } else false;
-        if (listed) continue;
-        const detail = if (try db.loadResult(verdict.repo, verdict.pr)) |saved| savedExplanation(saved, verdict.head, verdict.at) else null;
+    for (reviews) |review| {
+        const verdict = review.verdict;
+        const detail = if (review.saved) |saved| savedExplanation(saved, verdict.head, verdict.at) else null;
         var gaps: []const Gap = &.{};
         if (detail) |found| {
             const split = try a.alloc(Gap, found.coverage.reviewers.len);
@@ -209,9 +215,6 @@ fn liveItems(a: A, db: store.Store, state: store.State, verdicts: []const teleme
             // Only the configured account's own PRs can set this flag.
             if (author.len == 0 and verdict.own_pr_would_approve) author = entry.repo.login;
         }
-        const posted = try db.postedFindings(verdict.repo, verdict.pr, verdict.head);
-        const findings = try a.alloc(Finding, posted.len);
-        for (findings, posted) |*finding, row| finding.* = .{ .severity = row.severity, .path = row.path, .line = row.line, .body = row.body };
         try items.append(a, .{
             .source = .live,
             .at = verdict.at,
@@ -232,7 +235,7 @@ fn liveItems(a: A, db: store.Store, state: store.State, verdicts: []const teleme
                 .shadow_would_approve = verdict.shadow_would_approve,
                 .own_pr_would_approve = verdict.own_pr_would_approve,
                 .gaps = gaps,
-                .findings = findings,
+                .findings = review.findings,
                 .delivery = &.{},
             },
         });
@@ -252,7 +255,7 @@ fn order(_: void, left: Item, right: Item) bool {
 }
 
 pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
-    const live = try liveItems(a, db, try db.load(), try db.wouldApproveVerdicts());
+    const live = try liveItems(a, try db.load(), try db.shadowReviews());
     var items: std.ArrayList(Item) = .empty;
     try items.appendSlice(a, live);
     // Import was strict. A payload written by another build is read leniently
@@ -262,37 +265,35 @@ pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
         try items.append(a, .{ .source = .replay, .at = 0, .candidate = candidate });
     }
     const checks = try latestChecks(a, db);
+    for (items.items) |*item| item.evidence = try item.fingerprint(a);
+    var checked: usize = 0;
     var right: usize = 0;
-    for (checks) |counted| {
+    // Retain historical checks when the verdict ages out, but a replacement
+    // under the same key needs a new check if the evidence changed.
+    count: for (checks) |counted| {
+        for (items.items) |*item| {
+            if (!counted.key.eql(.of(item.source, item.candidate))) continue;
+            if (!std.mem.eql(u8, counted.evidence, item.evidence)) continue :count;
+            item.check = counted.check;
+            break;
+        }
+        checked += 1;
         if (counted.check.right) right += 1;
     }
-    for (items.items) |*item| {
-        for (checks) |counted| {
-            if (counted.key.eql(.of(item.source, item.candidate))) item.check = counted.check;
-        }
-    }
     std.mem.sort(Item, items.items, {}, order);
-    return .{ .at = now, .goal = goal, .checked = checks.len, .right = right, .wrong = checks.len - right, .items = items.items };
+    return .{ .at = now, .goal = goal, .checked = checked, .right = right, .wrong = checked - right, .items = items.items };
 }
 
 /// A dashboard request to mark one listed would-approve right or wrong.
 pub const Request = struct {
-    repo: []const u8,
-    number: u32,
-    head: []const u8,
-    source: Source,
-    // The replay's build. Empty for a live verdict.
-    build: []const u8 = "",
+    evidence: []const u8,
     verdict: enum { right, wrong },
     note: ?[]const u8 = null,
 
     pub fn parse(a: A, body: []const u8) !Request {
         const input = std.json.parseFromSliceLeaky(Request, a, body, .{ .duplicate_field_behavior = .@"error", .allocate = .alloc_always }) catch
             return error.BadShadowCheckRequest;
-        if (!core.validRepoName(input.repo) or input.number == 0 or input.number > std.math.maxInt(i32) or !core.validOid(input.head))
-            return error.BadShadowCheckRequest;
-        if ((input.source == .replay) != core.validOid(input.build)) return error.BadShadowCheckRequest;
-        if (input.source == .live and input.build.len != 0) return error.BadShadowCheckRequest;
+        if (input.evidence.len != 64) return error.BadShadowCheckRequest;
         if (input.note) |note| if (note.len > max_note_bytes) return error.BadShadowCheckRequest;
         return input;
     }
@@ -301,9 +302,8 @@ pub const Request = struct {
 /// Record a person's check on a listed item, with the item as shown. Takes no
 /// GitHub client: a shadow check is local only.
 pub fn record(a: A, db: store.Store, input: Request, now: i64) !Item {
-    const wanted: Key = .{ .source = input.source, .repo = input.repo, .number = input.number, .head = input.head, .build = input.build };
     var item = for ((try snapshot(a, db, now)).items) |item| {
-        if (Key.of(item.source, item.candidate).eql(wanted)) break item;
+        if (std.mem.eql(u8, item.evidence, input.evidence)) break item;
     } else return error.NotAShadowCandidate;
     item.check = null;
     const trimmed = if (input.note) |note| std.mem.trim(u8, note, " \t\r\n") else "";
@@ -518,9 +518,17 @@ test "shadow checks store the item shown, count toward 30, and stay out of the q
     _ = try fixture.import(try io.fmt(a, "[{s},{s}]", .{ try candidateJson(a, build_a, "Retry the cursor"), try candidateJson(a, build_b, "Retry the cursor") }));
     try t.expectEqual(@as(usize, 3), (try fixture.snap()).items.len);
 
-    const live_body = "{\"repo\":\"example/repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"live\",\"verdict\":\"wrong\",\"note\":\"  Missed the caller.  \"}";
-    const replay_a = "{\"repo\":\"Example/Repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"replay\",\"build\":\"" ++ build_a ++ "\",\"verdict\":\"right\"}";
-    const replay_b = "{\"repo\":\"example/repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"replay\",\"build\":\"" ++ build_b ++ "\",\"verdict\":\"right\"}";
+    var live_body: []const u8 = "";
+    var replay_a: []const u8 = "";
+    var replay_b: []const u8 = "";
+    for ((try fixture.snap()).items) |item| {
+        if (item.source == .live) {
+            live_body = try io.json(a, .{ .evidence = item.evidence, .verdict = "wrong", .note = "  Missed the caller.  " });
+        } else {
+            const body = try io.json(a, .{ .evidence = item.evidence, .verdict = "right" });
+            if (std.mem.eql(u8, item.candidate.build, build_a)) replay_a = body else replay_b = body;
+        }
+    }
     const shown = try fixture.check(live_body, epoch + 600);
     try t.expectEqual(.live, shown.source);
     _ = try fixture.check(replay_a, epoch + 601);
@@ -556,15 +564,24 @@ test "shadow checks store the item shown, count toward 30, and stay out of the q
     try t.expectEqual(@as(usize, 3), snap.checked);
     for (snap.items) |item| try t.expect(item.check.?.right);
 
-    // Unlisted items and malformed requests are refused.
-    const unknown = "{\"repo\":\"example/repo\",\"number\":43,\"head\":\"" ++ head_a ++ "\",\"source\":\"live\",\"verdict\":\"right\"}";
-    try t.expectError(error.NotAShadowCandidate, fixture.check(unknown, epoch + 900));
+    // A stale page cannot label a replacement replay or a new verdict on the same head.
+    const changed = try std.mem.replaceOwned(u8, a, try candidateJson(a, build_a, "Retitled"), "Name the bound.", "Handle the error.");
+    _ = try fixture.import(try io.fmt(a, "[{s}]", .{changed}));
+    try fixture.save(42, head_a, wouldApprove(epoch + 800, true, false), &.{});
+    snap = try fixture.snap();
+    try t.expectEqual(@as(usize, 1), snap.checked);
+    try t.expectEqual(@as(usize, 1), snap.right);
+    try t.expectEqual(@as(usize, 0), snap.wrong);
+    for (snap.items) |item| try t.expectEqual(std.mem.eql(u8, item.candidate.build, build_b), item.check != null);
+    try t.expectError(error.NotAShadowCandidate, fixture.check(replay_a, epoch + 900));
+    try t.expectError(error.NotAShadowCandidate, fixture.check(live_body, epoch + 900));
+
+    const prefix = "{\"evidence\":\"" ++ io.repeat("a", 64) ++ "\",";
     for ([_][]const u8{
-        "{\"repo\":\"example/repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"replay\",\"verdict\":\"right\"}",
-        "{\"repo\":\"example/repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"live\",\"build\":\"" ++ build_a ++ "\",\"verdict\":\"right\"}",
-        "{\"repo\":\"example/repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"live\",\"verdict\":\"approve\"}",
-        "{\"repo\":\"example/repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"live\",\"verdict\":\"right\",\"post\":true}",
-        "{\"repo\":\"example/repo\",\"number\":42,\"head\":\"" ++ head_a ++ "\",\"source\":\"live\",\"verdict\":\"right\",\"note\":\"" ++ io.repeat("x", 2001) ++ "\"}",
+        "{\"verdict\":\"right\"}",
+        prefix ++ "\"verdict\":\"approve\"}",
+        prefix ++ "\"verdict\":\"right\",\"post\":true}",
+        prefix ++ "\"verdict\":\"right\",\"note\":\"" ++ io.repeat("x", 2001) ++ "\"}",
     }) |body| try t.expectError(error.BadShadowCheckRequest, Request.parse(a, body));
 
     // Queue reads skip shadow checks, and a queue decision on the same head is still allowed.

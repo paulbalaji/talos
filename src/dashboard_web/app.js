@@ -1159,8 +1159,7 @@ async function loadHumanThreads(item) {
 }
 
 function shadowKey(item) {
-  const pull = item.candidate;
-  return `${item.source}:${keyOf(pull.repo, pull.number)}@${pull.head}:${pull.build}`;
+  return item.evidence;
 }
 
 // Keep the selection across refreshes, like the held list.
@@ -1261,10 +1260,7 @@ async function recordShadowCheck(item, verdict) {
     const result = await request("/api/shadow-check", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Talos-Request": "1" },
-      body: JSON.stringify({
-        repo: pull.repo, number: pull.number, head: pull.head, source: item.source,
-        ...(item.source === "replay" ? { build: pull.build } : {}), verdict, ...(text ? { note: text } : {}),
-      }),
+      body: JSON.stringify({ evidence: item.evidence, verdict, ...(text ? { note: text } : {}) }),
     });
     note(byId("human-message"), `#${pull.number}: ${result.message}`);
     shadowNotes.delete(key);

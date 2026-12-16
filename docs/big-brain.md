@@ -1,6 +1,6 @@
 # Big Brain: repo memory for Talos
 
-Status: slice 1 deployed (December 2026), collecting data. Progress is on #111. Live tracking is in the [#111](https://github.com/paulbalaji/talos/issues/111).
+Slice 1 deployed in December 2026 and is collecting data. Follow [#111](https://github.com/paulbalaji/talos/issues/111) for rollout updates.
 
 Big Brain lets Talos remember what happened to its past findings, so it stops raising points that were already answered and starts a review of a file knowing that file's history.
 
@@ -48,6 +48,20 @@ GitHub is the only lasting record of findings and what happened to them.
 **Slice 3: prompt injection behind a backtest.**
 - At send time, in leftover space only, capped at 4 KiB and 8 entries. Never displaces source.
 - 3-arm backtest (control, control rerun for noise, knowledge). Ship gate: zero verified material findings lost, repeats down at least 50%, input tokens up at most 10%.
+
+## Measuring local findings
+
+A local finding with a thread ID can be a resolved-thread hold or a repeat of an open thread. Only the original inline finding receives the thread outcome and supplies the queue's comment text.
+
+Use `review_verdict.payload.folds` to count unique findings per verdict. Exclude verdicts without this field from the breakdown. Earlier reviews only recorded the combined total in saved coverage.
+
+| Field | What matched |
+|---|---|
+| `open_repeat` | An existing opening or paraphrase rule for an open thread |
+| `declined_overlap` | The slice 1 overlap rule for an accepted decline |
+| `resolved_hold` | A resolved thread requiring fresh evidence |
+
+These counts describe which rule matched first. They do not establish how many comments would otherwise have posted.
 
 ## Rules that hold in every slice
 

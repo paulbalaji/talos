@@ -74,6 +74,7 @@ pub const Verdict = struct {
     complete: bool,
     insufficient_causes: []const core.InsufficientCause = &.{},
     evidence_omitted: core.EvidenceOmissions = .{},
+    folds: ?core.FoldCounts = null,
     // Shadow material gate. The gap texts stay on the saved explanation.
     shadow_material_complete: bool = false,
     shadow_clean: bool = false,
