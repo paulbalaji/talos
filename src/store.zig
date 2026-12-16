@@ -396,9 +396,7 @@ pub const Store = struct {
     }
 
     /// Record a shadow check. A later check on the same item replaces this one.
-    pub fn recordShadowCheck(self: Store, check: ShadowCheck) !void {
-        const db = try self.connect();
-        defer db.close();
+    pub fn recordShadowCheck(db: sqlite.Db, check: ShadowCheck) !void {
         try db.run(
             \\INSERT INTO human_decision(repo,pr,head,kind,decision,status,detail,build,shown,at,updated_at)
             \\VALUES (?,?,?,'shadow_check',?,'recorded',?,?,?,?,?)
@@ -409,6 +407,10 @@ pub const Store = struct {
     pub fn shadowChecks(self: Store) ![]const ShadowCheck {
         const db = try self.connect();
         defer db.close();
+        return self.readShadowChecks(db);
+    }
+
+    fn readShadowChecks(self: Store, db: sqlite.Db) ![]const ShadowCheck {
         const rows = try db.prepare("SELECT id,repo,pr,head,decision,detail,build,shown,at FROM human_decision WHERE kind='shadow_check' ORDER BY id");
         defer rows.close();
         var list: std.ArrayList(ShadowCheck) = .empty;
@@ -447,9 +449,7 @@ pub const Store = struct {
     }
 
     /// Imported candidate payloads, newest import first.
-    pub fn shadowCandidates(self: Store) ![]const []const u8 {
-        const db = try self.connect();
-        defer db.close();
+    fn shadowCandidates(self: Store, db: sqlite.Db) ![]const []const u8 {
         const rows = try db.prepare("SELECT payload FROM shadow_candidate ORDER BY imported_at DESC, repo, pr, head, build");
         defer rows.close();
         var list: std.ArrayList([]const u8) = .empty;
@@ -463,10 +463,23 @@ pub const Store = struct {
         findings: []const PostedFinding,
     };
 
-    /// Keep the verdict cursor open so all evidence comes from the same SQLite snapshot.
-    pub fn shadowReviews(self: Store) ![]const ShadowReview {
-        const db = try self.connect();
-        defer db.close();
+    pub const ShadowData = struct {
+        state: State,
+        reviews: []const ShadowReview,
+        candidates: []const []const u8,
+        checks: []const ShadowCheck,
+    };
+
+    pub fn shadowData(self: Store, db: sqlite.Db) !ShadowData {
+        return .{
+            .state = try loadState(db, self.a),
+            .reviews = try self.shadowReviews(db),
+            .candidates = try self.shadowCandidates(db),
+            .checks = try self.readShadowChecks(db),
+        };
+    }
+
+    fn shadowReviews(self: Store, db: sqlite.Db) ![]const ShadowReview {
         const rows = try db.prepare(
             \\SELECT payload FROM review_verdict WHERE json_extract(payload,'$.shadow_would_approve')=1
             \\OR json_extract(payload,'$.own_pr_would_approve')=1 ORDER BY at DESC, rowid DESC

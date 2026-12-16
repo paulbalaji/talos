@@ -7,6 +7,7 @@ const std = @import("std");
 const core = @import("core.zig");
 const io = @import("io.zig");
 const store = @import("store.zig");
+const sqlite = @import("sqlite.zig");
 const review_queue = @import("review_queue.zig");
 const A = io.A;
 const eqi = std.ascii.eqlIgnoreCase;
@@ -161,23 +162,29 @@ pub fn importFile(a: A, db: store.Store, path: []const u8, now: i64) !Parsed {
     return parsed;
 }
 
-const Counted = struct { key: Key, evidence: []const u8, check: Check };
+const Counted = struct { key: Key, shown: []const u8, evidence: []const u8, check: Check };
 
 /// The latest check per item, from every shadow check ever recorded.
-fn latestChecks(a: A, db: store.Store) ![]const Counted {
+fn latestChecks(a: A, rows: []const store.ShadowCheck) ![]const Counted {
     var latest: std.ArrayList(Counted) = .empty;
-    for (try db.shadowChecks()) |row| {
-        const shown = io.parse(a, Item, row.shown) catch continue;
-        const next: Counted = .{
-            .key = Key.of(shown.source, shown.candidate),
-            .evidence = try shown.fingerprint(a),
+    const Shown = struct { source: Source, candidate: struct { build: []const u8 }, evidence: ?[]const u8 = null };
+    var remaining = rows.len;
+    next: while (remaining != 0) {
+        remaining -= 1;
+        const row = rows[remaining];
+        const shown = io.parse(a, Shown, row.shown) catch continue;
+        const key: Key = .{ .source = shown.source, .repo = row.repo, .number = row.pr, .head = row.head, .build = shown.candidate.build };
+        for (latest.items) |seen| {
+            if (seen.key.eql(key)) continue :next;
+        }
+        // Only checks saved before evidence IDs need the full item again.
+        const evidence = shown.evidence orelse try (io.parse(a, Item, row.shown) catch continue).fingerprint(a);
+        try latest.append(a, .{
+            .key = key,
+            .shown = row.shown,
+            .evidence = evidence,
             .check = .{ .right = row.right, .note = row.note, .at = row.at },
-        };
-        for (latest.items) |*seen| {
-            if (!seen.key.eql(next.key)) continue;
-            seen.* = next;
-            break;
-        } else try latest.append(a, next);
+        });
     }
     return latest.items;
 }
@@ -255,16 +262,26 @@ fn order(_: void, left: Item, right: Item) bool {
 }
 
 pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
-    const live = try liveItems(a, try db.load(), try db.shadowReviews());
+    const conn = try sqlite.Db.open(a, db.dir);
+    defer conn.close();
+    try conn.beginRead();
+    errdefer conn.rollback();
+    const data = try db.shadowData(conn);
+    try conn.commit();
+    return assemble(a, data, now);
+}
+
+fn assemble(a: A, data: store.Store.ShadowData, now: i64) !Snapshot {
+    const live = try liveItems(a, data.state, data.reviews);
     var items: std.ArrayList(Item) = .empty;
     try items.appendSlice(a, live);
     // Import was strict. A payload written by another build is read leniently
     // or skipped, so one row never takes the list down.
-    for (try db.shadowCandidates()) |payload| {
+    for (data.candidates) |payload| {
         const candidate = io.parse(a, Candidate, payload) catch continue;
         try items.append(a, .{ .source = .replay, .at = 0, .candidate = candidate });
     }
-    const checks = try latestChecks(a, db);
+    const checks = try latestChecks(a, data.checks);
     for (items.items) |*item| item.evidence = try item.fingerprint(a);
     var checked: usize = 0;
     var right: usize = 0;
@@ -273,6 +290,17 @@ pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
     count: for (checks) |counted| {
         for (items.items) |*item| {
             if (!counted.key.eql(.of(item.source, item.candidate))) continue;
+            // Saved review history is bounded. Recover only the missing
+            // explanation from the same verdict, never its later findings.
+            if (item.source == .live and !item.gaps_stored) {
+                const prior = io.parse(a, Item, counted.shown) catch continue :count;
+                if (prior.at == item.at and prior.gaps_stored) {
+                    item.candidate.gaps = prior.candidate.gaps;
+                    item.candidate.blockers = prior.candidate.blockers;
+                    item.gaps_stored = true;
+                    item.evidence = try item.fingerprint(a);
+                }
+            }
             if (!std.mem.eql(u8, counted.evidence, item.evidence)) continue :count;
             item.check = counted.check;
             break;
@@ -302,12 +330,18 @@ pub const Request = struct {
 /// Record a person's check on a listed item, with the item as shown. Takes no
 /// GitHub client: a shadow check is local only.
 pub fn record(a: A, db: store.Store, input: Request, now: i64) !Item {
-    var item = for ((try snapshot(a, db, now)).items) |item| {
+    // An import or a fresh verdict must not replace the item between
+    // checking its evidence and saving the decision.
+    const conn = try sqlite.Db.open(a, db.dir);
+    defer conn.close();
+    try conn.beginWrite();
+    errdefer conn.rollback();
+    var item = for ((try assemble(a, try db.shadowData(conn), now)).items) |item| {
         if (std.mem.eql(u8, item.evidence, input.evidence)) break item;
     } else return error.NotAShadowCandidate;
     item.check = null;
     const trimmed = if (input.note) |note| std.mem.trim(u8, note, " \t\r\n") else "";
-    try db.recordShadowCheck(.{
+    try store.Store.recordShadowCheck(conn, .{
         .repo = item.candidate.repo,
         .pr = item.candidate.number,
         .head = item.candidate.head,
@@ -317,6 +351,7 @@ pub fn record(a: A, db: store.Store, input: Request, now: i64) !Item {
         .shown = try io.json(a, item),
         .at = now,
     });
+    try conn.commit();
     return item;
 }
 
@@ -499,12 +534,18 @@ test "live would-approves list once per head with stored gaps and posted finding
     try t.expectEqualStrings("Name the bound.", item.candidate.findings[0].body);
     try t.expectEqual(@as(usize, 0), item.candidate.delivery.len);
 
-    // Once the saved result no longer holds the verdict, the flags remain without gap text.
+    _ = try record(a, fixture.db, .{ .evidence = item.evidence, .verdict = .right }, epoch + 60);
+    // Checked evidence survives eviction. Unchecked verdicts retain only their flags.
     for (0..8) |index| try fixture.save(42, head_b, wouldApprove(epoch + 100 + @as(i64, @intCast(index)), false, false), &.{});
-    for ((try fixture.snap()).items) |listed| {
-        if (listed.candidate.number != 42) continue;
-        try t.expect(!listed.gaps_stored);
-        try t.expectEqual(@as(usize, 0), listed.candidate.gaps.len);
+    for (0..8) |index| try fixture.save(9, head_a, wouldApprove(epoch + 100 + @as(i64, @intCast(index)), false, false), &.{});
+    const aged = try fixture.snap();
+    try t.expectEqual(@as(usize, 1), aged.checked);
+    for (aged.items) |listed| {
+        if (listed.candidate.number == 42) {
+            try t.expect(listed.check.?.right);
+            try t.expectEqualStrings(item.evidence, listed.evidence);
+            try t.expectEqualStrings("Caller not shown.", listed.candidate.gaps[0].blocking[0]);
+        } else try t.expect(!listed.gaps_stored);
     }
 }
 
@@ -558,6 +599,17 @@ test "shadow checks store the item shown, count toward 30, and stay out of the q
     snap = try fixture.snap();
     try t.expectEqual(@as(usize, 3), snap.checked);
     try t.expectEqual(@as(usize, 3), snap.right);
+    // Prior builds stored the displayed item without an evidence ID.
+    var legacy = rows[1];
+    legacy.shown = try std.mem.replaceOwned(u8, a, legacy.shown, try io.fmt(a, ",\"evidence\":\"{s}\"", .{(try io.parse(a, Item, legacy.shown)).evidence}), "");
+    try t.expect(std.mem.indexOf(u8, legacy.shown, "\"evidence\"") == null);
+    {
+        const conn = try sqlite.Db.open(a, fixture.db.dir);
+        defer conn.close();
+        try store.Store.recordShadowCheck(conn, legacy);
+    }
+    try t.expectEqual(@as(usize, 3), (try fixture.snap()).checked);
+
     // Re-importing a checked candidate keeps its check.
     _ = try fixture.import(try io.fmt(a, "[{s}]", .{try candidateJson(a, build_a, "Retitled")}));
     snap = try fixture.snap();
