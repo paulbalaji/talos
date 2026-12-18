@@ -6,7 +6,7 @@ const telemetry = @import("../telemetry.zig");
 
 pub const auth_env = [_][]const u8{ "CODEX_HOME", "OPENAI_API_KEY" };
 pub const failure = error.CodexFailed;
-pub const default_model = "gpt-6.2-sol";
+pub const default_model = "gpt-6.3-astra";
 pub const tool_env = [_][2][]const u8{};
 const server = "mcp_servers." ++ evidence.server_name ++ ".";
 
@@ -18,6 +18,7 @@ pub fn prepare(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt
 
 /// Full review passes can add the Talos source tools. The shell stays disabled.
 pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, prompt: []const u8, schema: []const u8, tools: ?*const evidence.Session) !shared.Invocation {
+    const model = profile.model orelse default_model;
     const session = evidence.active(tools, schema);
     cmd.dir.deleteFile(io.system(), "result.json") catch |err| switch (err) {
         error.FileNotFound => {},
@@ -27,27 +28,27 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
     var args: std.ArrayList([]const u8) = .empty;
     // Keep native collaboration and local tools disabled on every pass.
     try args.appendSlice(cmd.a, &.{
-        bin,                                                 "exec",                  "--ignore-user-config",             "--ignore-rules",
-        "--ephemeral",                                       "--skip-git-repo-check", "--sandbox",                        "read-only",
-        "--json",                                            "--color",               "never",                            "--disable",
-        "shell_tool",                                        "--disable",             "apps",                             "--disable",
-        "plugins",                                           "--disable",             "hooks",                            "--disable",
-        "computer_use",                                      "--disable",             "browser_use",                      "--disable",
-        "multi_agent_v2",                                    "--disable",             "multi_agent",                      "-c",
-        "features.multi_agent_v2.disable_native_tools=true", "--disable",             "view_image",                       "--disable",
-        "code_mode",                                         "-c",                    "approval_policy=\"never\"",        "-c",
-        "web_search=\"disabled\"",                           "-c",                    "project_doc_max_bytes=0",          "--disable",
-        "fast_mode",                                         "--disable",             "ultrafast_mode",                   "-c",
-        "service_tier=\"default\"",                          "--output-schema",       "schema.json",                      "--output-last-message",
-        "result.json",                                       "-m",                    profile.model orelse default_model,
+        bin,                                                 "exec",                  "--ignore-user-config",      "--ignore-rules",
+        "--ephemeral",                                       "--skip-git-repo-check", "--sandbox",                 "read-only",
+        "--json",                                            "--color",               "never",                     "--disable",
+        "shell_tool",                                        "--disable",             "apps",                      "--disable",
+        "plugins",                                           "--disable",             "hooks",                     "--disable",
+        "computer_use",                                      "--disable",             "browser_use",               "--disable",
+        "multi_agent_v2",                                    "--disable",             "multi_agent",               "-c",
+        "features.multi_agent_v2.disable_native_tools=true", "--disable",             "view_image",                "--disable",
+        "code_mode",                                         "-c",                    "approval_policy=\"never\"", "-c",
+        "web_search=\"disabled\"",                           "-c",                    "project_doc_max_bytes=0",   "--disable",
+        "fast_mode",                                         "--disable",             "ultrafast_mode",            "-c",
+        "service_tier=\"default\"",                          "--output-schema",       "schema.json",               "--output-last-message",
+        "result.json",                                       "-m",                    model,
     });
     if (profile.effort != .default) {
         const setting = try io.fmt(cmd.a, "model_reasoning_effort=\"{s}\"", .{@tagName(profile.effort)});
         try args.appendSlice(cmd.a, &.{ "-c", setting });
     }
     if (session) |active| {
-        if (io.eq(u8, profile.model orelse default_model, default_model)) {
-            try directTools(cmd, bin);
+        if (io.eq(u8, model, default_model) or io.eq(u8, model, "gpt-6.2-sol")) {
+            try directTools(cmd, bin, model);
             const path = try std.fs.path.join(cmd.a, &.{ cmd.cwd, "models.json" });
             try args.appendSlice(cmd.a, &.{ "-c", try io.fmt(cmd.a, "model_catalog_json={s}", .{try io.json(cmd.a, path)}) });
         }
@@ -68,7 +69,7 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
 // The model catalog overrides --disable code_mode. Codex 0.178 reports
 // exec wrappers even for reads from Talos. Expose the three tools directly
 // so the event check can continue rejecting exec and tool_search.
-fn directTools(cmd: io.Command, bin: []const u8) !void {
+fn directTools(cmd: io.Command, bin: []const u8, selected: []const u8) !void {
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -79,7 +80,7 @@ fn directTools(cmd: io.Command, bin: []const u8) !void {
     for (catalog.models) |*model| {
         if (model.* != .object) return error.InvalidCodexCatalog;
         const slug = model.object.get("slug") orelse continue;
-        if (slug != .string or !io.eq(u8, slug.string, default_model)) continue;
+        if (slug != .string or !io.eq(u8, slug.string, selected)) continue;
         try model.object.put(a, "tool_mode", .{ .string = "direct" });
         try model.object.put(a, "supports_search_tool", .{ .bool = false });
         return io.writeJson(cmd.dir, "models.json", .{ .models = &.{model.*} });

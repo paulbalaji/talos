@@ -454,7 +454,7 @@ test "reviewer command profiles pin default models and preserve explicit overrid
         expected_tail: []const []const u8,
         stdin: []const u8 = "prompt",
     }{
-        .{ .engine = .codex, .expected_tail = &.{ "-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=\"high\"", "-" } },
+        .{ .engine = .codex, .profile = .{ .effort = (core.ReviewerEfforts{}).codex }, .expected_tail = &.{ "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"medium\"", "-" } },
         .{ .engine = .claude, .profile = .{ .advisor = "fable" }, .expected_tail = &.{ "--model", "opus", "--effort", "high", "--advisor", "fable" } },
         .{ .engine = .kimi, .expected_tail = &.{ "-m", "kimi-code/k3.1-pro", "-p", "prompt" }, .stdin = "" },
         .{ .engine = .codex, .profile = .{ .model = "custom-model", .effort = .default }, .expected_tail = &.{ "-m", "custom-model", "-" } },
@@ -562,7 +562,7 @@ test "codex and kimi argv and files are unchanged without evidence tools" {
         "-c",                    "web_search=\"disabled\"", "-c",                              "project_doc_max_bytes=0",                           "--disable",
         "fast_mode",             "--disable",               "ultrafast_mode",                  "-c",                                                "service_tier=\"default\"",
         "--output-schema",       "schema.json",             "--output-last-message",           "result.json",                                       "-m",
-        "gpt-6.2-sol",           "-c",                      "model_reasoning_effort=\"high\"", "-",
+        "gpt-6.3-astra",         "-c",                      "model_reasoning_effort=\"high\"", "-",
     };
     const kimi_today = [_][]const u8{ "kimi", "--skills-dir", "skills", "--agent-file", "reviewer.md", "--output-format", "stream-json", "-m", "kimi-code/k3.1-pro", "-p", "prompt" };
     const kimi_agent =
@@ -618,14 +618,16 @@ test "codex and kimi load only the Talos server with evidence tools" {
         try file.writeStreamingAll(io.system(),
             \\#!/bin/sh
             \\[ "$*" = "debug models --bundled" ] || exit 1
-            \\echo '{"models":[{"slug":"other"},{"slug":"gpt-6.2-sol","tool_mode":"code_mode_only","supports_search_tool":true,"context_window":123}]}'
+            \\echo '{"models":[{"slug":"gpt-6.2-sol","tool_mode":"code_mode_only","supports_search_tool":true,"context_window":456},{"slug":"gpt-6.3-astra","tool_mode":"code_mode_only","supports_search_tool":true,"context_window":123}]}'
         );
     }
-    const codex_call = try codex.prepareWith(cmd, try std.fs.path.join(a, &.{ cwd, "codex" }), .{}, prompt, core.schema, &session);
+    const bin = try std.fs.path.join(a, &.{ cwd, "codex" });
+    const codex_call = try codex.prepareWith(cmd, bin, .{}, prompt, core.schema, &session);
     try t.expectEqualStrings(try io.fmt(a, "model_catalog_json=\"{s}/models.json\"", .{cwd}), codex_call.args[codex_call.args.len - 10]);
-    const catalog = try io.parse(a, struct { models: []const struct { slug: []const u8, tool_mode: []const u8, supports_search_tool: bool, context_window: usize } }, try io.readFile(tmp.dir, a, "models.json", 1024));
+    const Catalog = struct { models: []const struct { slug: []const u8, tool_mode: []const u8, supports_search_tool: bool, context_window: usize } };
+    const catalog = try io.parse(a, Catalog, try io.readFile(tmp.dir, a, "models.json", 1024));
     try t.expectEqual(@as(usize, 1), catalog.models.len);
-    try t.expectEqualStrings("gpt-6.2-sol", catalog.models[0].slug);
+    try t.expectEqualStrings("gpt-6.3-astra", catalog.models[0].slug);
     try t.expectEqualStrings("direct", catalog.models[0].tool_mode);
     try t.expect(!catalog.models[0].supports_search_tool);
     try t.expectEqual(@as(usize, 123), catalog.models[0].context_window);
@@ -644,6 +646,11 @@ test "codex and kimi load only the Talos server with evidence tools" {
     // The prompt's schema text becomes the tool schema too.
     try t.expect(std.mem.indexOf(u8, codex_call.stdin, core.schema) == null);
     try t.expect(std.mem.indexOf(u8, codex_call.stdin, "source_quote") != null);
+
+    _ = try codex.prepareWith(cmd, bin, .{ .model = "gpt-6.2-sol" }, prompt, core.schema, &session);
+    const sol = try io.parse(a, Catalog, try io.readFile(tmp.dir, a, "models.json", 1024));
+    try t.expectEqualStrings("gpt-6.2-sol", sol.models[0].slug);
+    try t.expectEqualStrings("direct", sol.models[0].tool_mode);
 
     const kimi_call = try kimi.prepareWith(cmd, "kimi", .{}, prompt, core.schema, &session);
     try t.expectEqualStrings("-p", kimi_call.args[kimi_call.args.len - 2]);

@@ -2365,7 +2365,7 @@ test "v0 registration upgrades without its checkout and preserves publication in
     try t.expectEqual(@as(u32, 128), state.entries[0].repo.cache_mib);
     try t.expectEqual(@as(u16, 7), state.entries[0].repo.cache_idle_days);
     try t.expect(state.entries[0].repo.comments and state.entries[0].repo.approvals);
-    try t.expectEqual(core.ReviewEffort.high, state.entries[0].repo.reviewer_efforts.get(.codex));
+    try t.expectEqual(core.ReviewEffort.medium, state.entries[0].repo.reviewer_efforts.get(.codex));
     try t.expectEqual(core.ClaudeAdvisor.fable, state.entries[0].repo.claude_advisor);
     try db.save(&state);
     const upgraded = try db.load();
@@ -2949,9 +2949,11 @@ test "evidence tools off leaves repository payloads and review fingerprints as t
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var legacy = repo;
+    legacy.reviewer_efforts.codex = .high;
     var fake: Fake = .{ .a = a };
     var job: core.Job = .{ .number = fixture_pull.number, .head = head };
-    const prepared = (try core.prepare(a, &fake, repo, &job, .scheduled)).?;
+    const prepared = (try core.prepare(a, &fake, legacy, &job, .scheduled)).?;
     // Values recorded from main at bd6c458, before the setting existed. The
     // analysis key hashes the review prompt, so it was re-recorded when the
     // gap wording or open-thread wording changed.
@@ -2959,20 +2961,20 @@ test "evidence tools off leaves repository payloads and review fingerprints as t
         "{\"name\":\"example/repo\",\"login\":\"reviewer\",\"interval\":180,\"cache_mib\":128,\"cache_idle_days\":7,\"engine\":\"codex\",\"additional_engines\":[],\"model\":null," ++
             "\"additional_models\":[],\"fallback_engines\":[],\"light_models\":[],\"routing_mode\":\"fixed\",\"reviewer_efforts\":{\"codex\":\"high\",\"claude\":\"high\",\"kimi\":\"high\"}," ++
             "\"claude_advisor\":\"fable\",\"comments\":false,\"approvals\":false,\"allow_forks\":false,\"git\":\"git\",\"gh\":\"gh\",\"codex\":\"codex\",\"claude\":\"claude\",\"kimi\":\"kimi\"}",
-        try io.json(a, core.Repo{ .name = "example/repo", .login = "reviewer" }),
+        try io.json(a, core.Repo{ .name = "example/repo", .login = "reviewer", .reviewer_efforts = legacy.reviewer_efforts }),
     );
     const analysis = "db101ef429218f73319477f9eb9e872d05505c1576f7b765ff8df2cdf402a3d1";
     const section = "d89c7d5ee69ea4bc45315dec35ffc33e9c63b285e45ed48877a1b68a0d8302eb";
-    try t.expectEqualStrings(analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, repo, prepared), .lower));
-    try t.expectEqualStrings(section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, repo, prepared)).source, .lower));
+    try t.expectEqualStrings(analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, legacy, prepared), .lower));
+    try t.expectEqualStrings(section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, legacy, prepared)).source, .lower));
 
-    var enabled = repo;
+    var enabled = legacy;
     enabled.evidence_tools = .on;
     try t.expect(!std.mem.eql(u8, analysis, &std.fmt.bytesToHex(try core.SavedAnalysis.key(a, enabled, prepared), .lower)));
     try t.expect(!std.mem.eql(u8, section, &std.fmt.bytesToHex((try core.SectionCheckpoint.capture(a, enabled, prepared)).source, .lower)));
     const stored = try io.parse(a, core.Repo, try io.json(a, enabled));
     try t.expectEqual(core.EvidenceTools.on, stored.evidence_tools);
-    try t.expectEqual(core.EvidenceTools.off, (try io.parse(a, core.Repo, try io.json(a, repo))).evidence_tools);
+    try t.expectEqual(core.EvidenceTools.off, (try io.parse(a, core.Repo, try io.json(a, legacy))).evidence_tools);
 }
 
 const LoggedRow = struct { head: []const u8, published: []const u8, severity: []const u8, line: i64, thread_id: ?[]const u8, outcome: ?[]const u8, outcome_at: ?i64 };
