@@ -6,7 +6,7 @@ const telemetry = @import("../telemetry.zig");
 
 pub const auth_env = [_][]const u8{ "CODEX_HOME", "OPENAI_API_KEY" };
 pub const failure = error.CodexFailed;
-pub const default_model = "gpt-6.2-sol";
+pub const default_model = "gpt-6.3-astra";
 pub const tool_env = [_][2][]const u8{};
 const server = "mcp_servers." ++ evidence.server_name ++ ".";
 

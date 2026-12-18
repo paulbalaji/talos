@@ -25,7 +25,7 @@ pub const ClaudeAdvisor = enum { fable, off };
 pub const EvidenceTools = enum { off, on };
 
 pub const ReviewerEfforts = struct {
-    codex: ReviewEffort = .high,
+    codex: ReviewEffort = .medium,
     claude: ReviewEffort = .high,
     kimi: ReviewEffort = .high,
 

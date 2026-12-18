@@ -278,7 +278,7 @@ Use `--model MODEL` for the first reviewer, or repeat `--reviewer-model ENGINE=M
 
 | Reviewer | Default model | Effort | Advisor |
 | --- | --- | --- | --- |
-| Codex | GPT-6.2 Sol (`gpt-6.2-sol`) | High | |
+| Codex | GPT-6.3 Astra (`gpt-6.3-astra`) | Medium | |
 | Claude Code | Latest Opus (`opus`) | High | Latest Fable (`fable`) |
 | Kimi Code | K3.1 Pro (`kimi-code/k3.1-pro`) | High | |
 

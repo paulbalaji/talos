@@ -69,7 +69,7 @@ const usage =
     \\  --engine ENGINE[,ENGINE...]         codex, claude, or kimi
     \\  --model MODEL                        Override the first reviewer's model
     \\  --reviewer-model ENGINE=MODEL        Override a specific reviewer's model, repeatable
-    \\  --reviewer-effort ENGINE=LEVEL       Override high effort, or use default for CLI settings
+    \\  --reviewer-effort ENGINE=LEVEL       Override reviewer effort, or use default for CLI settings
     \\  --claude-advisor fable|off           Default fable
     \\  --evidence-tools on|off              Let reviewers read pinned source over MCP. Default off
     \\  --routing fixed|shadow|adaptive     Default fixed
@@ -3387,7 +3387,7 @@ test "each reviewer combination registers with only its selected executables" {
     try t.expectEqualStrings("primary-model", modeled.modelFor(.claude).?);
     try t.expectEqualStrings("second-model", modeled.modelFor(.codex).?);
     try t.expectEqualStrings("new-third-model", modeled.modelFor(.kimi).?);
-    try t.expectEqual(core.ReviewEffort.high, modeled.reviewer_efforts.get(.codex));
+    try t.expectEqual(core.ReviewEffort.medium, modeled.reviewer_efforts.get(.codex));
     try t.expectEqual(core.ReviewEffort.max, modeled.reviewer_efforts.get(.kimi));
     const tools = app.local(modeled);
     const kimi_env = try tools.reviewerEnv(.kimi, modeled.kimi, reviewerProfile(modeled, .kimi));
