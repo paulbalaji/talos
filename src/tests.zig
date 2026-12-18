@@ -1721,6 +1721,10 @@ test "replied review paraphrases stay on their original threads across heads" {
         job = .{ .number = fixture_pull.number, .head = head };
         const result = (try core.run(a, &fake, configured, &job, .scheduled)).?;
         try t.expectEqual(@as(usize, 2 - posted), result.explanation.?.coverage.folded_into_answered);
+        const counts = result.explanation.?.coverage.folds.?;
+        try t.expectEqual(@as(usize, 1), counts.open_repeat);
+        try t.expectEqual(@as(usize, 1 - posted), counts.declined_overlap);
+        try t.expectEqual(@as(usize, 0), counts.resolved_hold);
         try t.expectEqual(posted, result.comments.len);
         var folded: usize = 0;
         for (fake.saved_findings.findings) |logged| {

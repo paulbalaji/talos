@@ -72,7 +72,7 @@ History distinguishes published reviews, local results that need attention, deci
 
 Human review lists open heads that someone else authored where Talos held only on limited coverage, or only on open review threads. Heads that are shadow clean or have no blocking reviewer gaps are listed first as Ready, newest first. The rest follow, fewest blocking gaps first. Approve posts a GitHub approval as the configured account. The watcher posts it after it checks again that the head, checks, and discussion are unchanged, and the review says a person approved after a Talos hold. Hold and the thread choices stay local. Talos saves every decision with what the page showed. Accepting a decline also records the assessment for the next review of that thread. Queue approvals are not counted as Talos verdicts.
 
-Shadow checks, a second tab on the same page, list every head where the shadow gate would have approved: live verdicts, newest per head, including the configured account's own PRs, and replay candidates you import. Mark each one Right to approve or Wrong to approve, with an optional note on what Talos missed. A later call on the same item replaces the earlier one. The tab counts checks toward the 30 the gate needs before it goes live. Checks stay local and nothing is posted. See [Check shadow approvals](#check-shadow-approvals) for the import format.
+Shadow checks, a second tab on the same page, list every head where the shadow gate would have approved: live verdicts, newest per head, including the configured account's own PRs, and replay candidates you import. Mark each one Right to approve or Wrong to approve, with an optional note on what Talos missed. A later call on the same item replaces the earlier one. A new live verdict or changed replay evidence needs a fresh check. Retitling a replay keeps its check. The tab counts checks toward the 30 the gate needs before it goes live. Checks stay local and nothing is posted. See [Check shadow approvals](#check-shadow-approvals) for the import format.
 
 Hover over a progress bar, a saved verdict, or a day on the usage chart for a breakdown. The same details are available with keyboard focus, and the arrow keys move between chart days.
 
@@ -283,6 +283,8 @@ Use `--model MODEL` for the first reviewer, or repeat `--reviewer-model ENGINE=M
 | Kimi Code | K3.1 Pro (`kimi-code/k3.1-pro`) | High | |
 
 Use `--reviewer-effort ENGINE=LEVEL` to change effort. Use `default` to leave effort to the CLI. Codex and Claude accept `low`, `medium`, `high`, `xhigh`, and `max`. Kimi accepts `low`, `high`, and `max`. The chosen model must support the requested settings.
+
+With `--evidence-tools on`, full reviews on the default Codex model use `codex debug models --bundled` to expose the Talos tools directly. This requires a CLI that bundles the model and supports direct tools (tested with 0.178.0). Talos rejects reported `exec` calls. Custom models use their own tool settings and must support calling Talos without an `exec` wrapper.
 
 Talos requests standard serving speed in Codex and disables Claude's fast mode. It selects regular Kimi models and rejects model IDs named as premium speed variants. Use standard-speed routes when defining custom model aliases. [Codex speed](https://learn.chatgpt.com/docs/agent-configuration/speed) · [Claude fast mode](https://code.claude.com/docs/en/fast-mode) · [Kimi models](https://www.kimi.com/code/docs/en/kimi-code/models.html)
 

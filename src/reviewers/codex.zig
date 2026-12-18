@@ -25,12 +25,7 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
     };
     try io.write(cmd.dir, "schema.json", if (session != null) try evidence.toolSchema(cmd.a, schema) else schema);
     var args: std.ArrayList([]const u8) = .empty;
-    // Codex 0.174.0 takes code mode and multi-agent v2 from the gpt-6.x model
-    // catalog, so `--disable multi_agent_v2` and `--disable code_mode` still
-    // offer spawn_agent and exec (checked with `codex debug prompt-input`).
-    // disable_native_tools drops the declared collaboration namespace and
-    // view_image leaves exec's tool list. Exec can still reach deferred tools,
-    // so neither is proven unreachable. No flag removes exec or its apply_patch.
+    // Keep native collaboration and local tools disabled on every pass.
     try args.appendSlice(cmd.a, &.{
         bin,                                                 "exec",                  "--ignore-user-config",             "--ignore-rules",
         "--ephemeral",                                       "--skip-git-repo-check", "--sandbox",                        "read-only",
@@ -51,6 +46,11 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
         try args.appendSlice(cmd.a, &.{ "-c", setting });
     }
     if (session) |active| {
+        if (io.eq(u8, profile.model orelse default_model, default_model)) {
+            try directTools(cmd, bin);
+            const path = try std.fs.path.join(cmd.a, &.{ cmd.cwd, "models.json" });
+            try args.appendSlice(cmd.a, &.{ "-c", try io.fmt(cmd.a, "model_catalog_json={s}", .{try io.json(cmd.a, path)}) });
+        }
         var enabled: std.ArrayList([]const u8) = .empty;
         try enabled.appendSlice(cmd.a, &evidence.tool_names);
         try args.appendSlice(cmd.a, &.{
@@ -65,15 +65,36 @@ pub fn prepareWith(cmd: io.Command, bin: []const u8, profile: shared.Profile, pr
     return .{ .args = args.items, .stdin = try evidence.toolPrompt(cmd.a, prompt, session.?) };
 }
 
+// The model catalog overrides --disable code_mode. Codex 0.178 reports
+// exec wrappers even for reads from Talos. Expose the three tools directly
+// so the event check can continue rejecting exec and tool_search.
+fn directTools(cmd: io.Command, bin: []const u8) !void {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var local = cmd;
+    local.a = a;
+    const raw = try local.run(&.{ bin, "debug", "models", "--bundled" }, "", 10);
+    const catalog = try io.parse(a, struct { models: []std.json.Value }, raw);
+    for (catalog.models) |*model| {
+        if (model.* != .object) return error.InvalidCodexCatalog;
+        const slug = model.object.get("slug") orelse continue;
+        if (slug != .string or !io.eq(u8, slug.string, default_model)) continue;
+        try model.object.put(a, "tool_mode", .{ .string = "direct" });
+        try model.object.put(a, "supports_search_tool", .{ .bool = false });
+        return io.writeJson(cmd.dir, "models.json", .{ .models = &.{model.*} });
+    }
+    return error.MissingCodexModel;
+}
+
 const Event = struct {
     type: []const u8,
     item: ?struct { type: []const u8, server: ?[]const u8 = null, tool: ?[]const u8 = null } = null,
 };
 
 /// With tools on, every event must be a message, reasoning, or a call to a Talos tool.
-/// A backstop, not a gate: the read-only sandbox and the flags in prepareWith
-/// limit what Codex can do, but it still offers exec. This only rejects tool
-/// items Codex reports, after the run.
+/// This checks reported events after the run. The sandbox and CLI flags
+/// enforce the runtime restrictions.
 pub fn toolResult(cmd: io.Command, output: []const u8) ![]const u8 {
     var lines = std.mem.tokenizeScalar(u8, output, '\n');
     while (lines.next()) |line| {
@@ -83,6 +104,10 @@ pub fn toolResult(cmd: io.Command, output: []const u8) ![]const u8 {
                 io.eq(u8, item.type, "todo_list") or io.eq(u8, item.type, "error")) continue;
             if (io.eq(u8, item.type, "mcp_tool_call") and io.eq(u8, item.server orelse "", evidence.server_name) and
                 talosTool(item.tool orelse "")) continue;
+            // Codex 0.178 reports exec separately from the MCP calls it wraps.
+            // Distinguish it in attempt telemetry without logging the payload.
+            if (io.eq(u8, item.type, "tool_call") and io.eq(u8, item.tool orelse "", "exec"))
+                return error.UnexpectedReviewerExec;
             return error.UnexpectedReviewerTool;
         }
         for ([_][]const u8{ "thread.started", "turn.started", "turn.completed", "turn.failed", "error" }) |known| {

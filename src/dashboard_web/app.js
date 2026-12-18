@@ -1254,20 +1254,17 @@ async function recordShadowCheck(item, verdict) {
   // After a first check, move on to the next item still to check.
   const after = items.slice(items.findIndex((candidate) => shadowKey(candidate) === key) + 1);
   const next = item.check ? null : [...after, ...items].find((candidate) => !candidate.check && shadowKey(candidate) !== key);
-  const text = (shadowNotes.get(key) || "").trim();
+  const text = (shadowNotes.get(item.evidence) || "").trim();
   shadowSending = key;
   renderHuman();
   try {
     const result = await request("/api/shadow-check", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Talos-Request": "1" },
-      body: JSON.stringify({
-        repo: pull.repo, number: pull.number, head: pull.head, source: item.source,
-        ...(item.source === "replay" ? { build: pull.build } : {}), verdict, ...(text ? { note: text } : {}),
-      }),
+      body: JSON.stringify({ evidence: item.evidence, verdict, ...(text ? { note: text } : {}) }),
     });
     note(byId("human-message"), `#${pull.number}: ${result.message}`);
-    shadowNotes.delete(key);
+    shadowNotes.delete(item.evidence);
     if (next) shadowSelected = shadowKey(next);
     shadowSending = null;
     if (view === "human") await refreshState();
@@ -1280,7 +1277,7 @@ async function recordShadowCheck(item, verdict) {
 }
 
 function shadowActions(item) {
-  const key = shadowKey(item);
+  const key = item.evidence;
   const cell = element("div", "human-decision");
   if (item.check) {
     const done = element("span", "phase-note");
@@ -1389,8 +1386,8 @@ function renderShadow() {
   });
   update("shadow-detail", selected ? [selected, shadowSending] : null, () => {
     const pane = byId("shadow-detail");
-    const moved = pane.dataset.shown !== (shadowSelected ?? "");
-    pane.dataset.shown = shadowSelected ?? "";
+    const moved = pane.dataset.shown !== (selected?.evidence ?? "");
+    pane.dataset.shown = selected?.evidence ?? "";
     replace(pane, selected ? shadowDetail(selected) : element("p", "empty", "Nothing selected."));
     if (moved) pane.scrollTop = 0;
   });

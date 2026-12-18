@@ -612,7 +612,23 @@ test "codex and kimi load only the Talos server with evidence tools" {
     const session = testSession();
     const prompt = try std.mem.concat(a, u8, &.{ "Instructions\n", core.schema, "\nEvidence" });
 
-    const codex_call = try codex.prepareWith(cmd, "codex", .{}, prompt, core.schema, &session);
+    {
+        const file = try tmp.dir.createFile(io.system(), "codex", .{ .permissions = .fromMode(0o700) });
+        defer file.close(io.system());
+        try file.writeStreamingAll(io.system(),
+            \\#!/bin/sh
+            \\[ "$*" = "debug models --bundled" ] || exit 1
+            \\echo '{"models":[{"slug":"other"},{"slug":"gpt-6.2-sol","tool_mode":"code_mode_only","supports_search_tool":true,"context_window":123}]}'
+        );
+    }
+    const codex_call = try codex.prepareWith(cmd, try std.fs.path.join(a, &.{ cwd, "codex" }), .{}, prompt, core.schema, &session);
+    try t.expectEqualStrings(try io.fmt(a, "model_catalog_json=\"{s}/models.json\"", .{cwd}), codex_call.args[codex_call.args.len - 10]);
+    const catalog = try io.parse(a, struct { models: []const struct { slug: []const u8, tool_mode: []const u8, supports_search_tool: bool, context_window: usize } }, try io.readFile(tmp.dir, a, "models.json", 1024));
+    try t.expectEqual(@as(usize, 1), catalog.models.len);
+    try t.expectEqualStrings("gpt-6.2-sol", catalog.models[0].slug);
+    try t.expectEqualStrings("direct", catalog.models[0].tool_mode);
+    try t.expect(!catalog.models[0].supports_search_tool);
+    try t.expectEqual(@as(usize, 123), catalog.models[0].context_window);
     const tail = codex_call.args[codex_call.args.len - 9 ..];
     try t.expectEqualStrings("-c", tail[0]);
     try t.expectEqualStrings("mcp_servers.talos.command=\"/usr/bin/env\"", tail[1]);
@@ -670,11 +686,15 @@ test "tool reviewers may only call Talos tools" {
     ;
     try t.expectEqualStrings("{\"complete\":true}", try codex.toolResult(cmd, codex_ok));
     try t.expect(codex.endedNormally(a, codex_ok));
+    try t.expectError(error.UnexpectedReviewerExec, codex.toolResult(cmd,
+        \\{"type":"item.started","item":{"type":"tool_call","tool":"exec"}}
+    ));
     try t.expect(!codex.endedNormally(a, "{\"type\":\"turn.started\"}\n{\"type\":\"turn.failed\",\"error\":{}}\n"));
     try t.expect(!codex.endedNormally(a, "{\"type\":\"turn.started\"}\n"));
     for ([_][]const u8{
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\"}}",
+        "{\"type\":\"item.started\",\"item\":{\"type\":\"tool_call\",\"tool\":\"grep\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"other\",\"tool\":\"grep\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"talos\",\"tool\":\"write_file\"}}",
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"web_search\"}}",
