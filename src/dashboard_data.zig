@@ -28,6 +28,10 @@ const Attempt = struct {
     outcome: []const u8,
     tokens: ?telemetry.Tokens,
     model_usage: []const telemetry.ModelUsage,
+    speed_policy: ?telemetry.SpeedPolicy,
+    speed: ?[]const u8,
+    service_tier: ?[]const u8,
+    total_cost_usd: ?f64,
     repo: []const u8,
     number: u32,
     head: []const u8,
@@ -77,6 +81,10 @@ fn pairAttempts(a: A, events: []const telemetry.Event, now: i64) ![]Attempt {
             .outcome = if (latest.outcome) |outcome| @tagName(outcome) else if (pair.start != null and running(started, now)) "running" else "interrupted",
             .tokens = latest.tokens,
             .model_usage = latest.model_usage,
+            .speed_policy = latest.speed_policy,
+            .speed = latest.speed,
+            .service_tier = latest.service_tier,
+            .total_cost_usd = latest.total_cost_usd,
             .repo = latest.scope.repo,
             .number = latest.scope.pr,
             .head = latest.scope.head,
@@ -733,6 +741,25 @@ const Totals = struct {
     }
 };
 
+const ServiceRow = struct {
+    engine: core.Engine,
+    model: []const u8,
+    effort: core.ReviewEffort,
+    speed_policy: ?telemetry.SpeedPolicy,
+    speed: ?[]const u8,
+    service_tier: ?[]const u8,
+    attempts: usize = 0,
+    cost_reports: usize = 0,
+    total_cost_usd: ?f64 = null,
+
+    fn matches(self: ServiceRow, call: Attempt) bool {
+        return self.engine == call.engine and self.effort == call.effort and
+            self.speed_policy == call.speed_policy and io.eq(u8, self.model, call.model) and
+            io.eq(u8, self.speed orelse "", call.speed orelse "") and
+            io.eq(u8, self.service_tier orelse "", call.service_tier orelse "");
+    }
+};
+
 const Bucket = struct {
     engine: core.Engine,
     model: []const u8,
@@ -806,6 +833,7 @@ pub fn metricsJson(a: A, db: store.Store, days: u32, offset: u32, now: i64) ![]c
     @memset(per_day, .{});
     var totals: Totals = .{};
     var buckets: std.ArrayList(Bucket) = .empty;
+    var service: std.ArrayList(ServiceRow) = .empty;
     var models: std.ArrayList(ModelRow) = .empty;
     var stages: std.EnumArray(telemetry.Stage, usize) = .initFill(0);
     const Mode = @FieldType(telemetry.Scope, "mode");
@@ -830,6 +858,25 @@ pub fn metricsJson(a: A, db: store.Store, days: u32, offset: u32, now: i64) ![]c
             break :added item;
         };
         bucket.totals.add(attempt);
+        const row = for (service.items) |*item| {
+            if (item.matches(attempt)) break item;
+        } else added: {
+            const item = try service.addOne(a);
+            item.* = .{
+                .engine = attempt.engine,
+                .model = attempt.model,
+                .effort = attempt.effort,
+                .speed_policy = attempt.speed_policy,
+                .speed = attempt.speed,
+                .service_tier = attempt.service_tier,
+            };
+            break :added item;
+        };
+        row.attempts += 1;
+        if (attempt.total_cost_usd) |cost| {
+            row.cost_reports += 1;
+            row.total_cost_usd = (row.total_cost_usd orelse 0) + cost;
+        }
         const outcome = std.meta.stringToEnum(InvocationOutcome, attempt.outcome) orelse .failed;
         outcomes.getPtr(outcome).* += 1;
         if (outcome != .success and outcome != .running) bucket.failures += 1;
@@ -947,6 +994,7 @@ pub fn metricsJson(a: A, db: store.Store, days: u32, offset: u32, now: i64) ![]c
         .outcomes = outcome_rows.items,
         .series = series,
         .providers = providers,
+        .service = service.items,
         .models = models.items,
         .stages = stage_rows.items,
         .modes = mode_rows.items,
@@ -1092,6 +1140,10 @@ test "metrics pair starts and finishes and account for advisor models separately
     finished.at = now;
     finished.outcome = .success;
     finished.duration_ms = 10_000;
+    finished.speed_policy = .fast_disabled;
+    finished.speed = "standard";
+    finished.service_tier = "standard";
+    finished.total_cost_usd = 0;
     finished.tokens = .{ .input = 160, .output = 25 };
     finished.model_usage = &.{
         .{ .model = "opus", .tokens = .{ .input = 100, .output = 15 } },
@@ -1104,6 +1156,10 @@ test "metrics pair starts and finishes and account for advisor models separately
     unreported.engine = .kimi;
     unreported.model = "kimi";
     unreported.tokens = null;
+    unreported.speed_policy = null;
+    unreported.speed = null;
+    unreported.service_tier = null;
+    unreported.total_cost_usd = null;
     unreported.model_usage = &.{};
     unreported.outcome = .timed_out;
     unreported.duration_ms = null;
@@ -1140,6 +1196,7 @@ test "metrics pair starts and finishes and account for advisor models separately
         output_tokens: ?u64,
         models: []const ModelRow,
         providers: []const ProviderRow,
+        service: []const ServiceRow,
     };
     const result = try io.parse(a, Summary, try metricsJson(a, db, 7, 0, now));
     try t.expectEqual(@as(usize, 2), result.attempts);
@@ -1152,6 +1209,19 @@ test "metrics pair starts and finishes and account for advisor models separately
     try t.expectEqual(@as(?u64, 25), result.output_tokens);
     try t.expectEqual(@as(usize, 2), result.models.len);
     try t.expectEqual(@as(?u64, 160), result.models[0].input_tokens.? + result.models[1].input_tokens.?);
+    try t.expectEqual(@as(usize, 2), result.service.len);
+    for (result.service) |row| {
+        try t.expectEqual(@as(usize, 1), row.attempts);
+        if (row.engine == .kimi) {
+            try t.expect(row.speed_policy == null and row.speed == null and row.service_tier == null);
+            try t.expect(row.cost_reports == 0 and row.total_cost_usd == null);
+        } else {
+            try t.expectEqual(telemetry.SpeedPolicy.fast_disabled, row.speed_policy.?);
+            try t.expectEqualStrings("standard", row.speed.?);
+            try t.expectEqualStrings("standard", row.service_tier.?);
+            try t.expect(row.cost_reports == 1 and row.total_cost_usd.? == 0);
+        }
+    }
     for (result.providers) |profile| {
         if (profile.engine == .kimi) {
             try t.expect(profile.input_tokens == null);

@@ -12,6 +12,9 @@ const queueMotion = matchMedia("(prefers-reduced-motion: no-preference)");
 const narrowLayout = matchMedia("(max-width: 61rem)");
 const labelNames = {
   all_models: "All models",
+  fast_disabled_default_tier: "Fast off, default tier",
+  fast_disabled: "Fast off",
+  model_only: "Model only",
   approve: "Approval",
   baseline: "Baselined",
   claude: "Claude",
@@ -106,6 +109,12 @@ function humanize(value) {
 
 function count(value) {
   return Number.isFinite(value) ? numbers.format(value) : "—";
+}
+
+function estimatedCost(value) {
+  if (!Number.isFinite(value)) return "—";
+  if (value > 0 && value < 0.01) return "<$0.01";
+  return "$" + value.toFixed(2);
 }
 
 function tokenCount(value) {
@@ -1645,6 +1654,23 @@ function renderMetrics() {
     providers.append(element("p", "chart-guide", "Latency uses calls with recorded durations. Failures include rate limits, timeouts, and interrupted calls."));
     content.append(providers);
 
+    const service = list(metrics.service);
+    if (service.length) {
+      const section = element("section", "subsection");
+      const heading = element("header", "section-heading");
+      heading.append(element("h2", null, "Speed and cost by invocation profile"));
+      section.append(heading, tableBox(renderTable([
+        "Provider / model", "Effort", "Speed controls", "Reported speed", "Reported tier",
+        ["Cost reports / calls", "numeric"], ["Estimated USD", "numeric"],
+      ], service.map((row) => [
+        providerLabel(row.engine, row.model), humanize(row.effort), humanize(row.speed_policy) || "Unknown",
+        row.speed ?? "—", row.service_tier ?? "—", `${count(row.cost_reports)} / ${count(row.attempts)}`,
+        estimatedCost(row.total_cost_usd),
+      ]), "No calls in this period.")));
+      section.append(element("p", "chart-guide", "Controls describe the launch settings. A dash means the CLI supplied no usable value. Estimates cover only calls with a reported cost. Actual charges may differ."));
+      content.append(section);
+    }
+
     const modelUsage = list(metrics.models);
     if (modelUsage.length) {
       const models = element("section", "subsection");
@@ -1978,6 +2004,11 @@ function renderDetail(data, target) {
           detail: item.error_name && humanize(item.error_name),
           tone: item.outcome === "running" ? "active" : item.outcome === "success" ? "" : "warning",
         });
+        const service = phrase([
+          item.speed_policy && humanize(item.speed_policy), item.speed && `Speed ${item.speed}`,
+          item.service_tier && `Tier ${item.service_tier}`, item.total_cost_usd != null && `${estimatedCost(item.total_cost_usd)} estimated`,
+        ]);
+        if (service) info.append(element("span", "phase-note", service));
         const models = list(item.model_usage);
         if (models.length > 1 || (models.length === 1 && models[0].model !== item.model)) {
           for (const model of models) {
