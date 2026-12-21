@@ -7,7 +7,7 @@ const telemetry = @import("../telemetry.zig");
 
 pub const auth_env = [_][]const u8{ "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN" };
 pub const failure = error.ClaudeFailed;
-pub const default_model = "opus";
+pub const default_model = "claude-opus-5-6";
 pub const tool_env = [_][2][]const u8{};
 const allowed_tools = names: {
     var list: []const u8 = "";
