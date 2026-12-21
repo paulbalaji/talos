@@ -57,6 +57,9 @@ pub const Event = struct {
     error_name: ?[]const u8 = null,
     tokens: ?Tokens = null,
     model_usage: []const ModelUsage = &.{},
+    speed: ?[]const u8 = null,
+    service_tier: ?[]const u8 = null,
+    total_cost_usd: ?f64 = null,
 };
 
 pub const Verdict = struct {

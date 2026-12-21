@@ -248,6 +248,9 @@ pub const Runner = struct {
                 event.duration_ms = timer.read() / std.time.ns_per_ms;
                 event.tokens = report.tokens;
                 event.model_usage = report.model_usage;
+                event.speed = report.speed;
+                event.service_tier = report.service_tier;
+                event.total_cost_usd = report.total_cost_usd;
                 if (report.model_usage.len == 1) event.model = report.model_usage[0].model;
                 var accepted: ?[]const u8 = null;
                 if (returned) |raw| {
@@ -362,6 +365,21 @@ test "provider metadata preserves token semantics and does not interpret respons
     try t.expectEqualStrings("claude-opus", claude_report.model_usage[0].model);
     try t.expectEqual(@as(?u64, 108), claude_report.model_usage[0].tokens.input);
     try t.expectEqual(@as(?u64, 30), claude_report.model_usage[1].tokens.input);
+    try t.expect(claude_report.speed == null and claude_report.service_tier == null and claude_report.total_cost_usd == null);
+    const reported_cost = claude.report(a,
+        \\{"type":"result","is_error":false,"total_cost_usd":0.0125,"usage":{"speed":"standard","service_tier":"priority"},
+        \\"modelUsage":{"claude-opus":{"costUSD":1.0,"outputTokens":5}}}
+    );
+    try t.expectEqualStrings("standard", reported_cost.speed.?);
+    try t.expectEqualStrings("priority", reported_cost.service_tier.?);
+    try t.expectEqual(@as(f64, 0.0125), reported_cost.total_cost_usd.?);
+    const malformed = claude.report(a,
+        \\{"type":"result","is_error":false,"total_cost_usd":-1,"usage":{"speed":"private-text","service_tier":7,"output_tokens":3},
+        \\"modelUsage":{"claude-opus":{"speed":"standard","costUSD":1.0,"outputTokens":3}}}
+    );
+    try t.expect(malformed.speed == null and malformed.service_tier == null and malformed.total_cost_usd == null);
+    try t.expectEqual(@as(?u64, 3), malformed.tokens.?.output);
+    try t.expectEqual(@as(usize, 1), malformed.model_usage.len);
     const partial = claude.report(a, "{\"type\":\"result\",\"is_error\":true,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}");
     try t.expectEqual(@as(?u64, null), partial.tokens.?.input);
     try t.expectEqual(@as(?u64, 0), partial.tokens.?.output);
@@ -385,6 +403,10 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
     const valid_review = "{\"complete\":true,\"summary\":\"private-response-content\",\"findings\":[],\"existing_open_findings\":[],\"non_blocking_threads\":[]}";
     const script =
         \\#!/bin/sh
+        \\if [ "${0##*/}" = claude ]; then
+        \\    printf '%s' '{"type":"result","is_error":true,"total_cost_usd":0,"usage":{"speed":"fast","input_tokens":12,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":8}}'
+        \\    exit 1
+        \\fi
         \\printf '%s' '
     ++ valid_review ++ "' > result.json\n" ++
         \\if [ "${0##*/}" = invalid ]; then printf '%s' 'private-response-content' > result.json; fi
@@ -399,6 +421,7 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         .{ .name = "invalid", .outcome = .failed, .err = null },
         .{ .name = "fail", .outcome = .failed, .err = error.CodexFailed },
         .{ .name = "timeout", .outcome = .timed_out, .err = error.ReviewerTimedOut },
+        .{ .name = "claude", .outcome = .failed, .err = error.ClaudeFailed },
     };
     for (cases, 1..) |case, count| {
         {
@@ -409,7 +432,7 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         const runner: Runner = .{
             .cmd = cmd,
             .bin = try workspace.dir.realPathFileAlloc(io.system(), case.name, a),
-            .engine = .codex,
+            .engine = if (io.eq(u8, case.name, "claude")) .claude else .codex,
             .profile = .{ .effort = .max, .timeout_seconds = 1 },
             .telemetry = recorder,
         };
@@ -431,6 +454,12 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         try t.expect(events[0].duration_ms != null);
         try t.expectEqual(@as(?u64, 12), events[0].tokens.?.input);
         try t.expectEqual(@as(?u64, 8), events[0].tokens.?.output);
+        if (runner.engine == .claude) {
+            try t.expectEqualStrings("fast", events[0].speed.?);
+            try t.expect(events[0].service_tier == null);
+            try t.expectEqual(@as(?f64, 0), events[0].total_cost_usd);
+            try t.expect(events[1].speed == null and events[1].total_cost_usd == null);
+        }
         const stored = try io.json(a, events);
         try t.expect(std.mem.indexOf(u8, stored, "private-review-prompt") == null);
         try t.expect(std.mem.indexOf(u8, stored, "private-response-content") == null);

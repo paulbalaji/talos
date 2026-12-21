@@ -17,6 +17,9 @@ pub const Invocation = struct {
 pub const Report = struct {
     tokens: ?telemetry.Tokens = null,
     model_usage: []const telemetry.ModelUsage = &.{},
+    speed: ?[]const u8 = null,
+    service_tier: ?[]const u8 = null,
+    total_cost_usd: ?f64 = null,
 };
 
 pub fn modelLabel(model: []const u8) []const u8 {
