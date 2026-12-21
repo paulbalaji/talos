@@ -279,7 +279,7 @@ Use `--model MODEL` for the first reviewer, or repeat `--reviewer-model ENGINE=M
 | Reviewer | Default model | Effort | Advisor |
 | --- | --- | --- | --- |
 | Codex | GPT-6.3 Astra (`gpt-6.3-astra`) | Medium | |
-| Claude Code | Latest Opus (`opus`) | High | Latest Fable (`fable`) |
+| Claude Code | Opus 5.6 (`claude-opus-5-6`) | High | Latest Fable (`fable`) |
 | Kimi Code | K3.1 Pro (`kimi-code/k3.1-pro`) | High | |
 
 Use `--reviewer-effort ENGINE=LEVEL` to change effort. Use `default` to leave effort to the CLI. Codex and Claude accept `low`, `medium`, `high`, `xhigh`, and `max`. Kimi accepts `low`, `high`, and `max`. The chosen model must support the requested settings.

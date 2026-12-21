@@ -455,7 +455,7 @@ test "reviewer command profiles pin default models and preserve explicit overrid
         stdin: []const u8 = "prompt",
     }{
         .{ .engine = .codex, .profile = .{ .effort = (core.ReviewerEfforts{}).codex }, .expected_tail = &.{ "-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"medium\"", "-" } },
-        .{ .engine = .claude, .profile = .{ .advisor = "fable" }, .expected_tail = &.{ "--model", "opus", "--effort", "high", "--advisor", "fable" } },
+        .{ .engine = .claude, .profile = .{ .advisor = "fable" }, .expected_tail = &.{ "--model", "claude-opus-5-6", "--effort", "high", "--advisor", "fable" } },
         .{ .engine = .kimi, .expected_tail = &.{ "-m", "kimi-code/k3.1-pro", "-p", "prompt" }, .stdin = "" },
         .{ .engine = .codex, .profile = .{ .model = "custom-model", .effort = .default }, .expected_tail = &.{ "-m", "custom-model", "-" } },
         .{ .engine = .claude, .profile = .{ .model = "sonnet", .effort = .medium }, .expected_tail = &.{ "--model", "sonnet", "--effort", "medium" } },
@@ -496,7 +496,7 @@ test "claude argv is unchanged without evidence tools and adds only the Talos se
         "--setting-sources", "",                                                              "--strict-mcp-config",      "--disable-slash-commands", "--no-chrome",
         "--settings",        "{\"disableAllHooks\":true,\"disableClaudeAiConnectors\":true}", "--no-session-persistence", "--permission-mode",        "dontAsk",
         "--output-format",   "json",                                                          "--json-schema",            core.schema,                "--model",
-        "opus",              "--effort",                                                      "high",
+        "claude-opus-5-6",   "--effort",                                                      "high",
     };
     const session: evidence.Session = .{
         .target = .{ .talos = "/opt/talos", .git = "/usr/bin/git", .git_dir = "/state/objects.git", .head = io.repeat("a", 40), .ledger = "/state/ledger.jsonl" },
