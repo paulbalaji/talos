@@ -43,6 +43,8 @@ pub const ModelUsage = struct {
     tokens: Tokens,
 };
 
+pub const SpeedPolicy = enum { fast_disabled_default_tier, fast_disabled, model_only };
+
 pub const Event = struct {
     id: []const u8,
     at: i64,
@@ -57,6 +59,7 @@ pub const Event = struct {
     error_name: ?[]const u8 = null,
     tokens: ?Tokens = null,
     model_usage: []const ModelUsage = &.{},
+    speed_policy: ?SpeedPolicy = null,
     speed: ?[]const u8 = null,
     service_tier: ?[]const u8 = null,
     total_cost_usd: ?f64 = null,

@@ -237,6 +237,7 @@ pub const Runner = struct {
                     .engine = engine,
                     .model = shared.modelLabel(self.profile.model orelse reviewer.default_model),
                     .effort = self.profile.effort,
+                    .speed_policy = reviewer.speed_policy,
                     .pid = @intCast(std.c.getpid()),
                 };
                 recorder.write(self.cmd.a, event);
@@ -403,6 +404,10 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
     const valid_review = "{\"complete\":true,\"summary\":\"private-response-content\",\"findings\":[],\"existing_open_findings\":[],\"non_blocking_threads\":[]}";
     const script =
         \\#!/bin/sh
+        \\if [ "${0##*/}" = kimi ]; then
+        \\    printf '%s' '{"role":"assistant","content":"private-response-content"}'
+        \\    exit 1
+        \\fi
         \\if [ "${0##*/}" = claude ]; then
         \\    printf '%s' '{"type":"result","is_error":true,"total_cost_usd":0,"usage":{"speed":"fast","input_tokens":12,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":8}}'
         \\    exit 1
@@ -416,12 +421,13 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         \\    timeout) /bin/sleep 10;;
         \\esac
     ;
-    const cases = [_]struct { name: []const u8, outcome: metrics.Outcome, err: ?anyerror }{
+    const cases = [_]struct { name: []const u8, engine: core.Engine = .codex, outcome: metrics.Outcome, err: ?anyerror }{
         .{ .name = "success", .outcome = .success, .err = null },
         .{ .name = "invalid", .outcome = .failed, .err = null },
         .{ .name = "fail", .outcome = .failed, .err = error.CodexFailed },
         .{ .name = "timeout", .outcome = .timed_out, .err = error.ReviewerTimedOut },
-        .{ .name = "claude", .outcome = .failed, .err = error.ClaudeFailed },
+        .{ .name = "claude", .engine = .claude, .outcome = .failed, .err = error.ClaudeFailed },
+        .{ .name = "kimi", .engine = .kimi, .outcome = .failed, .err = error.KimiFailed },
     };
     for (cases, 1..) |case, count| {
         {
@@ -432,7 +438,7 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         const runner: Runner = .{
             .cmd = cmd,
             .bin = try workspace.dir.realPathFileAlloc(io.system(), case.name, a),
-            .engine = if (io.eq(u8, case.name, "claude")) .claude else .codex,
+            .engine = case.engine,
             .profile = .{ .effort = .max, .timeout_seconds = 1 },
             .telemetry = recorder,
         };
@@ -452,13 +458,25 @@ test "reviewer attempts retain terminal usage through failure and timeout withou
         try t.expectEqual(@as(?metrics.Outcome, case.outcome), events[0].outcome);
         if (io.eq(u8, case.name, "invalid")) try t.expectEqualStrings("InvalidReview", events[0].error_name.?);
         try t.expect(events[0].duration_ms != null);
-        try t.expectEqual(@as(?u64, 12), events[0].tokens.?.input);
-        try t.expectEqual(@as(?u64, 8), events[0].tokens.?.output);
+        const policy: metrics.SpeedPolicy = switch (case.engine) {
+            .codex => .fast_disabled_default_tier,
+            .claude => .fast_disabled,
+            .kimi => .model_only,
+        };
+        for (events[0..2]) |event| try t.expectEqual(policy, event.speed_policy.?);
+        if (case.engine == .kimi) {
+            try t.expect(events[0].tokens == null);
+        } else {
+            try t.expectEqual(@as(?u64, 12), events[0].tokens.?.input);
+            try t.expectEqual(@as(?u64, 8), events[0].tokens.?.output);
+        }
         if (runner.engine == .claude) {
             try t.expectEqualStrings("fast", events[0].speed.?);
             try t.expect(events[0].service_tier == null);
             try t.expectEqual(@as(?f64, 0), events[0].total_cost_usd);
             try t.expect(events[1].speed == null and events[1].total_cost_usd == null);
+        } else {
+            try t.expect(events[0].speed == null and events[0].service_tier == null and events[0].total_cost_usd == null);
         }
         const stored = try io.json(a, events);
         try t.expect(std.mem.indexOf(u8, stored, "private-review-prompt") == null);

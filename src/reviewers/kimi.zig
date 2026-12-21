@@ -5,6 +5,7 @@ const shared = @import("shared.zig");
 
 pub const auth_env = [_][]const u8{ "KIMI_CODE_HOME", "KIMI_API_KEY" };
 pub const failure = error.KimiFailed;
+pub const speed_policy = .model_only;
 pub const default_model = "kimi-code/k3.1-pro";
 // Kimi loads the project MCP file only from a trusted workspace. The workspace
 // is Talos's private scratch directory, never a checkout.

@@ -84,7 +84,9 @@ The README screenshots use simulated repositories and review activity.
 
 The dashboard binds to loopback. Browser queue writes require a matching local origin. Keep it on the machine running Talos. Use `talos dashboard remove` to stop the macOS service, or `talos dashboard --port 8750` to run on another local port.
 
-Talos keeps local attempt and verdict metadata indefinitely in SQLite. Attempt records include repository, PR, head, stage, reviewer, model, elapsed time, outcome, and provider-reported tokens when available. For Claude Code, finished attempts also store recognized `usage.speed` and `usage.service_tier` values and the CLI’s `total_cost_usd` estimate when reported. Actual charges may differ. The dashboard gives totals by PR and review, and shows advisor model usage separately when the CLI attributes it. Cached input and reasoning tokens are parts of the corresponding input and output totals. The recorded-token share shows how much of the selected range can support token totals. CLI versions with no reported usage still contribute attempt counts. Previously saved verdicts appear in history, and token history begins when the telemetry-enabled watcher starts recording.
+Talos keeps local attempt and verdict metadata indefinitely in SQLite. Attempt records include repository, PR, head, stage, reviewer, model, elapsed time, outcome, and provider-reported tokens when available. The dashboard gives totals by PR and review, and shows advisor model usage separately when the CLI attributes it. Cached input and reasoning tokens are parts of the corresponding input and output totals. The recorded-token share shows how much of the selected range can support token totals. CLI versions with no reported usage still contribute attempt counts. Previously saved verdicts appear in history, and token history begins when the telemetry-enabled watcher starts recording.
+
+Every reviewer records its launch controls. Codex disables fast and ultrafast modes and requests the default tier. Claude disables fast mode. Kimi selects a model without a separate speed flag. Older records have unknown controls. The Usage view and `talos metrics` group calls by provider, model, effort, controls, reported speed and reported tier. Missing reports stay unknown. Currently only Claude supplies recognized speed, tier and cost fields. Estimated USD covers only calls with a reported cost, counted once per invocation including any advisor. Actual charges may differ.
 
 The Usage view defaults to 30 days and offers up to 365 days. `talos metrics --days` accepts up to 3,650 days. Queries cap the number of records they read and flag partial totals. Use `talos metrics --days 30 --offset 90` for a 30-day window ending 90 UTC days ago.
 
@@ -391,6 +393,8 @@ Use `talos remove` to stop the default scheduler and keep its data. For a full u
 | Reviewer adapters and result schema | `src/reviewers/`, `src/runner.zig`, `src/review-schema.json` |
 
 Each reviewer adapter sets its allowed environment, builds the CLI invocation, and extracts the result. Register new adapters in `src/runner.zig` and add the corresponding engine and executable to the CLI. The shared pipeline validates findings and handles GitHub publication.
+
+Build reviewer features, logs and metrics in the shared pipeline. Keep CLI flags and output parsing in the adapters. For each engine, test the common behavior and what happens when a capability or field is missing. Keep requested settings separate from provider reports.
 
 ```sh
 zig fmt --check build.zig src
