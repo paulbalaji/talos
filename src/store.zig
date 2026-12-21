@@ -35,6 +35,12 @@ const StateSettings = struct {
     default_engines: []const core.Engine = &.{.codex},
     queue_budget: queue.Budget = .{},
     followups: []followup.Job = &.{},
+
+    fn validate(self: StateSettings, entries: []const core.Entry) !void {
+        if (self.version != 1) return error.UnsupportedStateVersion;
+        try core.validateEngines(self.default_engines);
+        try self.queue_budget.validate(entries);
+    }
 };
 
 const migration_key = "legacy_state_imported";
@@ -204,12 +210,12 @@ pub const Store = struct {
         return state;
     }
 
-    pub fn loadFollowups(self: Store) ![]const followup.Job {
+    pub fn readSettings(self: Store) !StateSettings {
         const db = try self.connect();
         defer db.close();
-        const settings = (try loadSettings(db, self.a)) orelse return &.{};
-        if (settings.version != 1) return error.UnsupportedStateVersion;
-        return settings.followups;
+        const settings = (try loadSettings(db, self.a)) orelse return .{};
+        try settings.validate(&.{});
+        return settings;
     }
 
     pub fn save(self: Store, state: *const State) !void {
@@ -637,12 +643,6 @@ pub const Store = struct {
     }
 };
 
-fn validate(state: State) !void {
-    if (state.version != 1) return error.UnsupportedStateVersion;
-    try core.validateEngines(state.default_engines);
-    try state.queue_budget.validate(state.entries);
-}
-
 fn loadSettings(db: sqlite.Db, a: A) !?StateSettings {
     const raw = (try db.setting(a, state_key)) orelse return null;
     defer a.free(raw);
@@ -672,20 +672,20 @@ fn loadState(db: sqlite.Db, a: A) !State {
         .followups = settings.followups,
         .entries = try entries.toOwnedSlice(a),
     };
-    try validate(state);
+    try settings.validate(state.entries);
     return state;
 }
 
 fn saveState(db: sqlite.Db, state: *const State) !void {
-    try validate(state.*);
-    var json: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer json.deinit();
     const settings: StateSettings = .{
         .version = state.version,
         .default_engines = state.default_engines,
         .queue_budget = state.queue_budget,
         .followups = state.followups,
     };
+    try settings.validate(state.entries);
+    var json: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer json.deinit();
     std.json.Stringify.value(settings, .{}, &json.writer) catch return error.OutOfMemory;
     try db.setSetting(state_key, json.written());
 
@@ -956,6 +956,31 @@ fn confirmExplanation(explanation: *?core.Explanation, followup_id: []const u8, 
     detail.disposition = .posted;
     detail.github_review_id = id;
     return true;
+}
+
+test "settings reads validate the scheduler without loading unrelated queue rows" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
+    var store = try Store.open(a, root);
+    defer store.dir.close(io.system());
+    const db = try store.connect();
+    defer db.close();
+
+    try t.expectEqual(core.Engine.codex, (try store.readSettings()).default_engines[0]);
+    try db.exec("INSERT INTO repository VALUES ('example/repo', 0, 'null')");
+    try db.setSetting(state_key, "{\"default_engines\":[\"claude\"]}");
+    try t.expectEqual(core.Engine.claude, (try store.readSettings()).default_engines[0]);
+    try t.expectError(error.UnexpectedToken, store.load());
+    try db.setSetting(state_key, "{\"version\":2}");
+    try t.expectError(error.UnsupportedStateVersion, store.readSettings());
+    try db.setSetting(state_key, "{\"default_engines\":[]}");
+    try t.expectError(error.UnknownReviewer, store.readSettings());
+    try db.setSetting(state_key, "{\"queue_budget\":{\"limit\":0}}");
+    try t.expectError(error.InvalidReviewBudget, store.readSettings());
 }
 
 test "only the posted thread root appears in the queue and receives the outcome" {
