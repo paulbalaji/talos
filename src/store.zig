@@ -181,7 +181,7 @@ pub const Store = struct {
         try db.commit();
     }
 
-    fn connect(self: Store) !sqlite.Db {
+    pub fn connect(self: Store) !sqlite.Db {
         return sqlite.Db.open(self.a, self.dir);
     }
 
@@ -203,6 +203,10 @@ pub const Store = struct {
     pub fn load(self: Store) !State {
         const db = try self.connect();
         defer db.close();
+        return self.loadFrom(db);
+    }
+
+    pub fn loadFrom(self: Store, db: sqlite.Db) !State {
         try db.beginRead();
         errdefer db.rollback();
         const state = try loadState(db, self.a);
@@ -236,6 +240,10 @@ pub const Store = struct {
     pub fn pausedRepos(self: Store) ![]const []const u8 {
         const db = try self.connect();
         defer db.close();
+        return self.pausedReposFrom(db);
+    }
+
+    pub fn pausedReposFrom(self: Store, db: sqlite.Db) ![]const []const u8 {
         const rows = try db.prepare("SELECT name FROM paused_repository");
         defer rows.close();
         var names: std.ArrayList([]const u8) = .empty;

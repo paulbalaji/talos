@@ -165,10 +165,10 @@ pub const Recent = struct {
 pub const Snapshot = struct { at: i64, items: []const Item, recent: []const Recent };
 
 pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
-    const state = try db.load();
-    const paused = try db.pausedRepos();
-    const conn = try sqlite.Db.open(a, db.dir);
+    const conn = try db.connect();
     defer conn.close();
+    const state = try db.loadFrom(conn);
+    const paused = try db.pausedReposFrom(conn);
     const decisions = try db.decisionsFrom(conn, now - decision_window);
     var items: std.ArrayList(Item) = .empty;
     for (state.entries) |entry| {
@@ -207,7 +207,7 @@ pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
 pub fn find(a: A, db: store.Store, entry: core.Entry, number: u32, head: []const u8, now: i64) !?Item {
     for (entry.seen) |pull| {
         if (pull.number != number or !std.mem.eql(u8, pull.head, head)) continue;
-        const conn = try sqlite.Db.open(a, db.dir);
+        const conn = try db.connect();
         defer conn.close();
         return itemFor(a, conn, entry, pull, try db.decisionsFrom(conn, now - decision_window));
     }
