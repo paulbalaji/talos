@@ -638,7 +638,7 @@ fn followupRows(a: A, followups: []const followup.Job) ![]const FollowupRow {
 }
 
 pub fn followupsJson(a: A, db: store.Store) ![]const u8 {
-    return io.json(a, try followupRows(a, try db.loadFollowups()));
+    return io.json(a, try followupRows(a, (try db.readSettings()).followups));
 }
 
 pub fn stateJson(a: A, db: store.Store, include_history: bool, now: i64) ![]const u8 {

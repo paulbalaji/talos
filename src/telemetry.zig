@@ -234,9 +234,13 @@ fn readRecords(a: io.A, root: std.Io.Dir, comptime table: []const u8, comptime R
     } else {
         try rows.bind(.{ query.since, until, limit });
     }
+    // Keep the growing row buffer out of the request arena, which also owns
+    // the decoded fields and cannot reclaim earlier buffers between rows.
+    const scratch = std.heap.page_allocator;
     var found: std.ArrayList(Record) = .empty;
-    while (try rows.step()) try found.append(a, try io.parse(a, Record, rows.bytes(0)));
-    return found.toOwnedSlice(a);
+    defer found.deinit(scratch);
+    while (try rows.step()) try found.append(scratch, try io.parse(a, Record, rows.bytes(0)));
+    return a.dupe(Record, found.items);
 }
 
 const sample: Event = .{

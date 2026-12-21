@@ -35,6 +35,12 @@ const StateSettings = struct {
     default_engines: []const core.Engine = &.{.codex},
     queue_budget: queue.Budget = .{},
     followups: []followup.Job = &.{},
+
+    fn validate(self: StateSettings, entries: []const core.Entry) !void {
+        if (self.version != 1) return error.UnsupportedStateVersion;
+        try core.validateEngines(self.default_engines);
+        try self.queue_budget.validate(entries);
+    }
 };
 
 const migration_key = "legacy_state_imported";
@@ -175,7 +181,7 @@ pub const Store = struct {
         try db.commit();
     }
 
-    fn connect(self: Store) !sqlite.Db {
+    pub fn connect(self: Store) !sqlite.Db {
         return sqlite.Db.open(self.a, self.dir);
     }
 
@@ -197,6 +203,10 @@ pub const Store = struct {
     pub fn load(self: Store) !State {
         const db = try self.connect();
         defer db.close();
+        return self.loadFrom(db);
+    }
+
+    pub fn loadFrom(self: Store, db: sqlite.Db) !State {
         try db.beginRead();
         errdefer db.rollback();
         const state = try loadState(db, self.a);
@@ -204,12 +214,12 @@ pub const Store = struct {
         return state;
     }
 
-    pub fn loadFollowups(self: Store) ![]const followup.Job {
+    pub fn readSettings(self: Store) !StateSettings {
         const db = try self.connect();
         defer db.close();
-        const settings = (try loadSettings(db, self.a)) orelse return &.{};
-        if (settings.version != 1) return error.UnsupportedStateVersion;
-        return settings.followups;
+        const settings = (try loadSettings(db, self.a)) orelse return .{};
+        try settings.validate(&.{});
+        return settings;
     }
 
     pub fn save(self: Store, state: *const State) !void {
@@ -230,6 +240,10 @@ pub const Store = struct {
     pub fn pausedRepos(self: Store) ![]const []const u8 {
         const db = try self.connect();
         defer db.close();
+        return self.pausedReposFrom(db);
+    }
+
+    pub fn pausedReposFrom(self: Store, db: sqlite.Db) ![]const []const u8 {
         const rows = try db.prepare("SELECT name FROM paused_repository");
         defer rows.close();
         var names: std.ArrayList([]const u8) = .empty;
@@ -374,12 +388,20 @@ pub const Store = struct {
 
     /// The newest 5000 decisions made at or after `since`, oldest first.
     pub fn decisions(self: Store, since: i64) ![]const HumanDecision {
-        return self.readDecisions("SELECT * FROM (SELECT " ++ decision_columns ++ " FROM human_decision WHERE at>=? ORDER BY id DESC LIMIT 5000) ORDER BY id", .{since});
+        const db = try self.connect();
+        defer db.close();
+        return self.decisionsFrom(db, since);
+    }
+
+    pub fn decisionsFrom(self: Store, db: sqlite.Db, since: i64) ![]const HumanDecision {
+        return self.readDecisions(db, "SELECT * FROM (SELECT " ++ decision_columns ++ " FROM human_decision WHERE at>=? ORDER BY id DESC LIMIT 5000) ORDER BY id", .{since});
     }
 
     /// Approvals the watcher still has to post or confirm.
     pub fn dueApprovals(self: Store) ![]const HumanDecision {
-        return self.readDecisions("SELECT " ++ decision_columns ++ " FROM human_decision WHERE status IN ('requested','pending') ORDER BY id", .{});
+        const db = try self.connect();
+        defer db.close();
+        return self.readDecisions(db, "SELECT " ++ decision_columns ++ " FROM human_decision WHERE status IN ('requested','pending') ORDER BY id", .{});
     }
 
     /// Move an approval from `from` to `to`. False when another writer moved it first.
@@ -522,25 +544,21 @@ pub const Store = struct {
     pub const ThreadFinding = struct { thread_id: []const u8, path: []const u8, line: u32, body: []const u8 };
 
     /// Talos findings that started a thread on this PR.
-    pub fn threadFindings(self: Store, repo: []const u8, pr: u32) ![]const ThreadFinding {
-        const db = try self.connect();
-        defer db.close();
+    pub fn threadFindings(db: sqlite.Db, a: A, repo: []const u8, pr: u32) ![]const ThreadFinding {
         const rows = try db.prepare("SELECT thread_id, path, line, body FROM finding WHERE repo=? AND pr=? AND published='inline' AND thread_id IS NOT NULL ORDER BY id");
         defer rows.close();
         try rows.bind(.{ repo, pr });
         var list: std.ArrayList(ThreadFinding) = .empty;
-        while (try rows.step()) try list.append(self.a, .{
-            .thread_id = try self.a.dupe(u8, rows.bytes(0)),
-            .path = try self.a.dupe(u8, rows.bytes(1)),
+        while (try rows.step()) try list.append(a, .{
+            .thread_id = try a.dupe(u8, rows.bytes(0)),
+            .path = try a.dupe(u8, rows.bytes(1)),
             .line = std.math.cast(u32, rows.int(2)) orelse 0,
-            .body = try self.a.dupe(u8, rows.bytes(3)),
+            .body = try a.dupe(u8, rows.bytes(3)),
         });
         return list.items;
     }
 
-    fn readDecisions(self: Store, comptime sql: [:0]const u8, parameters: anytype) ![]const HumanDecision {
-        const db = try self.connect();
-        defer db.close();
+    fn readDecisions(self: Store, db: sqlite.Db, comptime sql: [:0]const u8, parameters: anytype) ![]const HumanDecision {
         const rows = try db.prepare(sql);
         defer rows.close();
         try rows.bind(parameters);
@@ -637,12 +655,6 @@ pub const Store = struct {
     }
 };
 
-fn validate(state: State) !void {
-    if (state.version != 1) return error.UnsupportedStateVersion;
-    try core.validateEngines(state.default_engines);
-    try state.queue_budget.validate(state.entries);
-}
-
 fn loadSettings(db: sqlite.Db, a: A) !?StateSettings {
     const raw = (try db.setting(a, state_key)) orelse return null;
     defer a.free(raw);
@@ -672,20 +684,20 @@ fn loadState(db: sqlite.Db, a: A) !State {
         .followups = settings.followups,
         .entries = try entries.toOwnedSlice(a),
     };
-    try validate(state);
+    try settings.validate(state.entries);
     return state;
 }
 
 fn saveState(db: sqlite.Db, state: *const State) !void {
-    try validate(state.*);
-    var json: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
-    defer json.deinit();
     const settings: StateSettings = .{
         .version = state.version,
         .default_engines = state.default_engines,
         .queue_budget = state.queue_budget,
         .followups = state.followups,
     };
+    try settings.validate(state.entries);
+    var json: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer json.deinit();
     std.json.Stringify.value(settings, .{}, &json.writer) catch return error.OutOfMemory;
     try db.setSetting(state_key, json.written());
 
@@ -807,7 +819,7 @@ fn putResult(db: sqlite.Db, repo: []const u8, number: u32, changed_at: i64, data
     , .{ repo, number, changed_at, data });
 }
 
-fn readResultRow(db: sqlite.Db, a: A, repo: []const u8, number: u32) !?core.Result {
+pub fn readResultRow(db: sqlite.Db, a: A, repo: []const u8, number: u32) !?core.Result {
     const row = try db.prepare("SELECT payload FROM review_result WHERE repo=? AND number=?");
     defer row.close();
     try row.bind(.{ repo, number });
@@ -958,6 +970,31 @@ fn confirmExplanation(explanation: *?core.Explanation, followup_id: []const u8, 
     return true;
 }
 
+test "settings reads validate the scheduler without loading unrelated queue rows" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try io.temp(a);
+    defer std.Io.Dir.cwd().deleteTree(io.system(), root) catch {};
+    var store = try Store.open(a, root);
+    defer store.dir.close(io.system());
+    const db = try store.connect();
+    defer db.close();
+
+    try t.expectEqual(core.Engine.codex, (try store.readSettings()).default_engines[0]);
+    try db.exec("INSERT INTO repository VALUES ('example/repo', 0, 'null')");
+    try db.setSetting(state_key, "{\"default_engines\":[\"claude\"]}");
+    try t.expectEqual(core.Engine.claude, (try store.readSettings()).default_engines[0]);
+    try t.expectError(error.UnexpectedToken, store.load());
+    try db.setSetting(state_key, "{\"version\":2}");
+    try t.expectError(error.UnsupportedStateVersion, store.readSettings());
+    try db.setSetting(state_key, "{\"default_engines\":[]}");
+    try t.expectError(error.UnknownReviewer, store.readSettings());
+    try db.setSetting(state_key, "{\"queue_budget\":{\"limit\":0}}");
+    try t.expectError(error.InvalidReviewBudget, store.readSettings());
+}
+
 test "only the posted thread root appears in the queue and receives the outcome" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -979,7 +1016,7 @@ test "only the posted thread root appears in the queue and receives the outcome"
     } }, 2);
     thread.outcome = "fixed";
     try recordFindings(db, repo, 42, .{ .threads = &.{thread} }, 3);
-    const roots = try store.threadFindings(repo, 42);
+    const roots = try Store.threadFindings(db, a, repo, 42);
     try t.expectEqual(@as(usize, 1), roots.len);
     try t.expectEqualStrings("Posted", roots[0].body);
     const rows = try db.prepare("SELECT outcome FROM finding ORDER BY id");

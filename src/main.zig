@@ -1197,13 +1197,8 @@ const Main = struct {
         }
     }
 
-    fn defaults(self: Main, state: *store.State, args: []const []const u8) !void {
-        if (args.len != 0) {
-            if (args.len != 2 or !eq(u8, args[0], "--engine")) return error.Usage;
-            state.default_engines = try parseEngines(self.a, args[1]);
-            try self.db.save(state);
-        }
-        try self.out("Default reviewers for new repos {s}\n", .{try engineNames(self.a, state.default_engines)});
+    fn showDefaults(self: Main, engines: []const core.Engine) !void {
+        try self.out("Default reviewers for new repos {s}\n", .{try engineNames(self.a, engines)});
     }
 
     fn adapter(self: Main, entry: *core.Entry, state: *const store.State, gh_env: *std.process.Environ.Map) !Adapter {
@@ -1397,13 +1392,13 @@ const Main = struct {
         };
     }
 
-    fn followupStatus(self: Main, state: store.State, args: []const []const u8) !void {
+    fn followupStatus(self: Main, jobs: []const followup.Job, args: []const []const u8) !void {
         if (args.len != 0) {
             if (args.len != 1 or !eq(u8, args[0], "--json")) return error.Usage;
-            return self.out("{s}\n", .{try io.json(self.a, state.followups)});
+            return self.out("{s}\n", .{try io.json(self.a, jobs)});
         }
-        if (state.followups.len == 0) return self.out("No followups queued.\n", .{});
-        for (state.followups) |job| {
+        if (jobs.len == 0) return self.out("No followups queued.\n", .{});
+        for (jobs) |job| {
             const source_url = try job.source.url(self.a);
             const draft_url = if (job.pr) |pr| try io.fmt(self.a, "  https://github.com/{s}/pull/{d}", .{ job.source.repo, pr }) else "";
             try self.out("{s}  {s}{s}\n", .{ source_url, if (job.paused) "paused" else @tagName(job.stage), draft_url });
@@ -2538,13 +2533,13 @@ const Main = struct {
         if (json_output) try self.out("]\n", .{});
     }
 
-    fn showUsage(self: Main, state: *const store.State, current: usage_meter.Snapshot) !void {
+    fn showUsage(self: Main, budget: queue.Budget, current: usage_meter.Snapshot) !void {
         const now = io.timestamp();
         var data = current;
         for (std.meta.tags(core.Engine)) |engine| {
             const count = data.get(engine);
             const cap = if (count.limit == 0) "unlimited" else try io.fmt(self.a, "{d}", .{count.limit});
-            const cooldown = state.queue_budget.providerRetry(engine);
+            const cooldown = budget.providerRetry(engine);
             try self.out("{s}  {d}/{s} starts today (UTC)  |  {d} tracked total  |  cooldown {s}\n", .{
                 @tagName(engine), count.starts, cap, count.total_starts, try formatTime(self.a, if (cooldown > now) cooldown else 0),
             });
@@ -2875,7 +2870,7 @@ const Main = struct {
             return self.out("{s}\n", .{try dashboard_data.metricsJson(self.a, self.db, days orelse 30, offset orelse 0, io.timestamp())});
         }
         if (eq(u8, cmd, "followup") and params.len > 0 and eq(u8, params[0], "status"))
-            return self.followupStatus(try self.db.load(), params[1..]);
+            return self.followupStatus((try self.db.readSettings()).followups, params[1..]);
         if (eq(u8, cmd, "status")) {
             var state = try self.db.load();
             return self.status(&state, params);
@@ -2887,18 +2882,12 @@ const Main = struct {
             const candidate = try self.db.readResult(entry.repo.name, try prNumber(params[1]));
             return self.out("{s}\n", .{candidate});
         }
-        if (eq(u8, cmd, "usage") and params.len == 0) {
-            const state = try self.db.load();
-            return self.showUsage(&state, try usage_meter.load(self.a, self.db.dir, io.timestamp()));
-        }
-        if (eq(u8, cmd, "defaults") and params.len == 0) {
-            var state = try self.db.load();
-            return self.defaults(&state, params);
-        }
-        if (eq(u8, cmd, "queue-budget") and params.len == 0) {
-            const state = try self.db.load();
-            return self.showQueueBudget(state.queue_budget);
-        }
+        if (eq(u8, cmd, "usage") and params.len == 0)
+            return self.showUsage((try self.db.readSettings()).queue_budget, try usage_meter.load(self.a, self.db.dir, io.timestamp()));
+        if (eq(u8, cmd, "defaults") and params.len == 0)
+            return self.showDefaults((try self.db.readSettings()).default_engines);
+        if (eq(u8, cmd, "queue-budget") and params.len == 0)
+            return self.showQueueBudget((try self.db.readSettings()).queue_budget);
         if (eq(u8, cmd, "shadow-candidates")) {
             if (params.len != 2 or !eq(u8, params[0], "import")) return error.Usage;
             switch (try shadow_check.importFile(self.a, self.db, params[1], io.timestamp())) {
@@ -2969,14 +2958,19 @@ const Main = struct {
         if (eq(u8, cmd, "scan")) return self.scanNow(&state, params);
         if (eq(u8, cmd, "add")) return self.add(&state, params);
         if (eq(u8, cmd, "followup")) return self.followupCommand(&state, params);
-        if (eq(u8, cmd, "defaults")) return self.defaults(&state, params);
+        if (eq(u8, cmd, "defaults")) {
+            if (params.len != 2 or !eq(u8, params[0], "--engine")) return error.Usage;
+            state.default_engines = try parseEngines(self.a, params[1]);
+            try self.db.save(&state);
+            return self.showDefaults(state.default_engines);
+        }
         if (eq(u8, cmd, "queue-budget")) return self.setQueueBudget(&state, params);
         if (eq(u8, cmd, "usage") and params.len == 2) {
             const engine = std.meta.stringToEnum(core.Engine, params[0]) orelse return error.UnknownReviewer;
             var current = try usage_meter.load(self.a, self.db.dir, io.timestamp());
             current.get(engine).limit = std.fmt.parseUnsigned(u32, params[1], 10) catch return error.InvalidProviderBudget;
             try usage_meter.save(self.db.dir, current);
-            return self.showUsage(&state, current);
+            return self.showUsage(state.queue_budget, current);
         }
         if (eq(u8, cmd, "run-once")) return self.withUsage(&state, lock, params);
         if (eq(u8, cmd, "stack")) return self.registerStack(&state, params);
