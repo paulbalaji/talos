@@ -1147,7 +1147,7 @@ pub const Session = struct {
             .session = self.id,
             .deadline_seconds = 1,
         });
-        const readable = if (reader.load()) |_| true else |_| false;
+        const readable = findings.len != 0 and (if (reader.load()) |_| true else |_| false);
         var kept = std.json.Array.init(a);
         var verified: std.ArrayList(u8) = .empty;
         // Reruns re-verify the same lines. Keep one copy so synthesis sees new windows within its limit.
@@ -1251,27 +1251,14 @@ fn verifyFinding(a: A, reader: *const Server, finding: std.json.Value, served: [
     const raw_quote = stringArg(finding.object, "source_quote") orelse return null;
     const quote = std.mem.trim(u8, raw_quote, " \t");
     if (quote.len < 8 or quote.len > 240 or std.mem.indexOfAny(u8, quote, "\r\n") != null) return null;
-    if (servablePath(path) != null) return null;
-    const entry = switch (reader.resolve(path)) {
-        .file => |entry| entry,
-        else => return null,
-    };
-    if (entry.missing or (entry.size orelse return null) > blob_limit) return null;
-    const blob = reader.run(a, &.{ "cat-file", "blob", entry.oid }, "", blob_limit + 1) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return null,
-    };
-    if (std.mem.indexOfScalar(u8, blob, 0) != null or !std.unicode.utf8ValidateSlice(blob)) return null;
-    var lines: std.ArrayList([]const u8) = .empty;
-    var split = std.mem.splitScalar(u8, blob, '\n');
-    while (split.next()) |text| try lines.append(a, text);
-    const count = lineCount(blob);
+    const lines = try pinnedLines(a, reader, path) orelse return null;
+    const count: u32 = @intCast(lines.len);
     // Prefer the stated line, then its nearest neighbours.
     const matched: u32 = found: for ([_]i64{ 0, -1, 1, -2, 2 }) |offset| {
         const candidate = @as(i64, line) + offset;
         if (candidate < 1 or candidate > count) continue;
         const number: u32 = @intCast(candidate);
-        if (std.mem.indexOf(u8, lines.items[number - 1], quote) == null) continue;
+        if (std.mem.indexOf(u8, lines[number - 1], quote) == null) continue;
         if (rangeServes(served, path, number)) break :found number;
     } else return null;
     const first = matched -| verified_window;
@@ -1279,7 +1266,7 @@ fn verifyFinding(a: A, reader: *const Server, finding: std.json.Value, served: [
     const end = @min(matched + verified_window, count);
     var window: std.ArrayList(u8) = .empty;
     try window.print(a, "Pinned head file {s}, lines {d}-{d}:\n", .{ path, start, end });
-    for (lines.items[start - 1 .. end]) |text| {
+    for (lines[start - 1 .. end]) |text| {
         try window.appendSlice(a, text[0..core.safePrefix(text, display_line_limit)]);
         try window.append(a, '\n');
     }
