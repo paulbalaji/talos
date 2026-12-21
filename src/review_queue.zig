@@ -5,6 +5,7 @@ const build_options = @import("build_options");
 const core = @import("core.zig");
 const io = @import("io.zig");
 const store = @import("store.zig");
+const sqlite = @import("sqlite.zig");
 const A = io.A;
 const HumanDecision = store.HumanDecision;
 const Class = HumanDecision.Class;
@@ -166,7 +167,9 @@ pub const Snapshot = struct { at: i64, items: []const Item, recent: []const Rece
 pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
     const state = try db.load();
     const paused = try db.pausedRepos();
-    const decisions = try db.decisions(now - decision_window);
+    const conn = try sqlite.Db.open(a, db.dir);
+    defer conn.close();
+    const decisions = try db.decisionsFrom(conn, now - decision_window);
     var items: std.ArrayList(Item) = .empty;
     for (state.entries) |entry| {
         const stopped = for (paused) |name| {
@@ -174,7 +177,7 @@ pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
         } else false;
         if (stopped) continue;
         for (entry.seen) |pull| {
-            if (try itemFor(a, db, entry, pull, decisions)) |item| {
+            if (try itemFor(a, conn, entry, pull, decisions)) |item| {
                 try items.append(a, item);
             }
         }
@@ -204,15 +207,17 @@ pub fn snapshot(a: A, db: store.Store, now: i64) !Snapshot {
 pub fn find(a: A, db: store.Store, entry: core.Entry, number: u32, head: []const u8, now: i64) !?Item {
     for (entry.seen) |pull| {
         if (pull.number != number or !std.mem.eql(u8, pull.head, head)) continue;
-        return itemFor(a, db, entry, pull, try db.decisions(now - decision_window));
+        const conn = try sqlite.Db.open(a, db.dir);
+        defer conn.close();
+        return itemFor(a, conn, entry, pull, try db.decisionsFrom(conn, now - decision_window));
     }
     return null;
 }
 
-fn itemFor(a: A, db: store.Store, entry: core.Entry, pull: core.Seen, decisions: []const HumanDecision) !?Item {
+fn itemFor(a: A, db: sqlite.Db, entry: core.Entry, pull: core.Seen, decisions: []const HumanDecision) !?Item {
     if (!queueable(entry, pull)) return null;
     const job = heldJob(entry, pull) orelse return null;
-    const saved = (try db.loadResult(entry.repo.name, pull.number)) orelse return null;
+    const saved = (try store.readResultRow(db, a, entry.repo.name, pull.number)) orelse return null;
     const verdict = latestVerdict(saved, pull.head) orelse return null;
     const class = classify(verdict.event, verdict.detail) orelse return null;
     var approval_issue: ?[]const u8 = null;
@@ -275,7 +280,7 @@ pub fn blockingGaps(a: A, gaps: []const []const u8, nonblocking: []const []const
 }
 
 /// Unresolved threads the last review left open or could not agree on.
-fn openThreads(a: A, db: store.Store, repo: []const u8, job: core.Job, pull: core.Seen, decisions: []const HumanDecision) ![]const Thread {
+fn openThreads(a: A, db: sqlite.Db, repo: []const u8, job: core.Job, pull: core.Seen, decisions: []const HumanDecision) ![]const Thread {
     const record = job.last_review orelse return &.{};
     if (!std.mem.eql(u8, record.head, pull.head)) return &.{};
     var threads: std.ArrayList(Thread) = .empty;
@@ -292,7 +297,7 @@ fn openThreads(a: A, db: store.Store, repo: []const u8, job: core.Job, pull: cor
         try threads.append(a, thread);
     }
     if (threads.items.len == 0) return &.{};
-    for (try db.threadFindings(repo, pull.number)) |known| {
+    for (try store.Store.threadFindings(db, a, repo, pull.number)) |known| {
         for (threads.items) |*thread| {
             if (!std.mem.eql(u8, thread.id, known.thread_id)) continue;
             thread.path = known.path;
@@ -698,18 +703,18 @@ test "the queue holds coverage-only and thread-only heads from someone else" {
     const entry = &coverage.state.entries[0];
     for ([_][]const u8{ "Reviewer", "" }) |author| {
         entry.seen[0].author = author;
-        try t.expect(try itemFor(a, coverage.db, entry.*, entry.seen[0], &.{}) == null);
+        try t.expect(try find(a, coverage.db, entry.*, 42, entry.seen[0].head, epoch) == null);
         try t.expect(entering(entry.*, 42, .{ .commit_id = test_head, .event = .COMMENT, .body = "", .comments = &.{}, .explanation = heldOn(&.{.limited_coverage}) }) == null);
     }
     entry.seen[0].author = "author";
     try entry.setIgnored(a, 42, true);
-    try t.expect(try itemFor(a, coverage.db, entry.*, entry.seen[0], &.{}) == null);
+    try t.expect(try find(a, coverage.db, entry.*, 42, entry.seen[0].head, epoch) == null);
     try entry.setIgnored(a, 42, false);
     entry.jobs[0].phase = .pending;
-    try t.expect(try itemFor(a, coverage.db, entry.*, entry.seen[0], &.{}) == null);
+    try t.expect(try find(a, coverage.db, entry.*, 42, entry.seen[0].head, epoch) == null);
     entry.jobs[0].phase = .complete;
     entry.seen[0].head = test_base;
-    try t.expect(try itemFor(a, coverage.db, entry.*, entry.seen[0], &.{}) == null);
+    try t.expect(try find(a, coverage.db, entry.*, 42, entry.seen[0].head, epoch) == null);
     entry.seen[0].head = test_head;
     try coverage.db.save(&coverage.state);
     try coverage.db.setPaused(test_repo.name, true);

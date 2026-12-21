@@ -380,12 +380,20 @@ pub const Store = struct {
 
     /// The newest 5000 decisions made at or after `since`, oldest first.
     pub fn decisions(self: Store, since: i64) ![]const HumanDecision {
-        return self.readDecisions("SELECT * FROM (SELECT " ++ decision_columns ++ " FROM human_decision WHERE at>=? ORDER BY id DESC LIMIT 5000) ORDER BY id", .{since});
+        const db = try self.connect();
+        defer db.close();
+        return self.decisionsFrom(db, since);
+    }
+
+    pub fn decisionsFrom(self: Store, db: sqlite.Db, since: i64) ![]const HumanDecision {
+        return self.readDecisions(db, "SELECT * FROM (SELECT " ++ decision_columns ++ " FROM human_decision WHERE at>=? ORDER BY id DESC LIMIT 5000) ORDER BY id", .{since});
     }
 
     /// Approvals the watcher still has to post or confirm.
     pub fn dueApprovals(self: Store) ![]const HumanDecision {
-        return self.readDecisions("SELECT " ++ decision_columns ++ " FROM human_decision WHERE status IN ('requested','pending') ORDER BY id", .{});
+        const db = try self.connect();
+        defer db.close();
+        return self.readDecisions(db, "SELECT " ++ decision_columns ++ " FROM human_decision WHERE status IN ('requested','pending') ORDER BY id", .{});
     }
 
     /// Move an approval from `from` to `to`. False when another writer moved it first.
@@ -528,25 +536,21 @@ pub const Store = struct {
     pub const ThreadFinding = struct { thread_id: []const u8, path: []const u8, line: u32, body: []const u8 };
 
     /// Talos findings that started a thread on this PR.
-    pub fn threadFindings(self: Store, repo: []const u8, pr: u32) ![]const ThreadFinding {
-        const db = try self.connect();
-        defer db.close();
+    pub fn threadFindings(db: sqlite.Db, a: A, repo: []const u8, pr: u32) ![]const ThreadFinding {
         const rows = try db.prepare("SELECT thread_id, path, line, body FROM finding WHERE repo=? AND pr=? AND published='inline' AND thread_id IS NOT NULL ORDER BY id");
         defer rows.close();
         try rows.bind(.{ repo, pr });
         var list: std.ArrayList(ThreadFinding) = .empty;
-        while (try rows.step()) try list.append(self.a, .{
-            .thread_id = try self.a.dupe(u8, rows.bytes(0)),
-            .path = try self.a.dupe(u8, rows.bytes(1)),
+        while (try rows.step()) try list.append(a, .{
+            .thread_id = try a.dupe(u8, rows.bytes(0)),
+            .path = try a.dupe(u8, rows.bytes(1)),
             .line = std.math.cast(u32, rows.int(2)) orelse 0,
-            .body = try self.a.dupe(u8, rows.bytes(3)),
+            .body = try a.dupe(u8, rows.bytes(3)),
         });
         return list.items;
     }
 
-    fn readDecisions(self: Store, comptime sql: [:0]const u8, parameters: anytype) ![]const HumanDecision {
-        const db = try self.connect();
-        defer db.close();
+    fn readDecisions(self: Store, db: sqlite.Db, comptime sql: [:0]const u8, parameters: anytype) ![]const HumanDecision {
         const rows = try db.prepare(sql);
         defer rows.close();
         try rows.bind(parameters);
@@ -807,7 +811,7 @@ fn putResult(db: sqlite.Db, repo: []const u8, number: u32, changed_at: i64, data
     , .{ repo, number, changed_at, data });
 }
 
-fn readResultRow(db: sqlite.Db, a: A, repo: []const u8, number: u32) !?core.Result {
+pub fn readResultRow(db: sqlite.Db, a: A, repo: []const u8, number: u32) !?core.Result {
     const row = try db.prepare("SELECT payload FROM review_result WHERE repo=? AND number=?");
     defer row.close();
     try row.bind(.{ repo, number });
@@ -1004,7 +1008,7 @@ test "only the posted thread root appears in the queue and receives the outcome"
     } }, 2);
     thread.outcome = "fixed";
     try recordFindings(db, repo, 42, .{ .threads = &.{thread} }, 3);
-    const roots = try store.threadFindings(repo, 42);
+    const roots = try Store.threadFindings(db, a, repo, 42);
     try t.expectEqual(@as(usize, 1), roots.len);
     try t.expectEqualStrings("Posted", roots[0].body);
     const rows = try db.prepare("SELECT outcome FROM finding ORDER BY id");
