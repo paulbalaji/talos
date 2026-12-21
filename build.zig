@@ -20,6 +20,8 @@ pub fn build(b: *std.Build) void {
 }
 
 fn gitRevision(b: *std.Build) []const u8 {
+    // The configuration cache cannot track HEAD changes read through git.
+    b.graph.poisonCache();
     return switch (b.runFallible(&.{ "git", "-C", b.root.toString(b.allocator) catch ".", "rev-parse", "HEAD" }, .{ .stderr_behavior = .ignore })) {
         .success => |output| std.mem.trim(u8, output, " \t\r\n"),
         else => "unknown",
