@@ -77,11 +77,30 @@ fn counter(map: std.json.ObjectMap, name: []const u8) ?u64 {
     };
 }
 
+// Only retain recognized terminal metadata, never arbitrary provider text.
+fn label(value: std.json.Value, allowed: []const []const u8) ?[]const u8 {
+    if (value != .string) return null;
+    for (allowed) |name| if (io.eq(u8, value.string, name)) return name;
+    return null;
+}
+
+fn reportedCost(value: std.json.Value) ?f64 {
+    const cost: f64 = switch (value) {
+        .integer => |n| @floatFromInt(n),
+        .float => |n| n,
+        else => return null,
+    };
+    return if (std.math.isFinite(cost) and cost >= 0) cost else null;
+}
+
 pub fn report(a: io.A, output: []const u8) shared.Report {
     const Terminal = struct {
         type: []const u8,
         is_error: bool,
+        total_cost_usd: std.json.Value = .null,
         usage: ?struct {
+            speed: std.json.Value = .null,
+            service_tier: std.json.Value = .null,
             input_tokens: ?u64 = null,
             output_tokens: ?u64 = null,
             cache_read_input_tokens: ?u64 = null,
@@ -93,8 +112,10 @@ pub fn report(a: io.A, output: []const u8) shared.Report {
     defer parsed.deinit();
     if (!io.eq(u8, parsed.value.type, "result")) return .{};
 
-    var captured: shared.Report = .{};
+    var captured: shared.Report = .{ .total_cost_usd = reportedCost(parsed.value.total_cost_usd) };
     if (parsed.value.usage) |usage| {
+        captured.speed = label(usage.speed, &.{ "standard", "fast" });
+        captured.service_tier = label(usage.service_tier, &.{ "standard", "priority", "batch" });
         const tokens: telemetry.Tokens = .{
             .input = totalInput(usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens),
             .output = usage.output_tokens,
