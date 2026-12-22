@@ -15,18 +15,19 @@
   font: 18px/1.5 Lato, system-ui, sans-serif;
 }
 * { box-sizing: border-box }
+body > svg { position: absolute; width: 0; height: 0 }
 body { margin: auto; width: min(90%, 1160px) }
 [hidden] { display: none }
-a, button, select { color: inherit; cursor: pointer }
+a, button { color: inherit; cursor: pointer }
 a { text-decoration: none }
 a:hover { color: var(--red) }
 :focus-visible { outline: 2px solid #8ce5ff; outline-offset: 3px }
-header, nav, footer, .logo, .providers, .providers span, .actions, .bar, .row {
+header, nav, footer, .logo, .providers, .providers a, .actions, .bar, .row {
   display: flex;
   align-items: center;
   gap: 24px;
 }
-header, footer, nav, .actions, .sublink, label, select, button { font: 14px/1.5 var(--mono) }
+header, footer, nav, .actions, .sublink, .picker, button { font: 14px/1.5 var(--mono) }
 header, .bar, .row { justify-content: space-between }
 header { height: 84px; border-bottom: 1px solid var(--line) }
 .logo { font: 800 30px Doto, sans-serif; gap: 6px; text-transform: uppercase }
@@ -38,20 +39,21 @@ h1, h2, h3, p, pre { margin: 0 }
   align-items: center;
   padding: 40px 0 52px;
 }
-.helmet { width: 100%; height: auto }
+.helmet { position: relative }
+.helmet img { width: 100%; height: auto; display: block }
 h1 { font-size: clamp(44px, 5.4vw, 70px); letter-spacing: -.036em; line-height: 1.06 }
 h1 span, .accent, #engine { color: var(--red) }
 p { color: var(--muted); max-width: 52ch }
 .hero p { font-size: clamp(18px, 1.6vw, 21px); margin: 22px 0; max-width: 48ch }
 .providers { gap: 18px; font: 14px var(--mono) }
-.providers span { gap: 7px }
-.providers svg { width: 22px; height: 22px }
+.providers a { gap: 7px; padding: 8px 0 }
+.providers svg, .picker svg { width: 22px; height: 22px }
 .actions { gap: 12px; margin-top: 36px }
-.actions a, select { padding: 13px 20px; border: 1px solid var(--line); border-radius: 4px }
-.actions a:hover, select:hover { border-color: var(--red) }
+.actions a { padding: 13px 20px; border: 1px solid var(--line); border-radius: 4px }
+.actions a:hover { border-color: var(--red) }
 .actions .primary { background: var(--red); color: #100307; border-color: var(--red); font-weight: bold }
 .actions .primary:hover { background: #ff829a }
-section { scroll-margin-top: 28px }
+section, #preview { scroll-margin-top: 28px }
 h2 { font-size: 32px; letter-spacing: -.03em }
 .label { color: var(--muted); text-transform: uppercase; letter-spacing: .08em; font: 12px var(--mono) }
 .label::before { content: "◈ "; color: var(--red) }
@@ -88,10 +90,55 @@ article pre { margin: 15px 0 }
 h3 { font: 17px var(--mono); color: var(--red); margin-bottom: 14px }
 p + p { margin-top: 12px }
 .step pre { background: var(--surface); border: 1px solid var(--line); border-radius: 4px }
-.step button { display: block; margin: 0 0 8px auto; color: var(--red) }
-.step button:hover { color: white }
-label { color: var(--muted); display: block; margin-bottom: 16px }
-select { background: var(--surface); color: white; margin-left: 10px; padding: 8px }
+.demo-action, .copy {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--red);
+  padding: 9px 14px;
+  margin-top: 18px;
+}
+.copy { display: block; margin: 0 0 8px auto }
+.demo-action:hover, .copy:hover { background: #331a26; border-color: var(--red) }
+
+.picker { display: flex; align-items: center; gap: 14px; color: var(--muted); margin-bottom: 16px }
+.menu { position: relative; width: min(240px, 100%) }
+.menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px;
+  border-radius: 4px;
+  color: var(--text);
+}
+#choose { background: var(--surface); border: 1px solid #4e5a66 }
+#choose:is(:hover,[aria-expanded="true"]) { border-color: var(--red) }
+#choose::after {
+  content: "";
+  margin: -4px 4px 0 auto;
+  width: 7px;
+  height: 7px;
+  border: solid var(--red);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+#choose[aria-expanded="true"]::after { transform: translateY(4px) rotate(225deg) }
+#options {
+  position: absolute;
+  z-index: 2;
+  inset: calc(100% + 6px) 0 auto;
+  padding: 4px;
+  background: #10161c;
+  border: 1px solid #46515c;
+  box-shadow: 0 12px 36px #000a;
+  border-radius: 5px;
+}
+#options.above { inset: auto 0 calc(100% + 6px) }
+#options button { outline-offset: -2px }
+#options button:hover { background: #232c35 }
+#options [aria-checked="true"] { background: #321925; color: #ff99ab }
+#options [aria-checked="true"]::after { content: "✓"; margin-left: auto; color: var(--red) }
+.picker[hidden] { display: none }
 footer { border-top: 1px solid var(--line); padding: 32px 0; color: var(--muted) }
 footer a:first-child { margin-right: auto }
 
@@ -115,7 +162,7 @@ footer a:first-child { margin-right: auto }
   .hero { display: flex; flex-direction: column-reverse; gap: 16px }
   h1 { font-size: min(10vw, 56px) }
   .providers { font-size: clamp(11px, 3vw, 14px); gap: 12px; flex-wrap: wrap }
-  .providers span { gap: 4px }
+  .providers a { gap: 4px }
   .providers svg { width: 18px; height: 18px }
   .actions { gap: 8px; margin-top: 26px; flex-wrap: wrap }
   .actions a { padding: 12px }
@@ -129,4 +176,38 @@ footer a:first-child { margin-right: auto }
   #install { margin: 60px 0 }
   .step > :last-child { margin-top: 20px }
   .step { padding-top: 20px }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth }
+  a, button, #choose::after, .providers svg {
+    transition: color .16s, background-color .16s, border-color .16s, transform .2s, box-shadow .2s;
+  }
+  .actions a:hover, .demo-action:hover, .providers a:hover svg { transform: translateY(-2px) }
+  .actions a:active, .demo-action:active, .copy:active { transform: scale(.97) }
+  #options, article, #original, #fixed { animation: reveal .22s ease-out }
+  .helmet::after, .helmet:hover::before {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    left: 6%;
+    right: 6%;
+    top: 6%;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, #ff6e92, #fff2e9, #ff6e92, transparent);
+    box-shadow: 0 0 18px #ff437a;
+    opacity: 0;
+    animation: scan 1.8s .2s ease-in-out;
+  }
+  .helmet:hover::before { animation: scan 1.15s ease-in-out reverse }
+  .helmet:hover::after { visibility: hidden }
+  .hero > div:first-child { animation: reveal .45s ease-out }
+}
+@keyframes reveal {
+  from { opacity: .2; transform: translateY(6px) }
+}
+@keyframes scan {
+  0% { top: 6%; opacity: 0 }
+  25%, 75% { opacity: .9 }
+  100% { top: 94%; opacity: 0 }
 }
