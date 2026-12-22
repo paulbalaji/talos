@@ -31,16 +31,16 @@
         <h1>Pull request reviews<br><span>from your machine.</span></h1>
         <p>Talos watches your GitHub repos and reviews new commits, drafts and stacked PRs. Choose one or more reviewers and decide what gets posted.</p>
         <div class="providers">
-          <span><svg aria-hidden="true"><use href="/providers.svg#codex"/></svg>Codex</span>
-          <span><svg aria-hidden="true"><use href="/providers.svg#claude"/></svg>Claude Code</span>
-          <span><svg aria-hidden="true"><use href="/providers.svg#kimi"/></svg>Kimi Code</span>
+          <a href="#preview" data-engine="codex"><svg aria-hidden="true"><use href="#codex"/></svg>Codex</a>
+          <a href="#preview" data-engine="claude"><svg aria-hidden="true"><use href="#claude"/></svg>Claude Code</a>
+          <a href="#preview" data-engine="kimi"><svg aria-hidden="true"><use href="#kimi"/></svg>Kimi Code</a>
         </div>
         <div class="actions">
           <a class="primary" href="#install">Install Talos <span aria-hidden="true">↓</span></a>
           <a href="#demo">Explore the queue</a>
         </div>
       </div>
-      <img class="helmet" width="500" height="470" src="/helmet.svg" alt="">
+      <div class="helmet"><img width="500" height="470" src="/helmet.svg" alt=""></div>
     </section>
     <section id="demo" aria-labelledby="queue-heading">
       <div class="bar">
@@ -50,11 +50,11 @@
       <div class="console">
         <div class="queue" role="group" aria-label="Select a pull request">
           <button aria-pressed="true" aria-controls="finding">
-            <span class="row"><span>alder/relay #428</span><span class="accent">Finding</span></span>
+            <span class="row"><span>alder/relay #428</span><span id="parent-state" class="accent">Finding</span></span>
             <strong>Cap reconnect attempts</strong>
           </button>
           <button aria-pressed="false" aria-controls="stack">
-            <span class="row"><span>alder/relay #429</span><span class="amber">Waiting</span></span>
+            <span class="row"><span>alder/relay #429</span><span id="child-state" class="amber">Waiting</span></span>
             <strong>Retry dropped subscriptions</strong>
           </button>
           <button aria-pressed="false" aria-controls="clean">
@@ -65,17 +65,28 @@
         <div class="details" aria-live="polite">
           <article id="finding">
             <div class="row"><span>src/relay.ts · L84</span><span>Codex + Claude Code</span></div>
-            <pre class="diff"><code><span>- if (attempt &gt;= limit) return</span>
+            <div id="original">
+              <pre class="diff"><code><span>- if (attempt &gt;= limit) return</span>
 <span>+ if (attempt &gt; limit) return</span>
   await reconnect()</code></pre>
-            <p><b class="accent">P2.</b> Attempts start at zero. With a limit of three this calls <code>reconnect()</code> four times. Restore the inclusive check to stop before the fourth call.</p>
+              <p><b class="accent">P2.</b> Attempts start at zero. With a limit of three this calls <code>reconnect()</code> four times. Restore the inclusive check to stop before the fourth call.</p>
+            </div>
+            <div id="fixed" hidden>
+              <pre class="diff"><code><span>- if (attempt &gt; limit) return</span>
+<span>+ if (attempt &gt;= limit) return</span>
+  await reconnect()</code></pre>
+              <p><b class="green">Resolved.</b> The new commit stops after three attempts. Talos finishes the review of #428 and starts the next PR in the stack.</p>
+            </div>
+            <button class="demo-action" id="fix" hidden>Apply fix &amp; re-review</button>
           </article>
           <article id="stack">
             <div class="row"><span>Stack #431 · 2 of 2</span><span>Kimi Code</span></div>
             <pre><code>┌ #429  Retry dropped subscriptions
 └ #428  Cap reconnect attempts
   main</code></pre>
-            <p>Talos waits for the review of #428 to finish. Kimi then sees the relevant changes and findings from #428 alongside the diff for #429.</p>
+            <p id="waiting">Talos waits for the review of #428 to finish. Kimi then sees the relevant changes and findings from #428 alongside the diff for #429.</p>
+            <p id="running" hidden><b class="green">Reviewing #429.</b> Kimi can now check the subscription retry logic against the corrected reconnect limit in #428.</p>
+            <button class="demo-action" id="parent" hidden>View #428</button>
           </article>
           <article id="clean">
             <div class="row"><span>Review published</span><span>Claude Code</span></div>
@@ -102,20 +113,21 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 zig-out/bin/talos "$HOME/.local/bin/talos"
 export PATH="$HOME/.local/bin:$PATH"</code></pre>
       </div>
-      <div class="step">
+      <div class="step" id="preview">
         <div>
           <h3>02 / Preview a PR</h3>
           <p>Sign in with <code>gh auth login</code> and your reviewer CLI. Replace <code>OWNER/REPO</code> and <code>123</code> with an open PR. <code>run-once</code> never posts to GitHub.</p>
           <p>Your provider receives source and discussion from the PR. Talos stores review history in a local SQLite database.</p>
         </div>
         <div>
-          <label>Reviewer
-            <select>
-              <option value="codex">Codex</option>
-              <option value="claude">Claude Code</option>
-              <option value="kimi">Kimi Code</option>
-            </select>
-          </label>
+          <div class="picker" hidden>
+            <span id="reviewer">Reviewer</span>
+            <div class="menu">
+              <button id="choose" aria-labelledby="reviewer choose" aria-haspopup="menu" aria-expanded="false" aria-controls="options"></button>
+              <div id="options" role="menu" aria-labelledby="reviewer" hidden></div>
+            </div>
+          </div>
+          <noscript><p>For Claude Code or Kimi Code, replace <code>codex</code> with <code>claude</code> or <code>kimi</code>.</p></noscript>
           <pre><code>talos add OWNER/REPO --engine <span id="engine">codex</span>
 talos run-once OWNER/REPO 123
 talos dashboard</code></pre>
