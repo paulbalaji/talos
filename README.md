@@ -2,6 +2,8 @@
 
 Talos reviews open GitHub pull requests, including drafts, from your machine using Codex, Claude Code, or Kimi Code.
 
+[Try the simulated review queue](https://talos.pbio.xyz/#demo) · [Install Talos](https://talos.pbio.xyz/#install)
+
 [![Talos dashboard with simulated PRs, stack colors, and review progress](docs/dashboard-queue.png)](#monitor-reviews-locally)
 
 Talos baselines existing PRs and picks up new PRs and new heads. Existing drafts are baselined on upgrade and get reviewed on their next head or when marked ready. Drafts go through the same approval gates as ready PRs. Each repo can opt into comments and approvals separately.
@@ -406,5 +408,13 @@ git config core.hooksPath .githooks      # Optional local checks with Gitleaks i
 Use Conventional Commits for commit subjects and PR titles. CI checks both and runs on macOS and Linux. Keep GitHub mutation in the Zig process, leave model tools disabled, and preserve exact-commit readback and deduplication. The resolved-thread regression is based on [Hyperlane PR #10122](https://github.com/hyperlane-xyz/hyperlane-monorepo/pull/10122).
 
 Write docs with commands, expected behavior, and the conditions that change what the reader should do. The review design and docs draw on Paul's [review skills](https://github.com/paulbalaji/skills) and [writing guide](https://github.com/paulbalaji/skills/tree/main/write-like-paul).
+
+### Public website
+
+[**talos.pbio.xyz**](https://talos.pbio.xyz/) uses sample reviews. It shares fonts and icons with the local dashboard and has no connection to the watcher or its database.
+
+Run `site/build.sh` and serve `site/dist` with `python3 -m http.server 8080 --bind 127.0.0.1 --directory site/dist`. Rebuild after edits.
+
+To check the Cloudflare assets and custom domain config, run `cd site && npx --yes cf@1.1.0 deploy dist --dry-run` after building. Maintainers can deploy the same build by omitting `--dry-run`.
 
 [MIT license](LICENSE)

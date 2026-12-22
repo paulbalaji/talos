@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Review GitHub pull requests and stacks from your machine with Codex, Claude Code, or Kimi Code. Try the simulated Talos queue and run a local preview.">
+  <meta property="og:title" content="Talos · Local pull request reviews">
+  <meta property="og:description" content="Watch GitHub repos, review stacked changes and decide what gets posted.">
+  <meta property="og:image" content="https://talos.pbio.xyz/dashboard-queue.png">
+  <meta property="og:url" content="https://talos.pbio.xyz/">
+  <title>Talos · Local pull request reviews</title>
+  <link rel="canonical" href="https://talos.pbio.xyz/">
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/site.css">
+  <script src="/site.js" defer></script>
+</head>
+<body>
+  <header>
+    <a class="logo" href="/" aria-label="Talos home"><img src="/favicon.svg" alt="" width="38" height="38">Talos</a>
+    <nav aria-label="Main">
+      <a href="#demo">Demo</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/paulbalaji/talos#readme">Docs</a>
+      <a class="external" href="https://github.com/paulbalaji/talos">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <div>
+        <h1>Pull request reviews<br><span>from your machine.</span></h1>
+        <p>Talos watches your GitHub repos and reviews new commits, drafts and stacked PRs. Choose one or more reviewers and decide what gets posted.</p>
+        <div class="providers">
+          <span><svg aria-hidden="true"><use href="/providers.svg#codex"/></svg>Codex</span>
+          <span><svg aria-hidden="true"><use href="/providers.svg#claude"/></svg>Claude Code</span>
+          <span><svg aria-hidden="true"><use href="/providers.svg#kimi"/></svg>Kimi Code</span>
+        </div>
+        <div class="actions">
+          <a class="primary" href="#install">Install Talos <span aria-hidden="true">↓</span></a>
+          <a href="#demo">Explore the queue</a>
+        </div>
+      </div>
+      <img class="helmet" width="500" height="470" src="/helmet.svg" alt="">
+    </section>
+    <section id="demo" aria-labelledby="queue-heading">
+      <div class="bar">
+        <h2 id="queue-heading">Review queue</h2>
+        <span class="label">Simulated PRs</span>
+      </div>
+      <div class="console">
+        <div class="queue" role="group" aria-label="Select a pull request">
+          <button aria-pressed="true" aria-controls="finding">
+            <span class="row"><span>alder/relay #428</span><span class="accent">Finding</span></span>
+            <strong>Cap reconnect attempts</strong>
+          </button>
+          <button aria-pressed="false" aria-controls="stack">
+            <span class="row"><span>alder/relay #429</span><span class="amber">Waiting</span></span>
+            <strong>Retry dropped subscriptions</strong>
+          </button>
+          <button aria-pressed="false" aria-controls="clean">
+            <span class="row"><span>alder/cli #103</span><span class="green">Approved</span></span>
+            <strong>Rename the status command</strong>
+          </button>
+        </div>
+        <div class="details" aria-live="polite">
+          <article id="finding">
+            <div class="row"><span>src/relay.ts · L84</span><span>Codex + Claude Code</span></div>
+            <pre class="diff"><code><span>- if (attempt &gt;= limit) return</span>
+<span>+ if (attempt &gt; limit) return</span>
+  await reconnect()</code></pre>
+            <p><b class="accent">P2.</b> Attempts start at zero. With a limit of three this calls <code>reconnect()</code> four times. Restore the inclusive check to stop before the fourth call.</p>
+          </article>
+          <article id="stack">
+            <div class="row"><span>Stack #431 · 2 of 2</span><span>Kimi Code</span></div>
+            <pre><code>┌ #429  Retry dropped subscriptions
+└ #428  Cap reconnect attempts
+  main</code></pre>
+            <p>Talos waits for the review of #428 to finish. Kimi then sees the relevant changes and findings from #428 alongside the diff for #429.</p>
+          </article>
+          <article id="clean">
+            <div class="row"><span>Review published</span><span>Claude Code</span></div>
+            <pre><code><span class="green">✓</span> All 3 sections reviewed
+<span class="green">✓</span> No blocking findings or threads
+<span class="green">✓</span> Head, base and discussion unchanged</code></pre>
+            <p>Approvals are enabled for this repo. Talos checks the PR again before posting, then reads the approval back from GitHub to confirm it landed on the reviewed commit.</p>
+          </article>
+        </div>
+      </div>
+      <a class="external sublink" href="/dashboard-queue.png">See the full dashboard</a>
+    </section>
+    <section id="install" aria-labelledby="install-heading">
+      <h2 id="install-heading">Run your first review</h2>
+      <div class="step">
+        <div>
+          <h3>01 / Build Talos</h3>
+          <p>Install Zig 0.17.1, Git, GitHub CLI with <code>gh api --slurp</code>, SQLite and a reviewer CLI. On macOS you’ll need Xcode Command Line Tools.</p>
+        </div>
+        <pre><code>git clone https://github.com/paulbalaji/talos.git
+cd talos
+zig build -Doptimize=safe
+mkdir -p "$HOME/.local/bin"
+install -m 755 zig-out/bin/talos "$HOME/.local/bin/talos"
+export PATH="$HOME/.local/bin:$PATH"</code></pre>
+      </div>
+      <div class="step">
+        <div>
+          <h3>02 / Preview a PR</h3>
+          <p>Sign in with <code>gh auth login</code> and your reviewer CLI. Replace <code>OWNER/REPO</code> and <code>123</code> with an open PR. <code>run-once</code> never posts to GitHub.</p>
+          <p>Your provider receives source and discussion from the PR. Talos stores review history in a local SQLite database.</p>
+        </div>
+        <div>
+          <label>Reviewer
+            <select>
+              <option value="codex">Codex</option>
+              <option value="claude">Claude Code</option>
+              <option value="kimi">Kimi Code</option>
+            </select>
+          </label>
+          <pre><code>talos add OWNER/REPO --engine <span id="engine">codex</span>
+talos run-once OWNER/REPO 123
+talos dashboard</code></pre>
+        </div>
+      </div>
+      <div class="step">
+        <div>
+          <h3>03 / Watch for changes</h3>
+          <p>Talos records existing PRs when you add a repo. After that, it picks up new PRs and commits. Comments and approvals are separate opt-ins per repo.</p>
+        </div>
+        <div>
+          <p>Run <code>talos install</code> on macOS or schedule <code>talos tick</code> on Linux. Check the queue with <code>talos status</code>.</p>
+          <a class="external sublink" href="https://github.com/paulbalaji/talos#configure-each-repo">Configure reviewers and publishing</a>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <a href="https://pbio.xyz/">Paul Balaji</a>
+    <a href="https://github.com/paulbalaji/talos/blob/main/LICENSE">MIT License</a>
+    <a class="external" href="https://github.com/paulbalaji/talos">GitHub</a>
+  </footer>
+</body>
+</html>

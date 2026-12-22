@@ -10,3 +10,6 @@ zig-out/
 *.p12
 *.pfx
 .DS_Store
+
+/site/dist/
+/site/.cloudflare/
