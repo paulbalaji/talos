@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 470" fill="none">
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#7a1f39" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#7a1f39" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="metal" x1=".04" y1=".1" x2=".96" y2=".6">
+      <stop stop-color="#ff5574"/>
+      <stop offset=".17" stop-color="#ffbdba"/>
+      <stop offset=".33" stop-color="#ff496d"/>
+      <stop offset=".6" stop-color="#b0224a"/>
+      <stop offset=".86" stop-color="#311324"/>
+      <stop offset="1" stop-color="#a42046"/>
+    </linearGradient>
+    <linearGradient id="plume" x1="0" y1="0" x2=".9" y2=".6">
+      <stop stop-color="#ffadb2"/>
+      <stop offset=".4" stop-color="#ff365b"/>
+      <stop offset="1" stop-color="#63112d"/>
+    </linearGradient>
+    <pattern id="lines" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path stroke="#0c0a10" stroke-width="2" d="M0 1H4"/>
+    </pattern>
+    <pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse">
+      <circle cx="6" cy="6" r="1" fill="#ffa3ba" opacity=".27"/>
+    </pattern>
+    <path id="cross" d="M-5 0H5 M0-5V5" stroke="#ff657e"/>
+    <path id="crest" d="M167 111 132 47C306 -22 463 126 422 313L376 275C417 158 286 42 167 111Z"/>
+    <path id="shell" d="M124 242C123 112 233 80 311 144Q389 204 358 304L385 337L304 325L286 276L273 328L191 419L183 291Q243 272 245 248Q217 244 180 263L165 341L148 331L153 266L130 243Q119 269 140 289L129 384L112 314Z"/>
+  </defs>
+  <circle cx="250" cy="235" r="234" fill="url(#halo)"/>
+  <circle cx="250" cy="235" r="213" stroke="#582536" stroke-dasharray="3 8"/>
+  <circle cx="250" cy="235" r="191" stroke="#472432"/>
+  <circle cx="250" cy="235" r="179" fill="url(#dots)"/>
+  <path stroke="#522335" d="M15 235H485 M250 0V470" stroke-dasharray="1 6"/>
+  <use href="#cross" x="37" y="235"/><use href="#cross" x="463" y="235"/>
+  <use href="#cross" x="250" y="22"/><use href="#cross" x="250" y="448"/>
+  <path d="M176 128L166 112C272 45 407 158 375 275L365 260C384 136 259 80 176 128Z" stroke="#ff5273" fill="#ab1d42"/>
+  <use href="#crest" fill="url(#plume)"/>
+  <use href="#crest" fill="url(#lines)" stroke="#f2476b"/>
+  <path d="M142 45Q324 -8 411 174 M167 106C280 41 409 153 380 275 M172 114C284 46 401 158 371 270" stroke="#ff7789"/>
+  <path fill="#0a0a10" d="M125 221L118 311L129 383L192 419L303 273Z"/>
+  <use href="#shell" fill="url(#metal)"/>
+  <use href="#shell" fill="url(#lines)" stroke="#ff8496" stroke-width="1.5"/>
+  <path fill="#200d19" opacity=".65" d="M124 230Q134 208 166 241Q241 209 279 240L297 270L314 251L350 277Q358 252 349 218Q326 192 276 193Q242 190 167 214Q133 187 124 230Z"/>
+  <path stroke="#ff90a4" stroke-width="2" d="M125 222Q132 196 166 223Q232 195 289 205Q347 212 362 254 M123 230Q132 204 166 231Q233 203 287 213Q346 220 362 262"/>
+  <path stroke="#ff6f87" d="M167 231L156 335 M178 258Q210 239 255 242Q252 268 190 295L197 411 M119 317L130 254 M284 272L302 226 M273 329L286 276L297 264L311 319L378 333 M194 398L267 322L278 263 M287 141C339 174 343 202 345 226"/>
+  <path d="M165 210Q178 121 240 118Q150 130 132 201Q142 190 165 210Z" fill="#ffdad6" opacity=".43"/>
+  <path d="M120 242L155 270M183 266Q213 249 237 252" stroke="#ffc7cb" stroke-width="2"/>
+  <g transform="translate(303 248)" stroke="#ff7890">
+    <circle r="18" fill="#230e1b"/><circle r="14" stroke-dasharray="1 2"/>
+    <path d="M-7-5L-2 0L-7 5M0 5H8" stroke-width="2.5"/>
+  </g>
+</svg>
