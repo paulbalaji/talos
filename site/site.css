@@ -29,7 +29,7 @@ header, nav, footer, .logo, .providers, .providers a, .actions, .bar, .row {
 }
 header, footer, nav, .actions, .sublink, .picker, button { font: 14px/1.5 var(--mono) }
 header, .bar, .row { justify-content: space-between }
-header { height: 84px; border-bottom: 1px solid var(--line) }
+header { height: clamp(60px, 9svh, 84px); border-bottom: 1px solid var(--line) }
 .logo { font: 800 30px Doto, sans-serif; gap: 6px; text-transform: uppercase }
 .external::after { content: " ↗"; color: var(--red) }
 h1, h2, h3, p, pre { margin: 0 }
@@ -37,18 +37,18 @@ h1, h2, h3, p, pre { margin: 0 }
   display: grid;
   grid-template-columns: 56% 44%;
   align-items: center;
-  padding: 40px 0 52px;
+  padding: clamp(18px, 4svh, 40px) 0 clamp(24px, 5svh, 52px);
 }
-.helmet { position: relative }
+.helmet { position: relative; width: min(100%, 58svh); justify-self: center }
 .helmet img { width: 100%; height: auto; display: block }
-h1 { font-size: clamp(44px, 5.4vw, 70px); letter-spacing: -.036em; line-height: 1.06 }
+h1 { font-size: clamp(44px, min(5.4vw, 8.5svh), 70px); letter-spacing: -.036em; line-height: 1.06 }
 h1 span, .accent, #engine { color: var(--red) }
 p { color: var(--muted); max-width: 52ch }
-.hero p { font-size: clamp(18px, 1.6vw, 21px); margin: 22px 0; max-width: 48ch }
+.hero p { font-size: clamp(18px, 1.6vw, 21px); margin: clamp(12px, 2.4svh, 22px) 0; max-width: 48ch }
 .providers { gap: 18px; font: 14px var(--mono) }
 .providers a { gap: 7px; padding: 8px 0 }
 .providers svg, .picker svg { width: 22px; height: 22px }
-.actions { gap: 12px; margin-top: 36px }
+.actions { gap: 12px; margin-top: clamp(16px, 3.4svh, 36px) }
 .actions a { padding: 13px 20px; border: 1px solid var(--line); border-radius: 4px }
 .actions a:hover { border-color: var(--red) }
 .actions .primary { background: var(--red); color: #100307; border-color: var(--red); font-weight: bold }
@@ -70,6 +70,8 @@ button { background: transparent; border: 0; text-align: left }
 .queue button { padding: 20px 24px }
 .queue button + button { border-top: 1px solid var(--line) }
 .queue button[aria-pressed="true"] { box-shadow: inset 3px 0 var(--red); background: #21151e }
+.queue button[aria-pressed="true"]:has(.green) { box-shadow: inset 3px 0 #78e7a9; background: #11211d }
+.queue button[aria-pressed="true"]:has(.amber) { box-shadow: inset 3px 0 #ffca7d; background: #282215 }
 .queue button:hover { background: #1d252e }
 .row { gap: 8px; font: 13px var(--mono); color: var(--muted); flex-wrap: wrap }
 .amber { color: #ffca7d }
@@ -124,6 +126,8 @@ p + p { margin-top: 12px }
 }
 #choose[aria-expanded="true"]::after { transform: translateY(4px) rotate(225deg) }
 #options {
+  overflow-y: auto;
+  overscroll-behavior: contain;
   position: absolute;
   z-index: 2;
   inset: calc(100% + 6px) 0 auto;
@@ -157,14 +161,14 @@ footer a:first-child { margin-right: auto }
   .logo img { width: 26px; height: 26px }
   nav a:first-child { display: none }
   .step, .console { display: block }
-  .hero { padding: 28px 0 54px }
-  .helmet { display: block; width: min(80%, 280px); margin: auto }
+  .hero { padding: clamp(12px, 3svh, 28px) 0 clamp(20px, 5svh, 54px) }
+  .helmet { display: block; width: min(80%, 31svh, 280px); margin: auto }
   .hero { display: flex; flex-direction: column-reverse; gap: 16px }
   h1 { font-size: min(10vw, 56px) }
   .providers { font-size: clamp(11px, 3vw, 14px); gap: 12px; flex-wrap: wrap }
   .providers a { gap: 4px }
   .providers svg { width: 18px; height: 18px }
-  .actions { gap: 8px; margin-top: 26px; flex-wrap: wrap }
+  .actions { gap: 8px; margin-top: 18px; flex-wrap: wrap }
   .actions a { padding: 12px }
   h2 { font-size: 25px }
   .bar { gap: 5px; flex-wrap: wrap }
@@ -178,12 +182,38 @@ footer a:first-child { margin-right: auto }
   .step { padding-top: 20px }
 }
 
+@media (max-width: 360px) {
+  .actions a { padding-inline: 7px }
+  .providers { gap: 8px }
+}
+@media (max-height: 620px) {
+  .hero p { font-size: 16px; margin: 12px 0; }
+  .actions { margin-top: 12px; flex-wrap: wrap }
+  .actions a { padding: 10px 12px }
+  .step { margin-top: 16px; padding-top: 18px }
+  .queue button, article { padding: 12px 14px }
+  article pre { padding: 10px 12px; margin: 10px 0 }
+  #install { margin: 52px 0 }
+}
+@media (max-height: 620px) and (min-width: 610px) {
+  body { width: min(92%, 1160px) }
+  header { height: 54px }
+  .hero { display: grid; grid-template-columns: 62% 38%; gap: 0; padding: 16px 0 22px }
+  .helmet { width: min(100%, 61svh) }
+  h1 { font-size: clamp(32px, min(5.5vw, 10svh), 54px) }
+  .providers { font-size: 12px }
+  .providers a { padding: 4px 0 }
+  .actions { font-size: 12px }
+}
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth }
   a, button, #choose::after, .providers svg {
     transition: color .16s, background-color .16s, border-color .16s, transform .2s, box-shadow .2s;
   }
   .actions a:hover, .demo-action:hover, .providers a:hover svg { transform: translateY(-2px) }
+  .queue button {
+    transition: box-shadow .18s, background-color .18s;
+  }
   .actions a:active, .demo-action:active, .copy:active { transform: scale(.97) }
   #options, article, #original, #fixed { animation: reveal .22s ease-out }
   .helmet::after, .helmet:hover::before {
