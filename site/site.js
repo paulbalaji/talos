@@ -65,12 +65,21 @@ function choose(provider) {
   }
 }
 
+function positionMenu() {
+  if (menu.hidden) return;
+  const { top, bottom } = trigger.getBoundingClientRect();
+  const below = innerHeight - bottom;
+  const above = below < menu.scrollHeight + 12 && top > below;
+  menu.classList.toggle("above", above);
+  menu.style.maxHeight = Math.max(56, (above ? top : below) - 12) + "px";
+}
+window.addEventListener("resize", positionMenu);
+window.addEventListener("scroll", positionMenu, { passive: true });
+
 function openMenu() {
   trigger.setAttribute("aria-expanded", "true");
   menu.hidden = false;
-  const { top, bottom } = trigger.getBoundingClientRect();
-  const needed = menu.offsetHeight + 8;
-  menu.classList.toggle("above", innerHeight - bottom < needed && top > needed);
+  positionMenu();
   menu.querySelector('[aria-checked="true"]').focus();
 }
 function closeMenu() {
